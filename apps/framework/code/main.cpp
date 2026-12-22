@@ -45,8 +45,15 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "dxguid.lib")
 
-static const UINT INTERNAL_WIDTH = 1280; // 1280x720, or use 854x480 below.
-static const UINT INTERNAL_HEIGHT = 720;
+// Compile-time display mode. The mode cannot change at runtime.
+//   Native  (1): the internal target follows the window client area (1:1 blit).
+//   Stretch (0): a fixed virtual resolution derived from the runtime aspect
+//                ratio is stretched to the window.
+#define APP_DISPLAY_NATIVE 1
+
+static const F32 APP_DEFAULT_ASPECT_RATIO = 16.0f / 9.0f;
+static const U32 APP_DEFAULT_REFERENCE_HEIGHT = 720;
+
 static const bool USE_VSYNC = true;
 static const UINT FALLBACK_FRAME_CAP = 60; // Used only when USE_VSYNC == false.
 static const F32 UI_FONT_SIZE = 18.0f;
@@ -146,6 +153,14 @@ struct App
     UINT display_width;
     UINT display_height;
 
+    // Internal render target. In Native mode it mirrors the client area; in
+    // Stretch mode it is derived from aspect_ratio + reference_height (runtime
+    // configuration) and the blit scales it to the window.
+    U32 render_width;
+    U32 render_height;
+    F32 aspect_ratio;
+    U32 reference_height;
+
     // deferred resize: WM_SIZE only records the size; the frame loop applies it
     // outside the message pump, with nothing bound to the back buffer.
     UINT pending_width;
@@ -159,6 +174,44 @@ struct App
 };
 
 static App g_app = {};
+
+//
+// DISPLAY MODE
+//
+
+// Recomputes the internal target size: the window size in Native mode, the
+// configured virtual resolution in Stretch mode.
+function void
+App_UpdateRenderSize(void)
+{
+#if APP_DISPLAY_NATIVE
+    g_app.render_width = (U32)g_app.display_width;
+    g_app.render_height = (U32)g_app.display_height;
+#else
+    F32 ar = (g_app.aspect_ratio > 0.0f) ? g_app.aspect_ratio : APP_DEFAULT_ASPECT_RATIO;
+    U32 height = g_app.reference_height ? g_app.reference_height : APP_DEFAULT_REFERENCE_HEIGHT;
+
+    g_app.render_height = height;
+    g_app.render_width = (U32)((F32)height * ar + 0.5f);
+#endif
+
+    if(g_app.render_width == 0) g_app.render_width = 1;
+    if(g_app.render_height == 0) g_app.render_height = 1;
+}
+
+// Mouse position from window pixels to internal render space.
+function Vec2F32
+App_DisplayToRender(Vec2F32 p)
+{
+#if APP_DISPLAY_NATIVE
+    return p;
+#else
+    F32 sx = (F32)g_app.render_width / Max(1.0f, (F32)g_app.display_width);
+    F32 sy = (F32)g_app.render_height / Max(1.0f, (F32)g_app.display_height);
+    return V2(p.x * sx, p.y * sy);
+#endif
+}
+
 
 //
 // TIMERS
@@ -354,6 +407,8 @@ D3D11_CreateDisplayTarget()
 // message pump, with no render target bound: ResizeBuffers refuses to run while
 // anything still references the back buffer (the context keeps the last RTV
 // bound after Present).
+function B8 D3D11_CreateInternalTarget(void);
+
 function void
 D3D11_ApplyPendingResize(void)
 {
@@ -396,6 +451,15 @@ D3D11_ApplyPendingResize(void)
         {
             printf("[window] could not recreate the display target after resize\n");
         }
+
+#if APP_DISPLAY_NATIVE
+        // Native mode: the internal target follows the window.
+        App_UpdateRenderSize();
+        if(!D3D11_CreateInternalTarget())
+        {
+            printf("[window] could not recreate the internal target after resize\n");
+        }
+#endif
     }
     else
     {
@@ -411,14 +475,61 @@ D3D11_ApplyPendingResize(void)
     Tele_PopFunc();
 }
 
+function void
+D3D11_ReleaseInternalTarget(void)
+{
+    // unbind first: the context may still reference these objects.
+    if(g_app.context)
+    {
+        ID3D11DeviceContext_OMSetRenderTargets(g_app.context, 0, NULL, NULL);
+        ID3D11ShaderResourceView *null_srv = NULL;
+        ID3D11DeviceContext_PSSetShaderResources(g_app.context, 0, 1, &null_srv);
+    }
+
+    if(g_app.internal_srv)
+    {
+        ID3D11ShaderResourceView_Release(g_app.internal_srv);
+        g_app.internal_srv = NULL;
+    }
+
+    if(g_app.internal_rtv)
+    {
+        ID3D11RenderTargetView_Release(g_app.internal_rtv);
+        g_app.internal_rtv = NULL;
+    }
+
+    if(g_app.internal_texture)
+    {
+        ID3D11Texture2D_Release(g_app.internal_texture);
+        g_app.internal_texture = NULL;
+    }
+
+    if(g_app.depth_dsv)
+    {
+        ID3D11DepthStencilView_Release(g_app.depth_dsv);
+        g_app.depth_dsv = NULL;
+    }
+
+    if(g_app.depth_texture)
+    {
+        ID3D11Texture2D_Release(g_app.depth_texture);
+        g_app.depth_texture = NULL;
+    }
+}
+
 function B8
-D3D11_CreateInternalTarget()
+D3D11_CreateInternalTarget(void)
 {
     Tele_PushFunc();
 
+    Assertion(g_app.render_width > 0 && g_app.render_height > 0);
+
+    // also used to resize: drop the previous resources first.
+    D3D11_ReleaseInternalTarget();
+
     D3D11_TEXTURE2D_DESC desc = {};
-    desc.Width = INTERNAL_WIDTH;
-    desc.Height = INTERNAL_HEIGHT;
+    desc.Width = g_app.render_width;
+    desc.Height = g_app.render_height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -427,25 +538,25 @@ D3D11_CreateInternalTarget()
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
     HRESULT hr = ID3D11Device_CreateTexture2D(g_app.device, &desc, NULL, &g_app.internal_texture);
-    B8 created_rt = SUCCEEDED(hr);
+    B8 ok = SUCCEEDED(hr);
 
-    if (created_rt)
+    if(ok)
     {
         hr = ID3D11Device_CreateRenderTargetView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_rtv);
+        ok = SUCCEEDED(hr);
     }
-    B8 created_rtv = SUCCEEDED(hr);
 
-    if (created_rtv)
+    if(ok)
     {
         hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_srv);
+        ok = SUCCEEDED(hr);
     }
-    B8 created_shader_rv = SUCCEEDED(hr);
 
-    if (created_shader_rv)
+    if(ok)
     {
         D3D11_TEXTURE2D_DESC depth_desc = {};
-        depth_desc.Width = INTERNAL_WIDTH;
-        depth_desc.Height = INTERNAL_HEIGHT;
+        depth_desc.Width = g_app.render_width;
+        depth_desc.Height = g_app.render_height;
         depth_desc.MipLevels = 1;
         depth_desc.ArraySize = 1;
         depth_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -454,17 +565,44 @@ D3D11_CreateInternalTarget()
         depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 
         hr = ID3D11Device_CreateTexture2D(g_app.device, &depth_desc, NULL, &g_app.depth_texture);
+        ok = SUCCEEDED(hr);
     }
-    B8 created_depth_texture = SUCCEEDED(hr);
 
-    if (created_depth_texture)
+    if(ok)
     {
         hr = ID3D11Device_CreateDepthStencilView(g_app.device, (ID3D11Resource *)g_app.depth_texture, NULL, &g_app.depth_dsv);
+        ok = SUCCEEDED(hr);
     }
-    B8 created_depth_sv = SUCCEEDED(hr);
+
+    if(!ok)
+    {
+        D3D11_ReleaseInternalTarget();
+    }
 
     Tele_PopFunc();
-    return created_depth_sv;
+    return ok;
+}
+
+// Runtime configuration of the Stretch virtual resolution. In Native mode the
+// window size always wins and this only stores the values.
+function void
+App_SetVirtualResolution(F32 aspect_ratio, U32 reference_height)
+{
+    if(aspect_ratio > 0.0f) g_app.aspect_ratio = aspect_ratio;
+    if(reference_height > 0) g_app.reference_height = reference_height;
+
+#if !APP_DISPLAY_NATIVE
+    App_UpdateRenderSize();
+
+    if(g_app.internal_texture)
+    {
+        if(!D3D11_CreateInternalTarget())
+        {
+            printf("[display] could not recreate the internal target for %ux%u\n",
+                   (unsigned)g_app.render_width, (unsigned)g_app.render_height);
+        }
+    }
+#endif
 }
 
 function B8
@@ -762,6 +900,7 @@ D3D11_Init(HWND hwnd)
 
     g_app.display_width = (UINT)(client.right - client.left);
     g_app.display_height = (UINT)(client.bottom - client.top);
+    App_UpdateRenderSize();
 
     Tele_PushScope("D3D11.CreateDevice");
     B8 used_warp = false;
@@ -1161,8 +1300,8 @@ D3D11_DrawDrawList(R_DrawList *dl)
         D3D11_RECT full;
         full.left = 0;
         full.top = 0;
-        full.right = (LONG)INTERNAL_WIDTH;
-        full.bottom = (LONG)INTERNAL_HEIGHT;
+        full.right = (LONG)dl->width;
+        full.bottom = (LONG)dl->height;
         ID3D11DeviceContext_RSSetScissorRects(g_app.context, 1, &full);
         ID3D11DeviceContext_RSSetState(g_app.context, NULL);
         ID3D11DeviceContext_OMSetDepthStencilState(g_app.context, NULL, 0);
@@ -1233,8 +1372,8 @@ DrawFrame(F64 elapsed_seconds)
     // #222323: neutral background so the map edge reads as one surface.
     const float clear_color[4] = {34.0f / 255.0f, 35.0f / 255.0f, 35.0f / 255.0f, 1.0f};
     D3D11_VIEWPORT internal_viewport = {};
-    internal_viewport.Width = (float)INTERNAL_WIDTH;
-    internal_viewport.Height = (float)INTERNAL_HEIGHT;
+    internal_viewport.Width = (float)g_app.render_width;
+    internal_viewport.Height = (float)g_app.render_height;
     internal_viewport.MinDepth = 0.0f;
     internal_viewport.MaxDepth = 1.0f;
 
@@ -1250,7 +1389,7 @@ DrawFrame(F64 elapsed_seconds)
     //  letras sobre la fila blanca del atlas de la fuente.
     R_DrawList ui_list;
     R_Begin(&ui_list, &g_app.frame,
-            (F32)INTERNAL_WIDTH, (F32)INTERNAL_HEIGHT,
+            (F32)g_app.render_width, (F32)g_app.render_height,
             &g_font_texture);
     UI_Draw(&ui_list);
 
@@ -1825,6 +1964,10 @@ int WINAPI
 wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 {
     App_ResolveExeDir();
+
+    g_app.aspect_ratio = APP_DEFAULT_ASPECT_RATIO;
+    g_app.reference_height = APP_DEFAULT_REFERENCE_HEIGHT;
+
     Time_Init();
 
 #if APP_CONSOLE
@@ -1994,12 +2137,9 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         Tele_PushScope("Input");
         // the UI lives in internal 1280x720 space; the blit stretches to the
         // client area, so mouse coordinates map with a plain scale.
-        F32 mouse_scale_x = (F32)INTERNAL_WIDTH / Max(1.0f, (F32)g_app.display_width);
-        F32 mouse_scale_y = (F32)INTERNAL_HEIGHT / Max(1.0f, (F32)g_app.display_height);
-
         UI_Input ui_input = {};
-        ui_input.mouse = V2((F32)g_app.input.mouse_x * mouse_scale_x,
-                            (F32)g_app.input.mouse_y * mouse_scale_y);
+        ui_input.mouse = App_DisplayToRender(V2((F32)g_app.input.mouse_x,
+                                               (F32)g_app.input.mouse_y));
 
         Vec2F32 mouse_delta = Vec2F32Sub(ui_input.mouse, g_app.prev_mouse);
         ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
@@ -2035,7 +2175,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         Tele_PushScope("UI.Begin");
         UI_Begin(&g_font.data,
-                 Rng2F32FromXYWH(0.0f, 0.0f, (F32)INTERNAL_WIDTH, (F32)INTERNAL_HEIGHT),
+                 Rng2F32FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
                  ui_input,
                  Clamp(0.0f, delta_seconds, 0.1f));
         Tele_PopScope();
