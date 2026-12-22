@@ -1,0 +1,4759 @@
+#pragma once
+
+// Immediate-mode UI core, following Ryan Fleury's "UI" series (Digital Grove).
+//
+// Layout of a frame:
+//   UI_Begin(...)        -> root box, fresh build state
+//   <builder code>       -> UI_BoxMake / widget helpers (uses last frame's rects
+//                           for interaction, like the articles describe)
+//   UI_End()             -> scroll, autolayout, hot/active, animation, prune
+//   UI_Draw(&draw_list)  -> emits geometry with up-to-date rects
+//
+// Boxes persist across frames in a key-addressed cache (immediate build +
+// cache). Everything a builder sets per frame is rebuilt; only hot_t/active_t
+// and scroll offsets survive.
+
+#include "base.h"
+#include "font.h"
+#include "render2d.h"
+
+//
+// KEYS
+//
+
+typedef struct UI_Key
+{
+    U64 v;
+} UI_Key;
+
+function UI_Key
+UI_KeyZero(void)
+{
+    UI_Key result = {};
+    return result;
+}
+
+function B32
+UI_KeyMatch(UI_Key a, UI_Key b)
+{
+    return a.v == b.v;
+}
+
+function String8_View
+UI_HashPartFromString(String8_View string)
+{
+    // '###' replaces the whole hashed part; '##' hides everything after it.
+    USize pos = Str8_View_Find(string, "###", 0);
+    if(pos < string.length)
+    {
+        return Str8_View_Skip(string, pos);
+    }
+    return string;
+}
+
+function String8_View
+UI_DisplayPartFromString(String8_View string)
+{
+    USize pos = Str8_View_Find(string, "##", 0);
+    return Str8_View_Prefix(string, pos);
+}
+
+function UI_Key
+UI_KeyFromString(UI_Key seed, String8_View string)
+{
+    UI_Key result = {};
+
+    // NOTE: keys are 64-bit hashes. Two different strings could collide and
+    // silently share a box across frames; same-frame duplicates are asserted
+    // in UI_BoxMakeFromKey.
+    if(string.length != 0)
+    {
+        String8_View hash_part = UI_HashPartFromString(string);
+        result.v = Hash_Mem(hash_part.data, hash_part.length, seed.v);
+    }
+
+    return result;
+}
+
+//
+// SIZES
+//
+
+typedef enum UI_SizeKind
+{
+    UI_SizeKind_Null,        // auto: hug children, else hug text, else 0
+    UI_SizeKind_Pixels,      // fixed pixel value
+    UI_SizeKind_TextContent, // dimensions of the box's rendered string
+    UI_SizeKind_ParentPct,   // percentage of the nearest sized ancestor
+    UI_SizeKind_ChildrenSum, // sum of children (along the layout axis)
+    UI_SizeKind_Fill,        // share the parent's content box (flex)
+} UI_SizeKind;
+
+typedef struct UI_Size
+{
+    UI_SizeKind kind;
+    F32 value;
+    F32 strictness; // how much of the computed size we refuse to give up
+    F32 min;        // explicit minimum (< 0 => derive from strictness)
+    F32 max;        // explicit maximum (< 0 => unbounded)
+    F32 weight;     // flex weight, only used by UI_SizeKind_Fill
+} UI_Size;
+
+function UI_Size
+UI_SizeMake(UI_SizeKind kind, F32 value, F32 strictness)
+{
+    UI_Size result;
+    result.kind = kind;
+    result.value = value;
+    result.strictness = strictness;
+    result.min = -1.0f;
+    result.max = -1.0f;
+    result.weight = 1.0f;
+    return result;
+}
+
+function UI_Size UI_Px(F32 value, F32 strictness)          { return UI_SizeMake(UI_SizeKind_Pixels, value, strictness); }
+function UI_Size UI_TextContent(F32 extra, F32 strictness) { return UI_SizeMake(UI_SizeKind_TextContent, extra, strictness); }
+function UI_Size UI_Pct(F32 value, F32 strictness)         { return UI_SizeMake(UI_SizeKind_ParentPct, value, strictness); }
+function UI_Size UI_ChildrenSum(F32 strictness)            { return UI_SizeMake(UI_SizeKind_ChildrenSum, 0.0f, strictness); }
+function UI_Size UI_SizeAuto(void)                         { return UI_SizeMake(UI_SizeKind_Null, 0.0f, 0.0f); }
+
+function UI_Size
+UI_Fill(F32 weight, F32 strictness)
+{
+    UI_Size result = UI_SizeMake(UI_SizeKind_Fill, 0.0f, strictness);
+    result.weight = weight > 0.0f ? weight : 1.0f;
+    result.min = 0.0f;
+    return result;
+}
+
+function UI_Size
+UI_SizeMinMax(UI_Size size, F32 min, F32 max)
+{
+    size.min = min;
+    size.max = max;
+    return size;
+}
+
+//
+// INSETS / ALIGNMENT / LAYOUT MODES
+//
+
+typedef struct UI_Insets
+{
+    F32 l, t, r, b;
+} UI_Insets;
+
+function UI_Insets UI_InsetsMake(F32 l, F32 t, F32 r, F32 b) { UI_Insets result = {l, t, r, b}; return result; }
+function UI_Insets UI_PaddingAll(F32 v)                     { return UI_InsetsMake(v, v, v, v); }
+function UI_Insets UI_PaddingXY(F32 x, F32 y)                { return UI_InsetsMake(x, y, x, y); }
+
+typedef enum UI_Align
+{
+    UI_Align_Start,
+    UI_Align_Center,
+    UI_Align_End,
+    UI_Align_Stretch, // cross/overlay only: fill the axis
+    UI_Align_COUNT
+} UI_Align;
+
+typedef enum UI_VAlign
+{
+    UI_VAlign_Top,
+    UI_VAlign_Center,
+    UI_VAlign_Bottom,
+    UI_VAlign_COUNT
+} UI_VAlign;
+
+typedef enum UI_LayoutKind
+{
+    UI_Layout_Column,
+    UI_Layout_Row,
+    UI_Layout_Overlay,
+    UI_Layout_COUNT
+} UI_LayoutKind;
+
+// anchor bits: 0 = start, 1 = center, 2 = end, per axis
+typedef enum UI_AnchorPoint
+{
+    UI_Anchor_TopLeft,      UI_Anchor_TopCenter,      UI_Anchor_TopRight,
+    UI_Anchor_LeftCenter,   UI_Anchor_Center,         UI_Anchor_RightCenter,
+    UI_Anchor_BottomLeft,   UI_Anchor_BottomCenter,   UI_Anchor_BottomRight,
+    UI_Anchor_COUNT
+} UI_AnchorPoint;
+
+typedef struct UI_Attach
+{
+    UI_AnchorPoint self;
+    UI_AnchorPoint parent;
+    Vec2F32 offset;
+    B8 to_viewport;
+} UI_Attach;
+
+typedef enum UI_ImageFit
+{
+    UI_ImageFit_Stretch,
+    UI_ImageFit_Contain,
+    UI_ImageFit_Cover,
+    UI_ImageFit_Tile,
+    UI_ImageFit_NineSlice,
+    UI_ImageFit_COUNT
+} UI_ImageFit;
+
+typedef struct UI_Image
+{
+    R_Texture *texture;
+    Rng2F32 uv;       // normalized sub-rect; default 0..1
+    Vec4F32 tint;     // white = untinted
+    UI_ImageFit fit;
+    R_NineSlice slice; // used by UI_ImageFit_NineSlice, in source texels
+} UI_Image;
+
+function UI_Image
+UI_ImageMake(R_Texture *texture, Rng2F32 uv, Vec4F32 tint, UI_ImageFit fit)
+{
+    UI_Image image = {};
+    image.texture = texture;
+    image.uv = uv;
+    image.tint = tint;
+    image.fit = fit;
+    return image;
+}
+
+function F32
+UI_AlignFactor(UI_Align align)
+{
+    switch(align)
+    {
+        case UI_Align_Center: return 0.5f;
+        case UI_Align_End:    return 1.0f;
+        default:              return 0.0f;
+    }
+}
+
+function F32
+UI_AnchorFactor(UI_AnchorPoint point, Axis2 axis)
+{
+    U32 v = (U32)point;
+    U32 lane = (v % 3u);
+    U32 row = (v / 3u);
+
+    if(axis == Axis2_X)
+    {
+        return (lane == 0u) ? 0.0f : (lane == 1u) ? 0.5f : 1.0f;
+    }
+    return (row == 0u) ? 0.0f : (row == 1u) ? 0.5f : 1.0f;
+}
+
+//- em units: 1em == the UI font's pixel height (like CSS em). Use it for
+//  paddings, control heights and anything that should follow the font size.
+//  Set by UI_Begin; the fallback keeps it usable before the first frame.
+global_var Font *ui_em_font = null;
+
+function F32
+UI_Em(F32 factor)
+{
+    F32 em = ui_em_font ? ui_em_font->pixel_height : 16.0f;
+    return factor * em;
+}
+
+function UI_Size
+UI_EmSize(F32 factor, F32 strictness)
+{
+    return UI_Px(UI_Em(factor), strictness);
+}
+
+function Vec4F32
+UI_ColorOpacity(Vec4F32 color, F32 opacity)
+{
+    color.a *= opacity;
+    return color;
+}
+
+//
+// BOX FLAGS
+//
+
+// NOTE: the X/Y pairs must stay adjacent (flag << axis is used in layout).
+typedef U64 UI_BoxFlags;
+enum
+{
+    UI_BoxFlag_Clickable         = (1ull << 0),
+    UI_BoxFlag_Disabled          = (1ull << 1),
+    UI_BoxFlag_DrawBackground    = (1ull << 2),
+    UI_BoxFlag_DrawBorder        = (1ull << 3),
+    UI_BoxFlag_DrawText          = (1ull << 4),
+    UI_BoxFlag_DrawDropShadow    = (1ull << 5),
+    UI_BoxFlag_DrawHotEffects    = (1ull << 6),
+    UI_BoxFlag_DrawActiveEffects = (1ull << 7),
+
+    UI_BoxFlag_AllowOverflowX    = (1ull << 8),
+    UI_BoxFlag_AllowOverflowY    = (1ull << 9),
+    UI_BoxFlag_FloatingX         = (1ull << 10),
+    UI_BoxFlag_FloatingY         = (1ull << 11),
+    UI_BoxFlag_SkipViewOffX      = (1ull << 12),
+    UI_BoxFlag_SkipViewOffY      = (1ull << 13),
+    UI_BoxFlag_ScrollX           = (1ull << 14),
+    UI_BoxFlag_ScrollY           = (1ull << 15),
+
+    UI_BoxFlag_Clip              = (1ull << 16),
+    UI_BoxFlag_LayoutRow         = (1ull << 17),
+    UI_BoxFlag_TextCenter        = (1ull << 18),
+    UI_BoxFlag_TextRight         = (1ull << 19),
+    UI_BoxFlag_Slider            = (1ull << 20),
+    UI_BoxFlag_CheckMark         = (1ull << 21),
+    UI_BoxFlag_KeepOnScreen      = (1ull << 22),
+    UI_BoxFlag_DisableTrunc      = (1ull << 23),
+    UI_BoxFlag_Focusable         = (1ull << 24),
+    UI_BoxFlag_DrawGrip          = (1ull << 25),
+    UI_BoxFlag_TextInput         = (1ull << 26),
+    UI_BoxFlag_TextMultiline     = (1ull << 27),
+
+    UI_BoxFlag_ScrollbarX        = (1ull << 28),
+    UI_BoxFlag_ScrollbarY        = (1ull << 29),
+};
+
+// High bits are macros (not enum values) so the header stays C-compatible and
+// MSVC does not truncate 64-bit enum constants.
+#define UI_BoxFlag_PointerPassthrough (1ull << 30)
+#define UI_BoxFlag_CapturePointer     (1ull << 31)
+#define UI_BoxFlag_DrawImage          (1ull << 32)
+
+#define UI_BoxFlag_Floating (UI_BoxFlag_FloatingX|UI_BoxFlag_FloatingY)
+#define UI_BoxFlag_Scroll   (UI_BoxFlag_ScrollX|UI_BoxFlag_ScrollY)
+#define UI_BoxFlag_Overflow (UI_BoxFlag_AllowOverflowX|UI_BoxFlag_AllowOverflowY)
+#define UI_BoxFlag_SkipViewOff (UI_BoxFlag_SkipViewOffX|UI_BoxFlag_SkipViewOffY)
+#define UI_BoxFlag_Scrollbar (UI_BoxFlag_ScrollbarX|UI_BoxFlag_ScrollbarY)
+
+//
+// TEXT ALIGNMENT
+//
+
+typedef enum UI_TextAlign
+{
+    UI_TextAlign_Left,
+    UI_TextAlign_Center,
+    UI_TextAlign_Right,
+    UI_TextAlign_COUNT
+} UI_TextAlign;
+
+//
+// SIGNALS
+//
+
+typedef U32 UI_SignalFlags;
+enum
+{
+    UI_SignalFlag_MouseOver    = (1 << 0),
+    UI_SignalFlag_Hot          = (1 << 1),
+    UI_SignalFlag_Active       = (1 << 2),
+    UI_SignalFlag_Pressed      = (1 << 3),
+    UI_SignalFlag_Released     = (1 << 4),
+    UI_SignalFlag_Clicked      = (1 << 5),
+    UI_SignalFlag_RightClicked = (1 << 6),
+    UI_SignalFlag_Dragging     = (1 << 7),
+    UI_SignalFlag_Focused      = (1 << 8),
+};
+
+typedef struct UI_Signal
+{
+    struct UI_Box *box;
+    UI_SignalFlags f;
+    Vec2F32 mouse;
+    Vec2F32 drag_delta;
+} UI_Signal;
+
+#define ui_hot(s)         (((s).f & UI_SignalFlag_Hot) != 0)
+#define ui_active(s)      (((s).f & UI_SignalFlag_Active) != 0)
+#define ui_pressed(s)     (((s).f & UI_SignalFlag_Pressed) != 0)
+#define ui_released(s)    (((s).f & UI_SignalFlag_Released) != 0)
+#define ui_clicked(s)     (((s).f & UI_SignalFlag_Clicked) != 0)
+#define ui_right_clicked(s) (((s).f & UI_SignalFlag_RightClicked) != 0)
+#define ui_mouse_over(s)  (((s).f & UI_SignalFlag_MouseOver) != 0)
+#define ui_dragging(s)    (((s).f & UI_SignalFlag_Dragging) != 0)
+#define ui_focused(s)     (((s).f & UI_SignalFlag_Focused) != 0)
+
+//
+// BOX
+//
+
+typedef struct UI_Box UI_Box;
+struct UI_Box
+{
+    //- persistent across frames
+    UI_Key key;
+    U64 first_touched_build_index;
+    U64 last_touched_build_index;
+    F32 hot_t;
+    F32 active_t;
+    F32 hover_time; // seconds this box has been hovered (tooltips)
+    B32 scroll_drag; // scrollbar thumb is being dragged
+    Vec2F32 view_off;
+    Vec2F32 view_off_target;
+
+    //- tree (rebuilt every frame)
+    UI_Box *first;
+    UI_Box *last;
+    UI_Box *next;
+    UI_Box *prev;
+    UI_Box *parent;
+    U64 child_count;
+
+    //- per-frame equipment
+    UI_BoxFlags flags;
+    String8_View string;
+    String8_View hover_text; // tooltip shown when this box (or a child) is hovered
+    UI_Size pref_size[Axis2_COUNT];
+    Axis2 child_layout_axis;
+    UI_LayoutKind layout;
+    UI_Align child_align[Axis2_COUNT];
+    UI_Align self_align[Axis2_COUNT];
+    UI_Insets padding;
+    F32 child_gap;
+    Vec2F32 fixed_position;
+    B8 has_attach;
+    UI_Attach attach;
+    UI_Image image;
+    B8 has_image;
+    F32 scroll_sync_x; // extra child X offset synced to another box (table header)
+    Vec4F32 bg;
+    Vec4F32 text_color;
+    Vec4F32 border_color;
+    UI_TextAlign text_align;
+    UI_VAlign text_valign;
+    F32 text_scale;
+    F32 opacity;
+    F32 value; // slider/checkbox fastpath payload, only used by drawing
+
+    //- computed every frame
+    F32 computed_size[Axis2_COUNT];
+    F32 computed_rel_position[Axis2_COUNT];
+    F32 flex_assigned; // scratch for UI_ResolveFlex
+    B8 flex_clamped;   // scratch for UI_ResolveFlex
+    Vec2F32 text_size; // cached natural size of the display string
+    B8 text_size_valid;
+    Vec2F32 view_bounds;
+    Rng2F32 rect;
+    B32 pointer_chain; // in the pointer's topmost paint chain (occlusion gate)
+    B32 hovered;
+
+    //- scroll extent override (tables/list views with virtual rows)
+    B32 has_view_size;
+    Vec2F32 view_size;
+
+    //- text input rendering (filled by UI_TextInput, consumed by UI_DrawBox)
+    U64 text_caret;
+    U64 text_sel_begin;
+    U64 text_sel_end;
+    B32 text_caret_on;
+    F32 text_scroll_x;
+    F32 text_scroll_y;
+};
+
+//
+// STYLE (inherited by children)
+//
+
+typedef struct UI_Style
+{
+    UI_BoxFlags extra_flags;
+    UI_Size pref_size[Axis2_COUNT];
+    Axis2 child_layout_axis;
+    UI_LayoutKind layout;
+    UI_Align child_align[Axis2_COUNT];
+    UI_Insets padding;
+    F32 child_gap;
+    Vec4F32 bg;
+    Vec4F32 text_color;
+    Vec4F32 border_color;
+    UI_TextAlign text_align;
+    UI_VAlign text_valign;
+    F32 text_scale;
+    F32 opacity;
+} UI_Style;
+
+function UI_Style
+UI_StyleDefault(void)
+{
+    UI_Style s = {};
+    s.extra_flags = 0;
+    s.pref_size[Axis2_X] = UI_SizeAuto();
+    s.pref_size[Axis2_Y] = UI_SizeAuto();
+    s.child_layout_axis = Axis2_Y;
+    s.layout = UI_Layout_Column;
+    s.child_align[Axis2_X] = UI_Align_Start;
+    s.child_align[Axis2_Y] = UI_Align_Start;
+    s.padding = UI_PaddingAll(UI_Em(0.3f));
+    s.child_gap = 0.0f;
+    s.bg = V4(0.0f, 0.0f, 0.0f, 0.0f);
+    s.text_color = V4(0.90f, 0.92f, 0.95f, 1.0f);
+    s.border_color = V4(0.30f, 0.34f, 0.40f, 1.0f);
+    s.text_align = UI_TextAlign_Left;
+    s.text_valign = UI_VAlign_Center;
+    s.text_scale = 1.0f;
+    s.opacity = 1.0f;
+    return s;
+}
+
+//
+// NEXT-BOX OVERRIDES
+//
+
+typedef struct UI_BoxOpt
+{
+    UI_BoxFlags flags;
+    UI_Size pref_size[Axis2_COUNT];
+    Axis2 child_layout_axis; // Axis2_COUNT == inherit
+    UI_LayoutKind layout;    // UI_Layout_COUNT == inherit
+    B32 has_align[Axis2_COUNT];
+    UI_Align align[Axis2_COUNT];
+    B32 has_self_align[Axis2_COUNT];
+    UI_Align self_align[Axis2_COUNT];
+    B32 has_fixed_position;
+    Vec2F32 fixed_position;
+    B32 has_attach;
+    UI_Attach attach;
+    UI_Image image;
+    B32 has_image;
+    UI_Insets padding;
+    B32 has_padding;
+    F32 child_gap;
+    B32 has_child_gap;
+    Vec4F32 bg;
+    B32 has_bg;
+    Vec4F32 text_color;
+    B32 has_text_color;
+    Vec4F32 border_color;
+    B32 has_border_color;
+    UI_VAlign text_valign;
+    B32 has_text_valign;
+    F32 text_scale;
+    B32 has_text_scale;
+    F32 opacity;
+    B32 has_opacity;
+    B32 has_view_size;
+    Vec2F32 view_size;
+    String8_View hover_text;
+} UI_BoxOpt;
+
+//
+// INPUT EVENTS (keyboard/text only; pointer stays polled)
+//
+
+typedef enum UI_EventKind
+{
+    UI_EventKind_Null,
+    UI_EventKind_Key,
+    UI_EventKind_Text,
+} UI_EventKind;
+
+typedef U32 UI_Mods;
+enum
+{
+    UI_Mod_Ctrl  = (1 << 0),
+    UI_Mod_Shift = (1 << 1),
+    UI_Mod_Alt   = (1 << 2),
+};
+
+typedef struct UI_Event
+{
+    UI_EventKind kind;
+    U32 key;       // virtual key, for Key events
+    UI_Mods mods;
+    U32 codepoint; // for Text events
+    B8 repeated;
+} UI_Event;
+
+#define UI_MAX_EVENTS 256
+
+//
+// INPUT
+//
+
+typedef struct UI_Input
+{
+    Vec2F32 mouse;
+    Vec2F32 mouse_delta;
+    B32 left_down;
+    B32 left_pressed;
+    B32 left_released;
+    B32 right_pressed;
+    S32 wheel;
+    B32 tab_pressed;
+    B32 nav_prev_pressed; // shift+tab, left, up
+    B32 nav_next_pressed; // tab, right, down
+    B32 accept_pressed;   // enter, space
+    B32 cancel_pressed;   // escape
+    B32 shift_down;       // modifier state, used for horizontal wheel scrolling
+
+    UI_Event *events;
+    U32 event_count;
+    F32 time;
+    B32 focus_lost;
+} UI_Input;
+
+//
+// CACHE
+//
+
+typedef struct UI_CacheEntry UI_CacheEntry;
+struct UI_CacheEntry
+{
+    UI_CacheEntry *next;
+    UI_Key key;
+    UI_Box *box;
+};
+
+//
+// STATE
+//
+
+#define UI_STACK_CAP 64
+
+typedef struct UI_State
+{
+    Arena *arena;
+    Arena *frame_arena;
+    Font *font;
+
+    U64 build_index;
+    UI_Box *root;
+    UI_Box *popup_root;
+    UI_Box *tooltip_root;
+
+    Rng2F32 viewport;
+    UI_Input input;
+    F32 dt;
+
+    //- key -> box cache
+    UI_CacheEntry **table;
+    U64 table_cap;
+    UI_CacheEntry *free_entries;
+    UI_Box *free_boxes;
+
+    //- boxes touched this frame (build order)
+    UI_Box **build_boxes;
+    U64 build_box_count;
+    U64 build_box_cap;
+
+    //- interaction
+    UI_Key hot_key;
+    UI_Key next_hot_key;
+    UI_Key active_key;
+    UI_Key focus_key;
+    Vec2F32 drag_start;
+    UI_Box *pointer_owner; // topmost painted box under the pointer (last frame)
+
+    //- hover text (tooltips): topmost hovered box built this frame, and a
+    //  guard so boxes of the tooltip layer don't become hover targets
+    //  (otherwise a tooltip clamped under the mouse could keep itself alive).
+    UI_Box *top_hover_box;
+    S32 tooltip_build_depth;
+    B32 tooltip_built;       // a tooltip was built this frame (manual or auto)
+
+    //- popups / dropdowns
+    UI_Key open_popup_key;
+    B32 popup_open;          // snapshot of the previous frame's end
+    B32 popup_hovered;       // mouse was over popup content this frame
+    B32 popup_built;         // some popup was built this frame
+    B32 suppress_input;      // swallow input until the mouse is released
+    S32 popup_depth;
+
+    //- context menus (one submenu level)
+    UI_Box *menu_panel;
+    UI_Key open_submenu_key;
+    UI_Key next_submenu_key;
+    B8 submenu_open; // a submenu panel is on the parent stack
+    Vec2F32 menu_anchor;
+
+    //- keyboard/text events for this frame
+    UI_Event *events;
+    U32 event_count;
+    B8 event_eaten[UI_MAX_EVENTS];
+    U32 key_events_eaten;    // >0 means a widget handled keys; focus nav backs off
+
+    //- accumulated time (caret blink, spinners)
+    F32 time;
+
+    //- build stacks
+    UI_Box *parent_stack[UI_STACK_CAP];
+    S32 parent_stack_top;
+    UI_Style style_stack[UI_STACK_CAP];
+    S32 style_stack_top;
+    UI_BoxOpt next;
+
+    //- stats
+    U64 last_box_count;
+    U64 peak_box_count;
+    U64 key_collisions;
+    U64 arena_bytes;
+} UI_State;
+
+global_var UI_State g_ui;
+global_var Arena g_ui_arena;
+global_var Arena g_ui_frame_arena;
+
+// accent color used by the slider/checkbox fastpaths and by builder code.
+global_var Vec4F32 ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
+
+// scrollbar styling (em-based sizes follow the UI font)
+global_var F32 ui_scrollbar_thickness_em = 0.45f;
+global_var F32 ui_scrollbar_min_thumb_em = 1.2f;
+global_var F32 ui_scrollbar_margin_em    = 0.08f;
+global_var Vec4F32 ui_scrollbar_track        = {0.02f, 0.025f, 0.035f, 0.55f};
+global_var Vec4F32 ui_scrollbar_thumb        = {0.52f, 0.57f, 0.67f, 0.90f};
+global_var Vec4F32 ui_scrollbar_thumb_hot    = {0.72f, 0.78f, 0.88f, 0.97f};
+global_var Vec4F32 ui_scrollbar_thumb_active = {0.90f, 0.94f, 1.00f, 1.00f};
+
+// seconds a box must stay hovered before its hover text is shown.
+global_var F32 ui_tooltip_delay = 0.5f;
+
+//
+// STATE / CACHE
+//
+
+function void
+UI_Init(void)
+{
+    UI_State *ui = &g_ui;
+
+    // one init per app lifetime: calling it twice would leak both arenas.
+    Assertion(ui->arena == null);
+
+    g_ui_arena = Arena_Alloc(0, 0);
+    g_ui_frame_arena = Arena_Alloc(0, 0);
+
+    ui->arena = &g_ui_arena;
+    ui->frame_arena = &g_ui_frame_arena;
+
+    ui->table_cap = 4096;
+    ui->table = PushArrayZero(ui->arena, UI_CacheEntry *, ui->table_cap);
+
+    ui->build_box_cap = 1024;
+    ui->build_boxes = PushArray(ui->arena, UI_Box *, ui->build_box_cap);
+
+    ui->parent_stack_top = -1;
+    ui->style_stack_top = -1;
+}
+
+function UI_Box *
+UI_CacheLookup(UI_Key key)
+{
+    UI_State *ui = &g_ui;
+
+    UI_CacheEntry *entry = ui->table[key.v % ui->table_cap];
+    while(entry)
+    {
+        if(UI_KeyMatch(entry->key, key))
+        {
+            return entry->box;
+        }
+        entry = entry->next;
+    }
+
+    return null;
+}
+
+// the box for a key, with the geometry computed by the previous layout. useful
+// for builders that need a box's scroll/size *before* rebuilding it (e.g. to
+// compute the visible row range of a virtualized list).
+function UI_Box *
+UI_BoxFromKey(UI_Key key)
+{
+    return UI_CacheLookup(key);
+}
+
+function void
+UI_CacheInsert(UI_Key key, UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    UI_CacheEntry *entry = ui->free_entries;
+    if(entry)
+    {
+        ui->free_entries = entry->next;
+    }
+    else
+    {
+        entry = PushStructZero(ui->arena, UI_CacheEntry);
+    }
+
+    U64 slot = key.v % ui->table_cap;
+    entry->key = key;
+    entry->box = box;
+    entry->next = ui->table[slot];
+    ui->table[slot] = entry;
+}
+
+function UI_Box *
+UI_BoxAlloc(void)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Box *box = ui->free_boxes;
+    if(box)
+    {
+        ui->free_boxes = box->next;
+        Platform_MemZero(box, sizeof(*box));
+    }
+    else
+    {
+        box = PushStructZero(ui->arena, UI_Box);
+    }
+
+    return box;
+}
+
+function void
+UI_BoxFree(UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    Platform_MemZero(box, sizeof(*box));
+    box->next = ui->free_boxes;
+    ui->free_boxes = box;
+}
+
+// resets everything a builder sets per frame, preserving the state that must
+// survive across frames: animation/scroll state AND the geometry computed by
+// the previous layout (interaction hit-tests against it, exactly as described
+// in the articles).
+function void
+UI_BoxReset(UI_Box *box, UI_Key key)
+{
+    UI_State *ui = &g_ui;
+
+    F32 hot_t = box->hot_t;
+    F32 active_t = box->active_t;
+    F32 hover_time = box->hover_time;
+    B32 scroll_drag = box->scroll_drag;
+    Vec2F32 view_off = box->view_off;
+    Vec2F32 view_off_target = box->view_off_target;
+    U64 first_touched = box->first_touched_build_index;
+
+    Rng2F32 rect = box->rect;
+    F32 computed_size[Axis2_COUNT];
+    F32 computed_rel_position[Axis2_COUNT];
+    Vec2F32 view_bounds = box->view_bounds;
+    F32 text_scroll_x = box->text_scroll_x;
+    F32 text_scroll_y = box->text_scroll_y;
+    B32 pointer_chain = box->pointer_chain;
+
+    for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
+    {
+        computed_size[axis] = box->computed_size[axis];
+        computed_rel_position[axis] = box->computed_rel_position[axis];
+    }
+
+    Platform_MemZero(box, sizeof(*box));
+
+    box->hot_t = hot_t;
+    box->active_t = active_t;
+    box->hover_time = hover_time;
+    box->scroll_drag = scroll_drag;
+    box->view_off = view_off;
+    box->view_off_target = view_off_target;
+    box->first_touched_build_index = first_touched ? first_touched : ui->build_index;
+    box->last_touched_build_index = ui->build_index;
+    box->key = key;
+
+    box->rect = rect;
+    box->view_bounds = view_bounds;
+    box->text_scroll_x = text_scroll_x;
+    box->text_scroll_y = text_scroll_y;
+    box->pointer_chain = pointer_chain;
+    for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
+    {
+        box->computed_size[axis] = computed_size[axis];
+        box->computed_rel_position[axis] = computed_rel_position[axis];
+    }
+}
+
+// geometric hit test for one box (clip- and disabled-aware). This alone does
+// not know about boxes painted above it; UI_PointerOwnerResolve supplies the
+// occlusion gate used by UI_BoxMakeFromKey.
+function B32
+UI_BoxHovered(UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    if(box->flags & UI_BoxFlag_Disabled)
+    {
+        return false;
+    }
+
+    Rng2F32 rect = box->rect;
+    for(UI_Box *p = box->parent; p; p = p->parent)
+    {
+        if(p->flags & UI_BoxFlag_Clip)
+        {
+            rect = Rng2F32Intersect(rect, p->rect);
+        }
+    }
+
+    return Rng2F32Contains(rect, ui->input.mouse);
+}
+
+function B32
+UI_BoxInLayer(UI_Box *box, UI_Box *layer_root)
+{
+    if(layer_root == null)
+    {
+        return false;
+    }
+
+    for(UI_Box *p = box; p; p = p->parent)
+    {
+        if(p == layer_root)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Resolves the topmost painted box under the pointer from the previous frame's
+// geometry and build order, then marks that box and its ancestors as the only
+// ones allowed to be hovered this frame. Without this, every overlapping box
+// reports hover and a panel underneath would receive presses/clicks through the
+// panel covering it.
+//
+// Previous-frame geometry is used because interaction already works against the
+// previous layout (see UI_BoxReset): by the time a lower panel is built, a
+// higher panel that will cover it has not been built yet, so the current build
+// alone cannot know what occludes what.
+function void
+UI_PointerOwnerResolve(void)
+{
+    UI_State *ui = &g_ui;
+
+    // clear the chain resolved last frame; every live box was built last frame
+    // (UI_Prune removes the rest), so this covers the whole cache.
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        ui->build_boxes[i]->pointer_chain = false;
+    }
+
+    UI_Box *owner = null;
+    for(S64 i = (S64)ui->build_box_count - 1; i >= 0; --i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+
+        // layer roots are viewport-sized and would swallow every frame
+        if(box->parent == null) continue;
+        if(UI_BoxInLayer(box, ui->tooltip_root)) continue; // tooltips never own input
+        if(box->flags & UI_BoxFlag_PointerPassthrough) continue;
+
+        if(UI_BoxHovered(box))
+        {
+            B8 interactive = (box->flags & (UI_BoxFlag_Clickable |
+                                            UI_BoxFlag_CapturePointer |
+                                            UI_BoxFlag_Focusable)) != 0;
+            B8 opaque = (box->flags & UI_BoxFlag_DrawBackground) &&
+                        (box->bg.a * box->opacity > 0.01f);
+
+            // Transparent, non-interactive overlays do not own the pointer:
+            // keep searching downwards so widgets underneath stay hoverable.
+            if(interactive || opaque)
+            {
+                owner = box;
+                break;
+            }
+        }
+    }
+
+    ui->pointer_owner = owner;
+
+    for(UI_Box *box = owner; box; box = box->parent)
+    {
+        box->pointer_chain = true;
+    }
+}
+
+// Whether the UI wants the pointer this frame: the resolved owner or one of
+// its ancestors is interactive, or paints an opaque surface. Game code can use
+// this instead of rectangle checks to let clicks fall through transparent HUD
+// areas (e.g. a grid whose empty cells do not capture the mouse).
+function B32
+UI_PointerCaptured(void)
+{
+    for(UI_Box *box = g_ui.pointer_owner; box; box = box->parent)
+    {
+        if(box->flags & UI_BoxFlag_PointerPassthrough)
+        {
+            continue;
+        }
+
+        if(box->flags & (UI_BoxFlag_Clickable | UI_BoxFlag_CapturePointer | UI_BoxFlag_Focusable))
+        {
+            return true;
+        }
+
+        if((box->flags & UI_BoxFlag_DrawBackground) && box->bg.a > 0.01f)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Whether keyboard input belongs to the UI this frame: a text field has focus
+// or a widget already consumed key events. Apps should skip their own hotkeys
+// while this is true.
+function B8
+UI_WantsKeyboard(void)
+{
+    if(g_ui.key_events_eaten > 0)
+    {
+        return true;
+    }
+
+    if(UI_KeyMatch(g_ui.focus_key, UI_KeyZero()))
+    {
+        return false;
+    }
+
+    UI_Box *box = UI_CacheLookup(g_ui.focus_key);
+    return box != null && (box->flags & UI_BoxFlag_TextInput) != 0;
+}
+
+function void
+UI_PushBuildBox(UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    if(ui->build_box_count + 1 > ui->build_box_cap)
+    {
+        U64 new_cap = ui->build_box_cap * 2;
+        UI_Box **new_boxes = PushArray(ui->arena, UI_Box *, new_cap);
+        Platform_MemCopy(new_boxes, ui->build_boxes, ui->build_box_count * sizeof(UI_Box *));
+        ui->build_boxes = new_boxes;
+        ui->build_box_cap = new_cap;
+    }
+
+    ui->build_boxes[ui->build_box_count++] = box;
+}
+
+//
+// STACKS
+//
+
+function UI_Box *
+UI_TopParent(void)
+{
+    UI_State *ui = &g_ui;
+
+    if(ui->parent_stack_top < 0)
+    {
+        return null;
+    }
+
+    return ui->parent_stack[ui->parent_stack_top];
+}
+
+function UI_Box *
+UI_PushParent(UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->parent_stack_top + 1 < UI_STACK_CAP);
+    UI_Box *prev = UI_TopParent();
+    ui->parent_stack[++ui->parent_stack_top] = box;
+    return prev;
+}
+
+function UI_Box *
+UI_PopParent(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->parent_stack_top >= 0);
+    UI_Box *result = ui->parent_stack[ui->parent_stack_top];
+    ui->parent_stack_top -= 1;
+    return result;
+}
+
+function UI_Style *
+UI_TopStyle(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->style_stack_top >= 0);
+    return &ui->style_stack[ui->style_stack_top];
+}
+
+function void
+UI_PushStyle(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->style_stack_top + 1 < UI_STACK_CAP);
+    if(ui->style_stack_top < 0)
+    {
+        ui->style_stack[0] = UI_StyleDefault();
+        ui->style_stack_top = 0;
+        return;
+    }
+
+    ui->style_stack[ui->style_stack_top + 1] = ui->style_stack[ui->style_stack_top];
+    ui->style_stack_top += 1;
+}
+
+function void
+UI_PopStyle(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->style_stack_top >= 0);
+    ui->style_stack_top -= 1;
+}
+
+//
+// NEXT-BOX HELPERS
+//
+
+function void
+UI_NextClear(void)
+{
+    UI_State *ui = &g_ui;
+
+    Platform_MemZero(&ui->next, sizeof(ui->next));
+    ui->next.child_layout_axis = Axis2_COUNT;
+    ui->next.layout = UI_Layout_COUNT;
+}
+
+function void UI_SetNextPrefSize(Axis2 axis, UI_Size size) { g_ui.next.pref_size[axis] = size; }
+function void
+UI_SetNextChildLayoutAxis(Axis2 axis)
+{
+    g_ui.next.child_layout_axis = axis;
+    g_ui.next.layout = (axis == Axis2_X) ? UI_Layout_Row : UI_Layout_Column;
+}
+function void UI_SetNextLayoutKind(UI_LayoutKind layout)   { g_ui.next.layout = layout; }
+function void UI_SetNextFlags(UI_BoxFlags flags)           { g_ui.next.flags |= flags; }
+function void
+UI_SetNextPad(F32 pad)
+{
+    g_ui.next.padding = UI_PaddingAll(pad);
+    g_ui.next.has_padding = true;
+}
+function void UI_SetNextPadding(UI_Insets padding)          { g_ui.next.padding = padding; g_ui.next.has_padding = true; }
+function void UI_SetNextGap(F32 gap)                       { g_ui.next.child_gap = gap; g_ui.next.has_child_gap = true; }
+function void UI_SetNextAlign(Axis2 axis, UI_Align align)  { g_ui.next.align[axis] = align; g_ui.next.has_align[axis] = true; }
+function void UI_SetNextSelfAlign(Axis2 axis, UI_Align align) { g_ui.next.self_align[axis] = align; g_ui.next.has_self_align[axis] = true; }
+function void UI_SetNextBg(Vec4F32 color)                  { g_ui.next.bg = color; g_ui.next.has_bg = true; }
+function void UI_SetNextTextColor(Vec4F32 color)           { g_ui.next.text_color = color; g_ui.next.has_text_color = true; }
+function void UI_SetNextBorderColor(Vec4F32 color)         { g_ui.next.border_color = color; g_ui.next.has_border_color = true; }
+function void UI_SetNextOpacity(F32 opacity)               { g_ui.next.opacity = opacity; g_ui.next.has_opacity = true; }
+function void UI_SetNextTextScale(F32 scale)               { g_ui.next.text_scale = scale; g_ui.next.has_text_scale = true; }
+function void UI_SetNextTextVAlign(UI_VAlign align)        { g_ui.next.text_valign = align; g_ui.next.has_text_valign = true; }
+function void UI_SetNextHoverText(String8_View text)       { g_ui.next.hover_text = text; }
+
+function void
+UI_SetNextAttach(UI_Attach attach)
+{
+    g_ui.next.attach = attach;
+    g_ui.next.has_attach = true;
+    g_ui.next.has_fixed_position = false;
+}
+
+function void
+UI_SetNextAttachViewport(UI_AnchorPoint self, UI_AnchorPoint parent, Vec2F32 offset)
+{
+    UI_Attach attach = {};
+    attach.self = self;
+    attach.parent = parent;
+    attach.offset = offset;
+    attach.to_viewport = true;
+    UI_SetNextAttach(attach);
+}
+
+function void
+UI_SetNextImage(UI_Image image)
+{
+    if(image.tint.r == 0.0f && image.tint.g == 0.0f &&
+       image.tint.b == 0.0f && image.tint.a == 0.0f)
+    {
+        image.tint = V4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    g_ui.next.image = image;
+    g_ui.next.has_image = true;
+    g_ui.next.flags |= UI_BoxFlag_DrawImage;
+}
+
+function void
+UI_SetNextHoverTextF(char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    g_ui.next.hover_text = Str8_View_PushFV(g_ui.frame_arena, fmt, args);
+    va_end(args);
+}
+
+function void
+UI_SetNextViewSize(Vec2F32 size)
+{
+    g_ui.next.has_view_size = true;
+    g_ui.next.view_size = size;
+}
+
+function void
+UI_SetNextFixedPos(Vec2F32 p)
+{
+    g_ui.next.has_fixed_position = true;
+    g_ui.next.fixed_position = p;
+    g_ui.next.has_attach = false;
+}
+
+//
+// BOX CONSTRUCTION
+//
+
+function UI_Box *
+UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
+{
+    UI_State *ui = &g_ui;
+    UI_Box *parent = UI_TopParent();
+    UI_Style *style = UI_TopStyle();
+
+    Assertion(parent != null);
+
+    //- cache lookup
+    UI_Box *box = UI_CacheLookup(key);
+    if(box)
+    {
+        // two boxes in the same frame with the same key: builder bug (a label
+        // used twice, or two separators with the same id...)
+        if(box->last_touched_build_index == ui->build_index)
+        {
+            ui->key_collisions += 1;
+            printf("UI: duplicate box key %llx (collisions=%llu)\n",
+                   (unsigned long long)key.v,
+                   (unsigned long long)ui->key_collisions);
+        }
+
+        Assertion(box->last_touched_build_index != ui->build_index);
+    }
+    else
+    {
+        box = UI_BoxAlloc();
+        UI_CacheInsert(key, box);
+    }
+
+    UI_BoxReset(box, key);
+
+    //- tree
+    box->parent = parent;
+    DLL_PushBack(parent->first, parent->last, box);
+    parent->child_count += 1;
+
+    //- equipment
+    box->flags = flags | style->extra_flags | ui->next.flags;
+    box->pref_size[Axis2_X] = ui->next.pref_size[Axis2_X].kind != UI_SizeKind_Null ? ui->next.pref_size[Axis2_X] : style->pref_size[Axis2_X];
+    box->pref_size[Axis2_Y] = ui->next.pref_size[Axis2_Y].kind != UI_SizeKind_Null ? ui->next.pref_size[Axis2_Y] : style->pref_size[Axis2_Y];
+    box->layout = ui->next.layout != UI_Layout_COUNT ? ui->next.layout : style->layout;
+    box->child_layout_axis = (box->layout == UI_Layout_Row) ? Axis2_X : Axis2_Y;
+    box->padding = ui->next.has_padding ? ui->next.padding : style->padding;
+    box->child_gap = ui->next.has_child_gap ? ui->next.child_gap : style->child_gap;
+    box->opacity = ui->next.has_opacity ? ui->next.opacity : style->opacity;
+    box->text_scale = ui->next.has_text_scale ? ui->next.text_scale : style->text_scale;
+    box->text_valign = ui->next.has_text_valign ? ui->next.text_valign : style->text_valign;
+    box->fixed_position = ui->next.fixed_position;
+    box->has_attach = (B8)ui->next.has_attach;
+    box->attach = ui->next.attach;
+    box->has_image = (B8)ui->next.has_image;
+    box->image = ui->next.image;
+    box->bg = ui->next.has_bg ? ui->next.bg : style->bg;
+    box->text_color = ui->next.has_text_color ? ui->next.text_color : style->text_color;
+    box->border_color = ui->next.has_border_color ? ui->next.border_color : style->border_color;
+    box->text_align = style->text_align;
+    box->hover_text = ui->next.hover_text.length > 0
+                          ? Str8_View_CloneZ(ui->frame_arena, ui->next.hover_text)
+                          : ui->next.hover_text;
+    box->has_view_size = ui->next.has_view_size;
+    box->view_size = ui->next.view_size;
+
+    for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
+    {
+        box->child_align[axis] = ui->next.has_align[axis] ? ui->next.align[axis] : style->child_align[axis];
+        box->self_align[axis] = ui->next.has_self_align[axis] ? ui->next.self_align[axis] : UI_Align_Start;
+    }
+
+    //- terse conveniences
+    if(box->flags & UI_BoxFlag_LayoutRow)
+    {
+        box->layout = UI_Layout_Row;
+        box->child_layout_axis = Axis2_X;
+    }
+    if(box->flags & UI_BoxFlag_TextCenter) box->text_align = UI_TextAlign_Center;
+    if(box->flags & UI_BoxFlag_TextRight) box->text_align = UI_TextAlign_Right;
+
+    UI_NextClear();
+    UI_PushBuildBox(box);
+
+    box->hovered = box->pointer_chain && UI_BoxHovered(box);
+
+    //- remember the topmost hovered box (build order == paint order) so hover
+    //  text can be resolved after the whole tree has been built.
+    if(box->hovered && ui->tooltip_build_depth == 0)
+    {
+        ui->top_hover_box = box;
+    }
+
+    if(ui->popup_depth > 0 && box->hovered)
+    {
+        ui->popup_hovered = true;
+    }
+
+    return box;
+}
+
+function UI_Box *
+UI_BoxMake(UI_BoxFlags flags, String8_View string)
+{
+    UI_State *ui = &g_ui;
+    UI_Box *parent = UI_TopParent();
+
+    Assertion(parent != null);
+
+    //- key
+    UI_Key seed = parent ? parent->key : UI_KeyZero();
+    UI_Key key;
+
+    if(string.length != 0)
+    {
+        key = UI_KeyFromString(seed, string);
+    }
+    else
+    {
+        // keyless boxes (spacers, anonymous containers) still need stable keys.
+        // NOTE: these are keyed by sibling index, so inserting/removing
+        // anonymous siblings conditionally shifts their identity. Anything that
+        // needs to keep state across frames should carry a real label (or a
+        // '##name' suffix).
+        String8_View synthetic = Str8_View_PushF(ui->frame_arena, "##box_%llu", parent ? parent->child_count : 0);
+        key = UI_KeyFromString(seed, synthetic);
+    }
+
+    UI_Box *box = UI_BoxMakeFromKey(flags, key);
+    box->string = Str8_View_CloneZ(ui->frame_arena, string);
+
+    return box;
+}
+
+function UI_Box *
+UI_BoxMakeFV(UI_BoxFlags flags, char *fmt, va_list args)
+{
+    String8_View string = Str8_View_PushFV(g_ui.frame_arena, fmt, args);
+    return UI_BoxMake(flags, string);
+}
+
+function UI_Box *
+UI_BoxMakeF(UI_BoxFlags flags, char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    UI_Box *result = UI_BoxMakeFV(flags, fmt, args);
+    va_end(args);
+    return result;
+}
+
+//
+// INTERACTION
+//
+
+function UI_Signal
+UI_SignalFromBox(UI_Box *box)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Signal sig = {};
+    sig.box = box;
+    sig.mouse = ui->input.mouse;
+    sig.drag_delta = Vec2F32Sub(ui->input.mouse, ui->drag_start);
+
+    B32 over = box->hovered;
+
+    // while a dropdown is open, only it (and its trigger) may consume input;
+    // after clicking outside, the rest of that click is swallowed too.
+    B32 blocked = ui->suppress_input ||
+                  (ui->popup_open &&
+                   ui->popup_depth == 0 &&
+                   !UI_KeyMatch(box->key, ui->open_popup_key));
+
+    if(over)
+    {
+        sig.f |= UI_SignalFlag_MouseOver;
+    }
+
+    //- hot: last-built hovered clickable box wins, which matches paint order
+    if(!blocked && over && (box->flags & UI_BoxFlag_Clickable))
+    {
+        ui->next_hot_key = box->key;
+    }
+
+    //- flags reported from persistent interaction state
+    if(UI_KeyMatch(box->key, ui->hot_key))    sig.f |= UI_SignalFlag_Hot;
+    if(UI_KeyMatch(box->key, ui->active_key)) sig.f |= UI_SignalFlag_Active;
+
+    if(blocked)
+    {
+        return sig;
+    }
+
+    if(box->flags & UI_BoxFlag_Disabled)
+    {
+        return sig;
+    }
+
+    if(UI_KeyMatch(box->key, ui->active_key) && ui->input.left_down)
+    {
+        sig.f |= UI_SignalFlag_Dragging;
+    }
+
+    if(UI_KeyMatch(box->key, ui->focus_key))
+    {
+        sig.f |= UI_SignalFlag_Focused;
+
+        // keyboard activation behaves like a click (text inputs handle their
+        // own keys, so they are excluded)
+        if((box->flags & UI_BoxFlag_Focusable) &&
+           !(box->flags & UI_BoxFlag_TextInput) &&
+           ui->input.accept_pressed)
+        {
+            sig.f |= UI_SignalFlag_Pressed | UI_SignalFlag_Clicked;
+        }
+    }
+
+    if(over && ui->input.left_pressed)
+    {
+        sig.f |= UI_SignalFlag_Pressed;
+
+        if(box->flags & UI_BoxFlag_Focusable)
+        {
+            ui->focus_key = box->key;
+        }
+    }
+
+    if(UI_KeyMatch(box->key, ui->active_key) && ui->input.left_released)
+    {
+        sig.f |= UI_SignalFlag_Released;
+        if(over)
+        {
+            sig.f |= UI_SignalFlag_Clicked;
+        }
+    }
+
+    if(over && ui->input.right_pressed)
+    {
+        sig.f |= UI_SignalFlag_RightClicked;
+    }
+
+    return sig;
+}
+
+//
+// AUTOLAYOUT
+//
+
+function F32
+UI_PadStart(UI_Box *box, Axis2 axis)
+{
+    return axis == Axis2_X ? box->padding.l : box->padding.t;
+}
+
+function F32
+UI_PadEnd(UI_Box *box, Axis2 axis)
+{
+    return axis == Axis2_X ? box->padding.r : box->padding.b;
+}
+
+function F32
+UI_ContentSize(UI_Box *box, Axis2 axis)
+{
+    return Max(0.0f, box->computed_size[axis] - UI_PadStart(box, axis) - UI_PadEnd(box, axis));
+}
+
+function B32
+UI_BoxFloatingOn(UI_Box *box, Axis2 axis)
+{
+    return (box->flags & (UI_BoxFlag_FloatingX << axis)) != 0;
+}
+
+function U32
+UI_VisibleChildCount(UI_Box *box, Axis2 axis)
+{
+    U32 count = 0;
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        if(UI_BoxFloatingOn(child, axis)) continue;
+        count += 1;
+    }
+    return count;
+}
+
+function F32
+UI_SizeMinFor(UI_Box *box, Axis2 axis)
+{
+    UI_Size size = box->pref_size[axis];
+    if(size.min >= 0.0f)
+    {
+        return size.min;
+    }
+    return size.strictness * box->computed_size[axis];
+}
+
+function F32
+UI_SizeMaxFor(UI_Box *box, Axis2 axis)
+{
+    UI_Size size = box->pref_size[axis];
+    return size.max >= 0.0f ? size.max : 1.0e30f;
+}
+
+function void
+UI_ClampComputedSize(UI_Box *box, Axis2 axis)
+{
+    F32 min = UI_SizeMinFor(box, axis);
+    F32 max = UI_SizeMaxFor(box, axis);
+    box->computed_size[axis] = Clamp(min, box->computed_size[axis], Max(min, max));
+}
+
+function Vec2F32
+UI_BoxTextSize(UI_Box *box)
+{
+    if(!box->text_size_valid)
+    {
+        box->text_size = TT_FontMeasureText(g_ui.font, UI_DisplayPartFromString(box->string));
+        box->text_size_valid = true;
+    }
+    return box->text_size;
+}
+
+function void
+UI_CalcSizesStandalone(UI_Box *box, Axis2 axis)
+{
+    UI_Size size = box->pref_size[axis];
+
+    switch(size.kind)
+    {
+        default: break;
+
+        case UI_SizeKind_Pixels:
+        {
+            box->computed_size[axis] = size.value;
+        } break;
+
+        case UI_SizeKind_TextContent:
+        {
+            Vec2F32 dim = UI_BoxTextSize(box);
+            F32 pad = (axis == Axis2_X) ? (box->padding.l + box->padding.r)
+                                        : (box->padding.t + box->padding.b);
+            box->computed_size[axis] = (axis == Axis2_X ? dim.x : dim.y) * box->text_scale + size.value + pad;
+        } break;
+
+        case UI_SizeKind_Fill:
+        {
+            box->computed_size[axis] = 0.0f;
+        } break;
+
+        case UI_SizeKind_Null:
+        {
+            if(!box->first && box->string.length > 0)
+            {
+                Vec2F32 dim = UI_BoxTextSize(box);
+                F32 pad = (axis == Axis2_X) ? (box->padding.l + box->padding.r)
+                                            : (box->padding.t + box->padding.b);
+                box->computed_size[axis] = (axis == Axis2_X ? dim.x : dim.y) * box->text_scale + pad;
+            }
+            else
+            {
+                // containers are resolved by the downwards-dependent pass.
+                box->computed_size[axis] = 0.0f;
+            }
+        } break;
+    }
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_CalcSizesStandalone(child, axis);
+    }
+}
+
+function void
+UI_CalcSizesUpwards(UI_Box *box, Axis2 axis)
+{
+    // NOTE: ParentPct resolves against the nearest ancestor with a fixed size
+    // (pixels/text/pct) or the viewport. It runs before containers get their
+    // size in the downwards pass, so a UI_Pct inside an auto-sized container
+    // resolves against that fixed ancestor (often the viewport), not against
+    // the immediate parent. Use Pixels/Fill/ChildrenSum inside auto parents.
+    if(box->pref_size[axis].kind == UI_SizeKind_ParentPct)
+    {
+        UI_Box *fixed_parent = null;
+        for(UI_Box *p = box->parent; p; p = p->parent)
+        {
+            UI_SizeKind kind = p->pref_size[axis].kind;
+            if(kind == UI_SizeKind_Pixels ||
+               kind == UI_SizeKind_TextContent ||
+               kind == UI_SizeKind_ParentPct)
+            {
+                fixed_parent = p;
+                break;
+            }
+        }
+
+        F32 parent_size = fixed_parent
+                              ? UI_ContentSize(fixed_parent, axis)
+                              : (axis == Axis2_X ? Rng2F32Width(g_ui.viewport) : Rng2F32Height(g_ui.viewport));
+
+        box->computed_size[axis] = parent_size * box->pref_size[axis].value;
+    }
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_CalcSizesUpwards(child, axis);
+    }
+}
+
+function void
+UI_CalcSizesDownwards(UI_Box *box, Axis2 axis)
+{
+    // post-order: children first
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_CalcSizesDownwards(child, axis);
+    }
+
+    B32 children_sum = (box->pref_size[axis].kind == UI_SizeKind_ChildrenSum) ||
+                       (box->pref_size[axis].kind == UI_SizeKind_Null && box->first);
+
+    if(children_sum)
+    {
+        F32 sum = 0.0f;
+        U32 visible_count = UI_VisibleChildCount(box, axis);
+
+        if(box->layout == UI_Layout_Overlay)
+        {
+            for(UI_Box *child = box->first; child; child = child->next)
+            {
+                if(UI_BoxFloatingOn(child, axis)) continue;
+                sum = Max(sum, child->computed_size[axis]);
+            }
+        }
+        else if(axis == box->child_layout_axis)
+        {
+            for(UI_Box *child = box->first; child; child = child->next)
+            {
+                if(UI_BoxFloatingOn(child, axis)) continue;
+                sum += child->computed_size[axis];
+            }
+
+            if(visible_count > 1)
+            {
+                sum += box->child_gap * (F32)(visible_count - 1);
+            }
+        }
+        else
+        {
+            for(UI_Box *child = box->first; child; child = child->next)
+            {
+                if(UI_BoxFloatingOn(child, axis)) continue;
+                sum = Max(sum, child->computed_size[axis]);
+            }
+        }
+
+        box->computed_size[axis] = sum + UI_PadStart(box, axis) + UI_PadEnd(box, axis);
+    }
+}
+
+function void
+UI_ResolveFillChildren(UI_Box *box, Axis2 axis)
+{
+    U32 fill_count = 0;
+    U32 visible_count = UI_VisibleChildCount(box, axis);
+    F32 total_weight = 0.0f;
+    F32 fixed = 0.0f;
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        if(UI_BoxFloatingOn(child, axis)) continue;
+        if(child->pref_size[axis].kind == UI_SizeKind_Fill)
+        {
+            fill_count += 1;
+            total_weight += child->pref_size[axis].weight;
+            child->flex_assigned = 0.0f;
+            child->flex_clamped = false;
+        }
+        else
+        {
+            fixed += child->computed_size[axis];
+        }
+    }
+
+    if(fill_count == 0)
+    {
+        return;
+    }
+
+    if(visible_count > 1)
+    {
+        fixed += box->child_gap * (F32)(visible_count - 1);
+    }
+
+    F32 free = UI_ContentSize(box, axis) - fixed;
+    if(free <= 0.0f)
+    {
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            if(child->pref_size[axis].kind == UI_SizeKind_Fill)
+            {
+                child->computed_size[axis] = UI_SizeMinFor(child, axis);
+            }
+        }
+        return;
+    }
+
+    F32 remaining = free;
+
+    for(S32 iteration = 0; iteration < 8; iteration += 1)
+    {
+        F32 active_weight = 0.0f;
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            if(child->pref_size[axis].kind != UI_SizeKind_Fill) continue;
+            if(child->flex_clamped) continue;
+            active_weight += child->pref_size[axis].weight;
+        }
+
+        if(active_weight <= 0.0f)
+        {
+            break;
+        }
+
+        F32 share = remaining / active_weight;
+        F32 used = 0.0f;
+        B32 clamped_any = false;
+
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            UI_Size size = child->pref_size[axis];
+            if(size.kind != UI_SizeKind_Fill || child->flex_clamped) continue;
+
+            F32 desired = child->computed_size[axis] + share * size.weight;
+            F32 min = UI_SizeMinFor(child, axis);
+            F32 max = UI_SizeMaxFor(child, axis);
+            F32 clamped = Clamp(min, desired, Max(min, max));
+            used += clamped - child->computed_size[axis];
+            child->computed_size[axis] = clamped;
+
+            if(clamped != desired)
+            {
+                child->flex_clamped = true;
+                clamped_any = true;
+            }
+        }
+
+        remaining -= used;
+
+        if(!clamped_any || remaining <= 0.001f)
+        {
+            break;
+        }
+    }
+}
+
+function void
+UI_ResolveFlex(UI_Box *box, Axis2 axis)
+{
+    if(box->layout == UI_Layout_Overlay)
+    {
+        F32 content = UI_ContentSize(box, axis);
+
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+
+            B32 stretch = (child->self_align[axis] == UI_Align_Stretch);
+            if(child->pref_size[axis].kind == UI_SizeKind_Fill || stretch)
+            {
+                F32 min = UI_SizeMinFor(child, axis);
+                F32 max = UI_SizeMaxFor(child, axis);
+                child->computed_size[axis] = Clamp(min, content, Max(min, max));
+            }
+        }
+    }
+    else if(axis == box->child_layout_axis)
+    {
+        UI_ResolveFillChildren(box, axis);
+    }
+    else
+    {
+        F32 content = UI_ContentSize(box, axis);
+        B32 stretch = (box->child_align[axis] == UI_Align_Stretch);
+
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            if(child->pref_size[axis].kind == UI_SizeKind_Fill || stretch)
+            {
+                F32 min = UI_SizeMinFor(child, axis);
+                F32 max = UI_SizeMaxFor(child, axis);
+                child->computed_size[axis] = Clamp(min, content, Max(min, max));
+            }
+        }
+    }
+
+    UI_ClampComputedSize(box, axis);
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_ResolveFlex(child, axis);
+    }
+}
+
+function void
+UI_EnforceConstraints(UI_Box *box, Axis2 axis)
+{
+    B32 allow_overflow = (box->flags & (UI_BoxFlag_AllowOverflowX << axis)) != 0;
+    F32 allowed = UI_ContentSize(box, axis);
+
+    if(box->layout == UI_Layout_Overlay)
+    {
+        if(!allow_overflow)
+        {
+            for(UI_Box *child = box->first; child; child = child->next)
+            {
+                if(UI_BoxFloatingOn(child, axis)) continue;
+                F32 min = UI_SizeMinFor(child, axis);
+                F32 fixup = Max(0.0f, child->computed_size[axis] - allowed);
+                child->computed_size[axis] = Max(min, child->computed_size[axis] - fixup);
+            }
+        }
+    }
+    //- children must not exceed the parent's content box on the non-layout axis
+    else if(axis != box->child_layout_axis && !allow_overflow)
+    {
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            F32 violation = child->computed_size[axis] - allowed;
+            F32 fixup = Clamp(0.0f, violation, child->computed_size[axis]);
+            if(fixup > 0.0f)
+            {
+                child->computed_size[axis] -= fixup;
+            }
+        }
+    }
+
+    //- children must fit along the layout axis; shrink proportionally to the
+    //  flexible part (size - min) so "strict" boxes keep their size.
+    if(axis == box->child_layout_axis && box->layout != UI_Layout_Overlay && !allow_overflow)
+    {
+        F32 total = 0.0f;
+        F32 total_weighted = 0.0f;
+        U32 visible_count = UI_VisibleChildCount(box, axis);
+
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            total += child->computed_size[axis];
+            F32 min = UI_SizeMinFor(child, axis);
+            total_weighted += Max(0.0f, child->computed_size[axis] - min);
+        }
+
+        if(visible_count > 1)
+        {
+            total += box->child_gap * (F32)(visible_count - 1);
+        }
+
+        F32 violation = total - allowed;
+        if(violation > 0.0f && total_weighted > 0.0f)
+        {
+            F32 fixup_pct = Clamp(0.0f, violation / total_weighted, 1.0f);
+            for(UI_Box *child = box->first; child; child = child->next)
+            {
+                if(UI_BoxFloatingOn(child, axis)) continue;
+                F32 min = UI_SizeMinFor(child, axis);
+                F32 fixable = Max(0.0f, child->computed_size[axis] - min);
+                if(fixable > 0.0f)
+                {
+                    child->computed_size[axis] -= fixable * fixup_pct;
+                }
+            }
+        }
+    }
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_EnforceConstraints(child, axis);
+    }
+}
+
+function void
+UI_PositionRec(UI_Box *box, Axis2 axis)
+{
+    F32 pad_start = UI_PadStart(box, axis);
+    F32 content = UI_ContentSize(box, axis);
+    F32 layout_position = pad_start;
+    F32 bounds = 0.0f;
+    F32 view_off = Floor(box->view_off.v[axis]);
+
+    // table header: follow the body's horizontal scroll one frame behind
+    if(axis == Axis2_X)
+    {
+        view_off += Floor(box->scroll_sync_x);
+    }
+
+    U32 visible_count = UI_VisibleChildCount(box, axis);
+    F32 content_extent = 0.0f;
+
+    if(box->layout == UI_Layout_Overlay)
+    {
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            content_extent = Max(content_extent, child->computed_size[axis]);
+        }
+    }
+    else if(axis == box->child_layout_axis)
+    {
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            content_extent += child->computed_size[axis];
+        }
+
+        if(visible_count > 1)
+        {
+            content_extent += box->child_gap * (F32)(visible_count - 1);
+        }
+    }
+    else
+    {
+        for(UI_Box *child = box->first; child; child = child->next)
+        {
+            if(UI_BoxFloatingOn(child, axis)) continue;
+            content_extent = Max(content_extent, child->computed_size[axis]);
+        }
+    }
+
+    F32 extra = Max(0.0f, content - content_extent);
+    F32 group_offset = (box->layout == UI_Layout_Overlay)
+                           ? 0.0f
+                           : UI_AlignFactor(box->child_align[axis]) * extra;
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        B32 floating = UI_BoxFloatingOn(child, axis);
+
+        if(!floating)
+        {
+            if(box->layout == UI_Layout_Overlay)
+            {
+                F32 child_extra = Max(0.0f, content - child->computed_size[axis]);
+                child->computed_rel_position[axis] = pad_start +
+                                                     UI_AlignFactor(child->self_align[axis]) * child_extra;
+                bounds = Max(bounds, child->computed_size[axis]);
+            }
+            else if(axis == box->child_layout_axis)
+            {
+                child->computed_rel_position[axis] = layout_position + group_offset;
+                layout_position += child->computed_size[axis] + box->child_gap;
+                bounds = content_extent;
+            }
+            else
+            {
+                F32 child_extra = Max(0.0f, content - child->computed_size[axis]);
+                child->computed_rel_position[axis] = pad_start +
+                                                     UI_AlignFactor(box->child_align[axis]) * child_extra;
+                bounds = content_extent;
+            }
+        }
+        else
+        {
+            child->computed_rel_position[axis] = child->fixed_position.v[axis];
+        }
+
+        F32 child_p0;
+
+        if(floating && child->has_attach)
+        {
+            Rng2F32 attach_parent = child->attach.to_viewport ? g_ui.viewport : box->rect;
+            F32 parent_size = (axis == Axis2_X) ? Rng2F32Width(attach_parent)
+                                                : Rng2F32Height(attach_parent);
+            F32 parent_anchor = attach_parent.p0.v[axis] +
+                                UI_AnchorFactor(child->attach.parent, axis) * parent_size;
+            F32 self_anchor = UI_AnchorFactor(child->attach.self, axis) * child->computed_size[axis];
+
+            child_p0 = parent_anchor - self_anchor + child->attach.offset.v[axis];
+            child->computed_rel_position[axis] = child_p0 - box->rect.p0.v[axis];
+        }
+        else
+        {
+            F32 skip_view_off = (child->flags & (UI_BoxFlag_SkipViewOffX << axis)) ? 0.0f : view_off;
+            child_p0 = box->rect.p0.v[axis] + child->computed_rel_position[axis] - skip_view_off;
+        }
+
+        // floating boxes can be pinned to the viewport (tooltips, popups)
+        if(child->flags & UI_BoxFlag_KeepOnScreen)
+        {
+            F32 view_size = (axis == Axis2_X ? Rng2F32Width(g_ui.viewport) : Rng2F32Height(g_ui.viewport));
+            F32 clamped = Clamp(0.0f, child_p0, Max(0.0f, view_size - child->computed_size[axis]));
+            child->computed_rel_position[axis] += clamped - child_p0;
+            child_p0 = clamped;
+        }
+
+        child->rect.p0.v[axis] = Floor(child_p0);
+        // round the far edge up: a box must never end up narrower than its
+        // computed size, or text-sized boxes get truncated by a subpixel.
+        child->rect.p1.v[axis] = Floor(child->rect.p0.v[axis] + child->computed_size[axis] + 0.999f);
+    }
+
+    box->view_bounds.v[axis] = box->has_view_size ? box->view_size.v[axis] : bounds;
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_PositionRec(child, axis);
+    }
+}
+
+function void
+UI_LayoutRoot(UI_Box *root)
+{
+    root->computed_size[Axis2_X] = Rng2F32Width(g_ui.viewport);
+    root->computed_size[Axis2_Y] = Rng2F32Height(g_ui.viewport);
+
+    for(S32 axis = Axis2_X; axis < Axis2_COUNT; axis += 1)
+    {
+        UI_CalcSizesStandalone(root, (Axis2)axis);
+        UI_CalcSizesUpwards(root, (Axis2)axis);
+        UI_CalcSizesDownwards(root, (Axis2)axis);
+        UI_ResolveFlex(root, (Axis2)axis);
+        UI_EnforceConstraints(root, (Axis2)axis);
+        UI_PositionRec(root, (Axis2)axis);
+    }
+}
+
+//
+// SCROLL / ANIMATION / PRUNE
+//
+
+function void
+UI_ScrollUpdate(void)
+{
+    UI_State *ui = &g_ui;
+
+    //- wheel goes to the topmost hovered scrollable box (last built wins),
+    //  unless a box built later (e.g. a floating window) covers it.
+    if(ui->input.wheel != 0)
+    {
+        S32 hot_index = -1;
+        for(U64 i = 0; i < ui->build_box_count; ++i)
+        {
+            if(UI_KeyMatch(ui->build_boxes[i]->key, ui->hot_key))
+            {
+                hot_index = (S32)i;
+            }
+        }
+
+        for(S64 i = (S64)ui->build_box_count - 1; i >= 0; --i)
+        {
+            UI_Box *box = ui->build_boxes[i];
+            if(!box->hovered) continue;
+            if(!(box->flags & UI_BoxFlag_Scroll)) continue;
+
+            if(hot_index > (S32)i)
+            {
+                B32 hot_is_inside = false;
+                for(UI_Box *p = ui->build_boxes[hot_index]; p; p = p->parent)
+                {
+                    if(p == box)
+                    {
+                        hot_is_inside = true;
+                        break;
+                    }
+                }
+
+                if(!hot_is_inside)
+                {
+                    break;
+                }
+            }
+
+            B32 scroll_x = (box->flags & UI_BoxFlag_ScrollX) != 0;
+            B32 scroll_y = (box->flags & UI_BoxFlag_ScrollY) != 0;
+            B32 can_x = scroll_x &&
+                        (box->view_bounds.x - UI_ContentSize(box, Axis2_X) > 0.5f);
+            B32 can_y = scroll_y &&
+                        (box->view_bounds.y - UI_ContentSize(box, Axis2_Y) > 0.5f);
+
+            // Shift selects the horizontal axis when the box can scroll both
+            // ways; a horizontal-only box always uses the wheel.
+            if(can_x && (ui->input.shift_down || !can_y))
+            {
+                box->view_off_target.x -= (F32)ui->input.wheel * 48.0f;
+            }
+            else if(can_y)
+            {
+                box->view_off_target.y -= (F32)ui->input.wheel * 48.0f;
+            }
+            break;
+        }
+    }
+
+    F32 f = 1.0f - expf(-18.0f * ui->dt);
+    f = Clamp(0.0f, f, 1.0f);
+
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+        if(!(box->flags & UI_BoxFlag_Scroll)) continue;
+
+        if(box->flags & UI_BoxFlag_ScrollX)
+        {
+            F32 max_off = Max(0.0f, box->view_bounds.x - UI_ContentSize(box, Axis2_X));
+            box->view_off_target.x = Clamp(0.0f, box->view_off_target.x, max_off);
+            box->view_off.x += (box->view_off_target.x - box->view_off.x) * f;
+            if(Abs(box->view_off_target.x - box->view_off.x) < 0.05f) box->view_off.x = box->view_off_target.x;
+        }
+
+        if(box->flags & UI_BoxFlag_ScrollY)
+        {
+            F32 max_off = Max(0.0f, box->view_bounds.y - UI_ContentSize(box, Axis2_Y));
+            box->view_off_target.y = Clamp(0.0f, box->view_off_target.y, max_off);
+            box->view_off.y += (box->view_off_target.y - box->view_off.y) * f;
+            if(Abs(box->view_off_target.y - box->view_off.y) < 0.05f) box->view_off.y = box->view_off_target.y;
+        }
+    }
+}
+
+//
+// SCROLLBARS
+//
+
+typedef struct UI_ScrollbarGeom
+{
+    B32 valid;
+    Axis2 axis;
+    F32 track_len;
+    F32 thumb_len;
+    F32 thumb_pos;
+    F32 max_off;
+    Rng2F32 track;
+    Rng2F32 thumb;
+} UI_ScrollbarGeom;
+
+// Geometry is derived from the bar's rect and its parent's current scroll
+// state. Interaction reads the previous layout, drawing reads the current one,
+// exactly like the rest of the UI.
+function UI_ScrollbarGeom
+UI_ScrollbarGeomFromBox(UI_Box *bar)
+{
+    UI_ScrollbarGeom g = {};
+
+    if(bar == null || bar->parent == null)
+    {
+        return g;
+    }
+
+    Axis2 axis;
+    if(bar->flags & UI_BoxFlag_ScrollbarY)
+    {
+        axis = Axis2_Y;
+    }
+    else if(bar->flags & UI_BoxFlag_ScrollbarX)
+    {
+        axis = Axis2_X;
+    }
+    else
+    {
+        return g;
+    }
+
+    UI_Box *content = bar->parent;
+    F32 view = UI_ContentSize(content, axis);
+    F32 total = content->view_bounds.v[axis];
+
+    g.axis = axis;
+    if(view <= 0.0f || total <= view)
+    {
+        return g;
+    }
+
+    Rng2F32 rect = bar->rect;
+    F32 minor = (axis == Axis2_Y) ? Rng2F32Width(rect) : Rng2F32Height(rect);
+    F32 major = (axis == Axis2_Y) ? Rng2F32Height(rect) : Rng2F32Width(rect);
+    F32 margin = Min(UI_Em(ui_scrollbar_margin_em), Max(0.0f, minor * 0.25f));
+    F32 track_len = Max(0.0f, major - margin * 2.0f);
+
+    F32 min_thumb = Min(track_len, UI_Em(ui_scrollbar_min_thumb_em));
+    F32 thumb_len = Clamp(min_thumb, track_len * (view / total), track_len);
+    F32 max_off = Max(0.0f, total - view);
+    F32 t = (max_off > 0.0f) ? Clamp(0.0f, content->view_off.v[axis] / max_off, 1.0f) : 0.0f;
+    F32 thumb_pos = t * Max(0.0f, track_len - thumb_len);
+
+    g.valid = true;
+    g.track_len = track_len;
+    g.thumb_len = thumb_len;
+    g.thumb_pos = thumb_pos;
+    g.max_off = max_off;
+
+    if(axis == Axis2_Y)
+    {
+        g.track = Rng2F32FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
+                                  Max(0.0f, minor - margin * 2.0f), track_len);
+        g.thumb = Rng2F32FromXYWH(g.track.p0.x, g.track.p0.y + thumb_pos,
+                                  Rng2F32Width(g.track), thumb_len);
+    }
+    else
+    {
+        g.track = Rng2F32FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
+                                  track_len, Max(0.0f, minor - margin * 2.0f));
+        g.thumb = Rng2F32FromXYWH(g.track.p0.x + thumb_pos, g.track.p0.y,
+                                  thumb_len, Rng2F32Height(g.track));
+    }
+
+    return g;
+}
+
+function void
+UI_ScrollbarThumbDraw(R_DrawList *dl, UI_Box *bar)
+{
+    UI_ScrollbarGeom g = UI_ScrollbarGeomFromBox(bar);
+    if(!g.valid)
+    {
+        return;
+    }
+
+    Vec4F32 color = Vec4F32Lerp(ui_scrollbar_thumb, ui_scrollbar_thumb_hot, bar->hot_t);
+    color = Vec4F32Lerp(color, ui_scrollbar_thumb_active, bar->active_t);
+    R_PushRect(dl, g.thumb, UI_ColorOpacity(color, bar->opacity));
+}
+
+function void
+UI_ScrollbarHandleInput(UI_Box *bar, UI_Signal sig)
+{
+    UI_State *ui = &g_ui;
+    UI_Box *content = bar->parent;
+
+    if(content == null)
+    {
+        return;
+    }
+
+    UI_ScrollbarGeom g = UI_ScrollbarGeomFromBox(bar);
+    if(!g.valid || g.max_off <= 0.0f)
+    {
+        bar->scroll_drag = false;
+        return;
+    }
+
+    Axis2 axis = g.axis;
+
+    if(ui_pressed(sig))
+    {
+        B32 on_thumb = Rng2F32Contains(g.thumb, sig.mouse);
+        bar->scroll_drag = on_thumb;
+
+        if(!on_thumb)
+        {
+            F32 view = content->computed_size[axis];
+            F32 dir = (sig.mouse.v[axis] < g.thumb.p0.v[axis]) ? -1.0f : 1.0f;
+            F32 target = content->view_off_target.v[axis] + dir * view * 0.9f;
+            content->view_off_target.v[axis] = Clamp(0.0f, target, g.max_off);
+        }
+    }
+
+    if(ui_active(sig) && ui->input.left_down && bar->scroll_drag)
+    {
+        F32 scrollable = g.track_len - g.thumb_len;
+        if(scrollable > 0.5f)
+        {
+            F32 delta = ui->input.mouse_delta.v[axis] * (g.max_off / scrollable);
+            F32 target = Clamp(0.0f, content->view_off_target.v[axis] + delta, g.max_off);
+            content->view_off_target.v[axis] = target;
+            content->view_off.v[axis] = target; // direct thumb tracking while dragging
+        }
+    }
+
+    if(!ui->input.left_down)
+    {
+        bar->scroll_drag = false;
+    }
+}
+
+// Builds a scrollbar for one axis of a scrollable box. Call it after the
+// scrollable content (as the last child) so painting, hit-testing and the
+// anonymous-key ordering all stay correct.
+function void
+UI_Scrollbar(UI_Box *scroll_box, Axis2 axis)
+{
+    Assertion(scroll_box != null);
+    Assertion(axis == Axis2_X || axis == Axis2_Y);
+    Assertion((scroll_box->flags & (UI_BoxFlag_ScrollX << axis)) != 0);
+
+    F32 view = UI_ContentSize(scroll_box, axis);
+    F32 total = scroll_box->view_bounds.v[axis];
+
+    if(view <= 0.0f || total - view <= 0.5f)
+    {
+        return;
+    }
+
+    F32 thickness = UI_Em(ui_scrollbar_thickness_em);
+    F32 margin = UI_Em(ui_scrollbar_margin_em);
+
+    Axis2 other = (axis == Axis2_Y) ? Axis2_X : Axis2_Y;
+    B32 other_overflow = (scroll_box->flags & (UI_BoxFlag_ScrollX << other)) != 0 &&
+                         (scroll_box->view_bounds.v[other] - UI_ContentSize(scroll_box, other) > 0.5f);
+
+    F32 x;
+    F32 y;
+    F32 w;
+    F32 h;
+
+    if(axis == Axis2_Y)
+    {
+        w = thickness;
+        h = Max(1.0f, scroll_box->computed_size[Axis2_Y] - margin * 2.0f - (other_overflow ? thickness : 0.0f));
+        x = scroll_box->computed_size[Axis2_X] - thickness - margin;
+        y = margin;
+    }
+    else
+    {
+        w = Max(1.0f, scroll_box->computed_size[Axis2_X] - margin * 2.0f - (other_overflow ? thickness : 0.0f));
+        h = thickness;
+        x = margin;
+        y = scroll_box->computed_size[Axis2_Y] - thickness - margin;
+    }
+
+    UI_PushParent(scroll_box);
+    {
+        UI_SetNextFlags(UI_BoxFlag_Floating |
+                        UI_BoxFlag_SkipViewOff |
+                        UI_BoxFlag_Clickable |
+                        UI_BoxFlag_DrawBackground |
+                        (axis == Axis2_Y ? UI_BoxFlag_ScrollbarY : UI_BoxFlag_ScrollbarX));
+        UI_SetNextPrefSize(Axis2_X, UI_Px(w, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px(h, 1.0f));
+        UI_SetNextFixedPos(V2(x, y));
+        UI_SetNextPad(0.0f);
+        UI_SetNextBg(ui_scrollbar_track);
+
+        UI_Box *bar = UI_BoxMake(0, axis == Axis2_Y ? S("###scrollbar_y") : S("###scrollbar_x"));
+        UI_Signal sig = UI_SignalFromBox(bar);
+        UI_ScrollbarHandleInput(bar, sig);
+    }
+    UI_PopParent();
+}
+
+function void
+UI_Animate(void)
+{
+    UI_State *ui = &g_ui;
+
+    F32 hot_rate = 25.0f;
+    F32 active_rate = 35.0f;
+    F32 hot_f = Clamp(0.0f, 1.0f - expf(-hot_rate * ui->dt), 1.0f);
+    F32 active_f = Clamp(0.0f, 1.0f - expf(-active_rate * ui->dt), 1.0f);
+
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+
+        F32 hot_target = UI_KeyMatch(box->key, ui->hot_key) ? 1.0f : 0.0f;
+        F32 active_target = UI_KeyMatch(box->key, ui->active_key) ? 1.0f : 0.0f;
+
+        box->hot_t += (hot_target - box->hot_t) * hot_f;
+        box->active_t += (active_target - box->active_t) * active_f;
+
+        if(Abs(box->hot_t - hot_target) < 0.002f) box->hot_t = hot_target;
+        if(Abs(box->active_t - active_target) < 0.002f) box->active_t = active_target;
+
+        box->hover_time = box->hovered ? box->hover_time + ui->dt : 0.0f;
+    }
+}
+
+// Tab / arrows move keyboard focus through focusable boxes, in build order.
+function void
+UI_FocusUpdate(void)
+{
+    UI_State *ui = &g_ui;
+
+    // a widget (text input, table) already handled keys this frame: don't also
+    // move focus with the same arrow/tab presses.
+    if(ui->key_events_eaten > 0)
+    {
+        return;
+    }
+
+    if(!ui->input.tab_pressed && !ui->input.nav_prev_pressed && !ui->input.nav_next_pressed)
+    {
+        return;
+    }
+
+    S32 focusable_count = 0;
+    S32 current_index = -1;
+
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+        if(!(box->flags & UI_BoxFlag_Focusable)) continue;
+        if(box->flags & UI_BoxFlag_Disabled) continue;
+        if(UI_KeyMatch(box->key, ui->focus_key)) current_index = focusable_count;
+        focusable_count += 1;
+    }
+
+    if(focusable_count == 0)
+    {
+        ui->focus_key = UI_KeyZero();
+        return;
+    }
+
+    S32 step = ui->input.nav_prev_pressed ? -1 : 1;
+    S32 next_index = 0;
+
+    if(current_index >= 0)
+    {
+        next_index = current_index + step;
+        if(next_index < 0) next_index = focusable_count - 1;
+        if(next_index >= focusable_count) next_index = 0;
+    }
+
+    S32 seen = 0;
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+        if(!(box->flags & UI_BoxFlag_Focusable)) continue;
+        if(box->flags & UI_BoxFlag_Disabled) continue;
+        if(seen == next_index)
+        {
+            ui->focus_key = box->key;
+            break;
+        }
+        seen += 1;
+    }
+}
+
+function void
+UI_Prune(void)
+{
+    UI_State *ui = &g_ui;
+
+    // The pointer owner resolved at UI_Begin can stop being built this frame
+    // (and is then freed below). Drop it so nothing can read a freed box after
+    // UI_End (e.g. app code calling UI_PointerCaptured() during its draw pass).
+    ui->pointer_owner = null;
+
+    for(U64 slot = 0; slot < ui->table_cap; ++slot)
+    {
+        UI_CacheEntry *prev = null;
+        UI_CacheEntry *entry = ui->table[slot];
+
+        while(entry)
+        {
+            UI_CacheEntry *next = entry->next;
+
+            if(entry->box->last_touched_build_index != ui->build_index)
+            {
+                if(prev)
+                {
+                    prev->next = next;
+                }
+                else
+                {
+                    ui->table[slot] = next;
+                }
+
+                UI_BoxFree(entry->box);
+
+                entry->next = ui->free_entries;
+                ui->free_entries = entry;
+            }
+            else
+            {
+                prev = entry;
+            }
+
+            entry = next;
+        }
+    }
+}
+
+//
+// FRAME
+//
+
+function void UI_DebugDump(void);
+
+// a root box is a viewport-sized box with no parent; it is the anchor for a
+// whole layer (main UI, popups, tooltips). Layers are painted in order.
+function UI_Box *
+UI_MakeRoot(UI_Key key, Rng2F32 viewport)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Box *box = UI_CacheLookup(key);
+
+    if(box)
+    {
+        Assertion(box->last_touched_build_index != ui->build_index);
+    }
+    else
+    {
+        box = UI_BoxAlloc();
+        UI_CacheInsert(key, box);
+    }
+
+    UI_BoxReset(box, key);
+
+    box->pref_size[Axis2_X] = UI_Px(Rng2F32Width(viewport), 1.0f);
+    box->pref_size[Axis2_Y] = UI_Px(Rng2F32Height(viewport), 1.0f);
+    box->computed_size[Axis2_X] = Rng2F32Width(viewport);
+    box->computed_size[Axis2_Y] = Rng2F32Height(viewport);
+    box->rect = viewport;
+    box->child_layout_axis = Axis2_Y;
+    box->layout = UI_Layout_Column;
+    box->padding = UI_PaddingAll(0.0f);
+    box->child_gap = 0.0f;
+    box->opacity = 1.0f;
+    box->text_scale = 1.0f;
+    box->text_valign = UI_VAlign_Center;
+    for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
+    {
+        box->child_align[axis] = UI_Align_Start;
+        box->self_align[axis] = UI_Align_Start;
+    }
+    box->bg = V4(0.0f, 0.0f, 0.0f, 0.0f);
+    box->text_color = V4(0.90f, 0.92f, 0.95f, 1.0f);
+    box->border_color = V4(0.30f, 0.34f, 0.40f, 1.0f);
+
+    UI_PushBuildBox(box);
+
+    return box;
+}
+
+function void
+UI_Begin(Font *font, Rng2F32 viewport, UI_Input input, F32 dt)
+{
+    UI_State *ui = &g_ui;
+
+    if(!ui->arena)
+    {
+        UI_Init();
+    }
+
+    ui->build_index += 1;
+
+    // per-frame string storage used by the builder; box display strings point
+    // into it until the next UI_Begin.
+    Arena_SetPos(ui->frame_arena, 0);
+
+    ui->font = font;
+    ui_em_font = font;
+    ui->viewport = viewport;
+    ui->input = input;
+    ui->dt = dt;
+    ui->time += dt;
+
+    //- resolve occlusion against the previous frame's geometry before this
+    //  frame's build replaces the build list.
+    UI_PointerOwnerResolve();
+
+    //- keyboard/text events for this frame
+    ui->events = input.events;
+    ui->event_count = input.event_count > UI_MAX_EVENTS ? UI_MAX_EVENTS : input.event_count;
+    for(U32 i = 0; i < ui->event_count; i += 1)
+    {
+        ui->event_eaten[i] = false;
+    }
+    ui->key_events_eaten = 0;
+
+    if(input.focus_lost)
+    {
+        ui->focus_key = UI_KeyZero();
+        ui->active_key = UI_KeyZero();
+    }
+
+
+    ui->next_hot_key = UI_KeyZero();
+    ui->build_box_count = 0;
+    ui->parent_stack_top = -1;
+    ui->style_stack_top = -1;
+    ui->top_hover_box = null;
+    ui->tooltip_build_depth = 0;
+    ui->tooltip_built = false;
+
+    ui->popup_depth = 0;
+    ui->popup_hovered = false;
+    ui->popup_built = false;
+    ui->popup_open = !UI_KeyMatch(ui->open_popup_key, UI_KeyZero());
+
+    UI_NextClear();
+    UI_PushStyle();
+
+    //- layers: main tree, popups, tooltips (painted in that order)
+    ui->root = UI_MakeRoot(UI_KeyFromString(UI_KeyZero(), S("###root")), viewport);
+    ui->root->flags = UI_BoxFlag_DrawBackground;
+
+    ui->popup_root = UI_MakeRoot(UI_KeyFromString(UI_KeyZero(), S("###popup_root")), viewport);
+    ui->tooltip_root = UI_MakeRoot(UI_KeyFromString(UI_KeyZero(), S("###tooltip_root")), viewport);
+
+    UI_PushParent(ui->root);
+}
+
+function void
+UI_HoverTextFlush(void)
+{
+    UI_State *ui = &g_ui;
+
+    if(ui->top_hover_box == null) return;
+    if(ui->input.left_down || ui->suppress_input) return;
+    if(ui->tooltip_built) return; // a manual tooltip already claimed the layer
+
+    //- the hovered box may be a child (e.g. the label inside a button); the
+    //  nearest self-or-ancestor that defines hover text owns the tooltip.
+    UI_Box *owner = null;
+    for(UI_Box *box = ui->top_hover_box; box; box = box->parent)
+    {
+        if(box == ui->tooltip_root) break;
+        if(box->hover_text.length > 0)
+        {
+            owner = box;
+            break;
+        }
+    }
+
+    if(owner == null || owner->hover_time < ui_tooltip_delay)
+    {
+        return;
+    }
+
+    ui->tooltip_build_depth += 1;
+
+    UI_PushParent(ui->tooltip_root);
+    {
+        UI_SetNextFlags(UI_BoxFlag_Floating |
+                        UI_BoxFlag_KeepOnScreen |
+                        UI_BoxFlag_DrawBackground |
+                        UI_BoxFlag_DrawBorder |
+                        UI_BoxFlag_Clip);
+        UI_SetNextFixedPos(V2(ui->input.mouse.x + UI_Em(0.8f),
+                              ui->input.mouse.y + UI_Em(1.0f)));
+        UI_SetNextPad(UI_Em(0.3f));
+        UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 0.98f));
+        UI_SetNextBorderColor(V4(0.35f, 0.40f, 0.50f, 1.0f));
+
+        UI_Box *panel = UI_BoxMakeFromKey(0, UI_KeyFromString(ui->tooltip_root->key, S("###hover_text")));
+        UI_PushParent(panel);
+        {
+            UI_SetNextPad(UI_Em(0.2f));
+            UI_Box *label = UI_BoxMakeFromKey(UI_BoxFlag_DrawText,
+                                              UI_KeyFromString(panel->key, S("###hover_text_label")));
+            label->string = owner->hover_text;
+        }
+        UI_PopParent();
+    }
+    UI_PopParent();
+
+    ui->tooltip_build_depth -= 1;
+    ui->tooltip_built = true;
+}
+
+function void
+UI_End(void)
+{
+    Tele_PushFunc();
+
+    UI_State *ui = &g_ui;
+
+    // builder code must leave the stacks as it found them
+    Assertion(ui->parent_stack_top == 0);
+    Assertion(ui->style_stack_top == 0);
+
+    UI_ScrollUpdate();
+    UI_HoverTextFlush();
+    UI_LayoutRoot(ui->root);
+    UI_LayoutRoot(ui->popup_root);
+    UI_LayoutRoot(ui->tooltip_root);
+
+    ui->hot_key = ui->next_hot_key;
+
+    if(ui->input.left_pressed && !UI_KeyMatch(ui->hot_key, UI_KeyZero()))
+    {
+        ui->active_key = ui->hot_key;
+        ui->drag_start = ui->input.mouse;
+    }
+
+    if(ui->input.left_released)
+    {
+        ui->active_key = UI_KeyZero();
+    }
+
+    //- popup lifetime: escape closes; a press outside closes and swallows the
+    //  rest of that click; a popup that was not built this frame is gone.
+    if(ui->input.cancel_pressed)
+    {
+        ui->open_popup_key = UI_KeyZero();
+    }
+
+    if(ui->popup_open && !ui->popup_built)
+    {
+        ui->open_popup_key = UI_KeyZero();
+    }
+
+    if(ui->input.left_pressed &&
+       ui->popup_open &&
+       !ui->popup_hovered &&
+       !UI_KeyMatch(ui->hot_key, ui->open_popup_key))
+    {
+        ui->open_popup_key = UI_KeyZero();
+        ui->suppress_input = true;
+    }
+
+    if(ui->input.left_released || !ui->input.left_down || ui->input.focus_lost)
+    {
+        // clear on release, but also when the button is no longer held: a
+        // focus change can eat the WM_LBUTTONUP and leave this stuck forever.
+        ui->suppress_input = false;
+    }
+
+    UI_FocusUpdate();
+    UI_Animate();
+    UI_Prune();
+
+    ui->last_box_count = ui->build_box_count;
+
+    if(ui->build_box_count > ui->peak_box_count)
+    {
+        ui->peak_box_count = ui->build_box_count;
+    }
+
+    ui->arena_bytes = ui->arena->pos;
+
+    ui->parent_stack_top = -1;
+    ui->style_stack_top = -1;
+
+    Tele_PopFunc();
+}
+
+function UI_Box *
+UI_Root(void)
+{
+    return g_ui.root;
+}
+
+//
+// DRAW
+//
+
+function void UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font);
+function void UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font);
+
+function void
+UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
+{
+    UI_Image *image = &box->image;
+    R_Texture *texture = image->texture;
+
+    if(!texture || !box->has_image)
+    {
+        return;
+    }
+
+    Rng2F32 uv = image->uv;
+    if(uv.p1.x <= uv.p0.x || uv.p1.y <= uv.p0.y)
+    {
+        uv = Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f);
+    }
+
+    Vec4F32 tint = image->tint;
+    if(box->flags & UI_BoxFlag_DrawHotEffects)
+    {
+        tint = Vec4F32Lerp(tint, V4(1.0f, 1.0f, 1.0f, tint.a), box->hot_t * 0.10f);
+    }
+    if(box->flags & UI_BoxFlag_DrawActiveEffects)
+    {
+        tint = Vec4F32Lerp(tint, V4(0.0f, 0.0f, 0.0f, tint.a), box->active_t * 0.25f);
+    }
+    tint = UI_ColorOpacity(tint, box->opacity);
+
+    Rng2F32 image_clip = Rng2F32Intersect(clip, rect);
+    if(Rng2F32IsEmpty(image_clip))
+    {
+        return;
+    }
+
+    R_SetClip(dl, image_clip);
+
+    switch(image->fit)
+    {
+        case UI_ImageFit_NineSlice:
+        {
+            R_PushNineSlice(dl, texture, rect, uv, image->slice, tint);
+        } break;
+
+        case UI_ImageFit_Contain:
+        case UI_ImageFit_Cover:
+        {
+            F32 src_w = (uv.p1.x - uv.p0.x) * (F32)texture->width;
+            F32 src_h = (uv.p1.y - uv.p0.y) * (F32)texture->height;
+
+            if(src_w > 0.0f && src_h > 0.0f)
+            {
+                F32 scale_x = Rng2F32Width(rect) / src_w;
+                F32 scale_y = Rng2F32Height(rect) / src_h;
+                F32 scale = (image->fit == UI_ImageFit_Contain) ? Min(scale_x, scale_y)
+                                                                : Max(scale_x, scale_y);
+                F32 w = src_w * scale;
+                F32 h = src_h * scale;
+                F32 x = rect.p0.x + (Rng2F32Width(rect) - w) * 0.5f;
+                F32 y = rect.p0.y + (Rng2F32Height(rect) - h) * 0.5f;
+
+                R_PushImage(dl, texture, Rng2F32FromXYWH(x, y, w, h), uv, tint);
+            }
+        } break;
+
+        case UI_ImageFit_Tile:
+        {
+            F32 src_w = (uv.p1.x - uv.p0.x) * (F32)texture->width;
+            F32 src_h = (uv.p1.y - uv.p0.y) * (F32)texture->height;
+
+            if(src_w > 0.0f && src_h > 0.0f)
+            {
+                F32 step_x = Max(1.0f, src_w);
+                F32 step_y = Max(1.0f, src_h);
+
+                for(F32 y = rect.p0.y; y < rect.p1.y; y += step_y)
+                {
+                    for(F32 x = rect.p0.x; x < rect.p1.x; x += step_x)
+                    {
+                        Rng2F32 tile = Rng2F32Make(V2(x, y), V2(Min(x + step_x, rect.p1.x),
+                                                                Min(y + step_y, rect.p1.y)));
+                        R_PushImage(dl, texture, tile, uv, tint);
+                    }
+                }
+            }
+        } break;
+
+        default:
+        {
+            R_PushImage(dl, texture, rect, uv, tint);
+        } break;
+    }
+
+    R_SetClip(dl, clip);
+}
+
+function void
+UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
+{
+    Rng2F32 rect = box->rect;
+    Rng2F32 child_clip = clip;
+
+    if(box->flags & UI_BoxFlag_Clip)
+    {
+        child_clip = Rng2F32Intersect(clip, rect);
+    }
+
+    if(Rng2F32IsEmpty(child_clip))
+    {
+        return;
+    }
+
+    R_SetClip(dl, clip);
+
+    //- colors, modulated by interaction animations
+    Vec4F32 bg = box->bg;
+    if(box->flags & UI_BoxFlag_DrawHotEffects)
+    {
+        bg = Vec4F32Lerp(bg, V4(1.0f, 1.0f, 1.0f, bg.a), box->hot_t * 0.10f);
+    }
+    if(box->flags & UI_BoxFlag_DrawActiveEffects)
+    {
+        bg = Vec4F32Lerp(bg, V4(0.0f, 0.0f, 0.0f, bg.a), box->active_t * 0.25f);
+    }
+    bg = UI_ColorOpacity(bg, box->opacity);
+
+    //- drop shadow (outside the box's own clip, but inside the parent's)
+    if(box->flags & UI_BoxFlag_DrawDropShadow)
+    {
+        R_SetClip(dl, clip);
+        Rng2F32 shadow = Rng2F32FromXYWH(rect.p0.x + 4.0f, rect.p0.y + 6.0f,
+                                         Rng2F32Width(rect), Rng2F32Height(rect));
+        R_PushRect(dl, shadow, UI_ColorOpacity(V4(0.0f, 0.0f, 0.0f, 0.30f), box->opacity));
+    }
+
+    R_SetClip(dl, child_clip);
+
+    //- background
+    if(box->flags & UI_BoxFlag_DrawBackground)
+    {
+        R_PushRect(dl, rect, bg);
+    }
+
+    //- image (icons, nine-slice panels, sprites)
+    if(box->flags & UI_BoxFlag_DrawImage)
+    {
+        UI_DrawImageBox(dl, box, rect, child_clip);
+    }
+
+    //- scrollbar thumb (drawn from the parent's current scroll state)
+    if(box->flags & UI_BoxFlag_Scrollbar)
+    {
+        UI_ScrollbarThumbDraw(dl, box);
+    }
+
+    //- slider fill + thumb
+    if(box->flags & UI_BoxFlag_Slider)
+    {
+        F32 t = Clamp(0.0f, box->value, 1.0f);
+        F32 inset = UI_Em(0.2f);
+        Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
+                                        Rng2F32Width(rect) - inset * 2.0f,
+                                        Rng2F32Height(rect) - inset * 2.0f);
+        R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y,
+                                       Rng2F32Width(inner) * t, Rng2F32Height(inner)),
+                   UI_ColorOpacity(ui_accent, box->opacity));
+
+        F32 thumb_half = UI_Em(0.15f);
+        F32 thumb_x = inner.p0.x + Rng2F32Width(inner) * t;
+        R_PushRect(dl, Rng2F32FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_Em(0.1f),
+                                       thumb_half * 2.0f,
+                                       Rng2F32Height(rect) - UI_Em(0.2f)),
+                   UI_ColorOpacity(V4(0.95f, 0.97f, 1.0f, 1.0f), box->opacity));
+    }
+
+    //- checkbox mark
+    if(box->flags & UI_BoxFlag_CheckMark && box->value != 0.0f)
+    {
+        F32 inset = UI_Em(0.2f);
+        Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
+                                        Rng2F32Width(rect) - inset * 2.0f,
+                                        Rng2F32Height(rect) - inset * 2.0f);
+        R_PushRect(dl, inner, UI_ColorOpacity(ui_accent, box->opacity));
+    }
+
+    //- border
+    if(box->flags & UI_BoxFlag_DrawBorder)
+    {
+        Vec4F32 border = UI_ColorOpacity(box->border_color, box->opacity);
+        F32 w = Rng2F32Width(rect);
+        F32 h = Rng2F32Height(rect);
+        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p0.y, w, 1.0f), border);
+        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p1.y - 1.0f, w, 1.0f), border);
+        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p0.y, 1.0f, h), border);
+        R_PushRect(dl, Rng2F32FromXYWH(rect.p1.x - 1.0f, rect.p0.y, 1.0f, h), border);
+    }
+
+    //- resize grip: three little bars in the bottom-right corner
+    if(box->flags & UI_BoxFlag_DrawGrip)
+    {
+        for(S32 i = 0; i < 3; i += 1)
+        {
+            F32 bar_width = UI_Em(0.55f) - (F32)i * UI_Em(0.15f);
+            R_PushRect(dl,
+                       Rng2F32FromXYWH(rect.p1.x - bar_width - UI_Em(0.05f),
+                                       rect.p1.y - UI_Em(0.1f) - (F32)i * UI_Em(0.15f),
+                                       bar_width, 1.0f),
+                       V4(1.0f, 1.0f, 1.0f, 0.30f * box->opacity));
+        }
+    }
+
+    //- focus ring (keyboard focus)
+    if((box->flags & UI_BoxFlag_Focusable) && UI_KeyMatch(box->key, g_ui.focus_key))
+    {
+        Vec4F32 focus_color = UI_ColorOpacity(ui_accent, box->opacity);
+        Rng2F32 inner = Rng2F32Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
+                                    V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
+
+        if(!Rng2F32IsEmpty(inner))
+        {
+            F32 iw = Rng2F32Width(inner);
+            F32 ih = Rng2F32Height(inner);
+            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y, iw, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p1.y - 1.0f, iw, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y, 1.0f, ih), focus_color);
+            R_PushRect(dl, Rng2F32FromXYWH(inner.p1.x - 1.0f, inner.p0.y, 1.0f, ih), focus_color);
+        }
+    }
+
+    //- text
+    if(box->flags & UI_BoxFlag_DrawText)
+    {
+        if((box->flags & UI_BoxFlag_TextInput) && g_ui.font)
+        {
+            UI_TextBoxDraw(dl, box, rect, child_clip, g_ui.font);
+        }
+        else
+        {
+            UI_TextLabelDraw(dl, box, rect, g_ui.font);
+        }
+    }
+
+    //- children
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_DrawBox(dl, child, child_clip);
+    }
+}
+
+function void
+UI_Draw(R_DrawList *dl)
+{
+    Tele_PushFunc();
+
+    UI_DrawBox(dl, g_ui.root, g_ui.viewport);
+    UI_DrawBox(dl, g_ui.popup_root, g_ui.viewport);
+    UI_DrawBox(dl, g_ui.tooltip_root, g_ui.viewport);
+
+    Tele_PopFunc();
+}
+
+function void
+UI_Shutdown(void)
+{
+    // idempotent: safe on early-exit paths where the UI was never initialized.
+    if(g_ui_arena.base)
+    {
+        Arena_Release(&g_ui_arena);
+    }
+
+    if(g_ui_frame_arena.base)
+    {
+        Arena_Release(&g_ui_frame_arena);
+    }
+
+    // do not leave g_ui pointing at freed arenas: a later UI_Begin must
+    // re-initialize instead of using released memory.
+    g_ui.arena = null;
+    g_ui.frame_arena = null;
+}
+
+//
+// DEBUG
+//
+
+function void
+UI_DebugDumpRec(UI_Box *box, S32 depth)
+{
+    printf("%*s[%llu] rect=(%.1f,%.1f)-(%.1f,%.1f) size=(%.1f,%.1f) flags=%llx children=%llu\n",
+           depth * 2, "",
+           (unsigned long long)box->key.v,
+           box->rect.p0.x, box->rect.p0.y, box->rect.p1.x, box->rect.p1.y,
+           box->computed_size[Axis2_X], box->computed_size[Axis2_Y],
+           (unsigned long long)box->flags,
+           (unsigned long long)box->child_count);
+
+    for(UI_Box *child = box->first; child; child = child->next)
+    {
+        UI_DebugDumpRec(child, depth + 1);
+    }
+}
+
+function void
+UI_DebugDump(void)
+{
+    printf("--- ui dump (build %llu, boxes %llu) ---\n",
+           (unsigned long long)g_ui.build_index,
+           (unsigned long long)g_ui.build_box_count);
+
+    printf("main:\n");
+    UI_DebugDumpRec(g_ui.root, 1);
+
+    if(g_ui.popup_root->first)
+    {
+        printf("popups:\n");
+        UI_DebugDumpRec(g_ui.popup_root, 1);
+    }
+
+    if(g_ui.tooltip_root->first)
+    {
+        printf("tooltips:\n");
+        UI_DebugDumpRec(g_ui.tooltip_root, 1);
+    }
+
+    fflush(stdout);
+}
+
+//
+// COMMON CASE HELPERS
+//
+// "button" is not a widget kind here: it is a very common feature combination.
+//
+
+function UI_Signal
+UI_Button(String8_View label)
+{
+    UI_SetNextPrefSize(Axis2_X, UI_TextContent(0.0f, 0.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 0.0f));
+    UI_SetNextPad(UI_Em(0.45f));
+
+    UI_Box *box = UI_BoxMake(UI_BoxFlag_Clickable |
+                             UI_BoxFlag_Focusable |
+                             UI_BoxFlag_DrawBackground |
+                             UI_BoxFlag_DrawBorder |
+                             UI_BoxFlag_DrawText |
+                             UI_BoxFlag_DrawHotEffects |
+                             UI_BoxFlag_DrawActiveEffects |
+                             UI_BoxFlag_TextCenter,
+                             label);
+
+    return UI_SignalFromBox(box);
+}
+
+function UI_Signal
+UI_Text(String8_View text)
+{
+    UI_Box *box = UI_BoxMake(UI_BoxFlag_DrawText, text);
+    return UI_SignalFromBox(box);
+}
+
+function UI_Signal
+UI_Spacer(F32 width, F32 height)
+{
+    UI_SetNextPrefSize(Axis2_X, UI_Px(width, 0.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(height, 0.0f));
+    UI_SetNextPad(0.0f);
+    UI_Box *box = UI_BoxMake(0, S(""));
+    return UI_SignalFromBox(box);
+}
+
+// Generic textured image. Use UI_SetNextPrefSize/UI_SetNextImage before calling
+// it if the box needs a specific size or a nine-slice/tint.
+function UI_Signal
+UI_ImageBox(R_Texture *texture, Rng2F32 uv, UI_ImageFit fit)
+{
+    UI_SetNextImage(UI_ImageMake(texture, uv, V4(1.0f, 1.0f, 1.0f, 1.0f), fit));
+    UI_SetNextPad(0.0f);
+    UI_Box *box = UI_BoxMake(UI_BoxFlag_DrawImage, S(""));
+    return UI_SignalFromBox(box);
+}
+
+function UI_Signal
+UI_Checkbox(B32 *value, String8_View label)
+{
+    Assertion(value != null);
+
+    UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.3f, 1.0f));
+    UI_SetNextPad(0.0f);
+
+    UI_Box *row = UI_BoxMake(UI_BoxFlag_Clickable |
+                             UI_BoxFlag_Focusable |
+                             UI_BoxFlag_LayoutRow |
+                             UI_BoxFlag_DrawHotEffects,
+                             S(""));
+    UI_Signal sig = UI_SignalFromBox(row);
+
+    if(value && ui_clicked(sig))
+    {
+        *value = !*value;
+    }
+
+    UI_PushParent(row);
+    {
+        UI_SetNextPrefSize(Axis2_X, UI_EmSize(0.8f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(0.8f, 1.0f));
+        UI_SetNextFlags(UI_BoxFlag_FloatingY);
+        UI_SetNextFixedPos(V2(0.0f, UI_Em(0.25f)));
+        UI_SetNextPad(0.0f);
+
+        UI_Box *mark = UI_BoxMake(UI_BoxFlag_DrawBackground |
+                                  UI_BoxFlag_DrawBorder |
+                                  UI_BoxFlag_CheckMark,
+                                  S("##check"));
+        mark->value = (value && *value) ? 1.0f : 0.0f;
+        mark->padding = UI_PaddingAll(0.0f);
+
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.3f, 1.0f));
+        UI_SetNextPad(UI_Em(0.3f));
+        UI_BoxMake(UI_BoxFlag_DrawText | UI_BoxFlag_TextCenter, label);
+    }
+    UI_PopParent();
+
+    return sig;
+}
+
+function UI_Signal
+UI_Slider(F32 *value, F32 vmin, F32 vmax, String8_View label)
+{
+    Assertion(value != null);
+
+    UI_SetNextPrefSize(Axis2_X, UI_EmSize(8.0f, 0.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.1f, 0.0f));
+    UI_SetNextPad(0.0f);
+
+    UI_Box *box = UI_BoxMake(UI_BoxFlag_Clickable |
+                             UI_BoxFlag_Focusable |
+                             UI_BoxFlag_DrawBackground |
+                             UI_BoxFlag_DrawBorder |
+                             UI_BoxFlag_Slider |
+                             UI_BoxFlag_DrawHotEffects |
+                             UI_BoxFlag_DrawActiveEffects,
+                             label);
+
+    UI_Signal sig = UI_SignalFromBox(box);
+
+    // Uses the previous frame's rect on purpose (see the articles: interaction
+    // geometry is one frame behind, rendering is not).
+    if(value && (ui_active(sig) || ui_pressed(sig)))
+    {
+        F32 track_x = box->rect.p0.x + 4.0f;
+        F32 track_w = Max(1.0f, Rng2F32Width(box->rect) - 8.0f);
+        F32 t = Clamp(0.0f, (sig.mouse.x - track_x) / track_w, 1.0f);
+        *value = vmin + (vmax - vmin) * t;
+    }
+
+    // keyboard: arrows step, home/end jump (shift = fine step)
+    if(value && UI_KeyMatch(box->key, g_ui.focus_key))
+    {
+        F32 range = vmax - vmin;
+        F32 step = range * (g_ui.input.shift_down ? 0.01f : 0.05f);
+
+        for(U32 i = 0; i < g_ui.event_count; i += 1)
+        {
+            if(g_ui.event_eaten[i]) continue;
+
+            UI_Event *ev = &g_ui.events[i];
+            if(ev->kind != UI_EventKind_Key) continue;
+
+            B8 handled = true;
+            switch(ev->key)
+            {
+                case VK_LEFT:  *value -= step; break;
+                case VK_RIGHT: *value += step; break;
+                case VK_HOME:  *value = vmin;  break;
+                case VK_END:   *value = vmax;  break;
+                default: handled = false; break;
+            }
+
+            if(handled)
+            {
+                *value = Clamp(vmin, *value, vmax);
+                g_ui.event_eaten[i] = true;
+                g_ui.key_events_eaten += 1;
+            }
+        }
+    }
+
+    F32 range = vmax - vmin;
+    box->value = (value && range != 0.0f) ? Clamp(0.0f, (*value - vmin) / range, 1.0f) : 0.0f;
+
+    return sig;
+}
+
+//
+// TEXT EDITING
+//
+
+typedef struct UI_TextEdit
+{
+    Str8_Buffer text;
+    Str8_Buffer original;   // snapshot at focus time, restored with Esc
+    U64 cursor;             // byte offset
+    U64 mark;               // selection anchor; mark == cursor => no selection
+    U64 preferred_column;
+    F32 blink_t;
+    F32 last_click_time;    // for double-click word selection
+    Vec2F32 drag_last;      // last mouse position seen while drag-selecting
+    B8 inited;
+    B8 was_focused;
+    B8 dragging;            // mouse drag-selection in progress
+} UI_TextEdit;
+
+function void
+UI_TextEditInit(Arena *arena, UI_TextEdit *edit, U32 capacity, String8_View initial)
+{
+    Platform_MemZero(edit, sizeof(*edit));
+    edit->text = Str8_BufferAlloc(arena, capacity);
+    edit->original = Str8_BufferAlloc(arena, capacity);
+    Str8_BufferSet(&edit->text, initial);
+    Str8_BufferCopy(&edit->original, &edit->text);
+    edit->cursor = edit->mark = edit->text.len;
+    edit->inited = true;
+}
+
+function B8
+UI_TextHasSelection(UI_TextEdit *edit)
+{
+    return edit->cursor != edit->mark;
+}
+
+function U64
+UI_TextSelMin(UI_TextEdit *edit)
+{
+    return edit->cursor < edit->mark ? edit->cursor : edit->mark;
+}
+
+function U64
+UI_TextSelMax(UI_TextEdit *edit)
+{
+    return edit->cursor < edit->mark ? edit->mark : edit->cursor;
+}
+
+function void
+UI_TextClampCursor(UI_TextEdit *edit)
+{
+    if(edit->cursor > edit->text.len) edit->cursor = edit->text.len;
+    if(edit->mark > edit->text.len) edit->mark = edit->text.len;
+}
+
+// replaces the selection (or inserts at the cursor) and collapses the selection.
+// returns false when nothing changed (e.g. the insert did not fit in the buffer).
+function B8
+UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
+{
+    U64 a = UI_TextSelMin(edit);
+    U64 b = UI_TextSelMax(edit);
+
+    if(b > a)
+    {
+        Str8_BufferRemove(&edit->text, (U32)a, (U32)(b - a));
+    }
+
+    B8 inserted = Str8_BufferInsert(&edit->text, (U32)a, insert);
+
+    // on a failed insert keep the caret at the insertion point instead of
+    // pretending the text went in.
+    edit->cursor = edit->mark = a + (inserted ? insert.length : 0);
+    UI_TextClampCursor(edit);
+    edit->blink_t = 0.0f;
+
+    return (b > a) || inserted;
+}
+
+function void
+UI_TextSetCursor(UI_TextEdit *edit, U64 pos, B8 select)
+{
+    String8_View text = Str8_BufferView(&edit->text);
+
+    if(pos > text.length) pos = text.length;
+
+    edit->cursor = pos;
+    if(!select) edit->mark = pos;
+
+    USize line_start = Str8_LineStart(text, (USize)pos);
+    edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)pos);
+    edit->blink_t = 0.0f;
+}
+
+function void
+UI_TextMoveLine(UI_TextEdit *edit, S32 delta, B8 select)
+{
+    String8_View text = Str8_BufferView(&edit->text);
+
+    if(!select)
+    {
+        // keep the column we came from when moving vertically
+        USize line_start = Str8_LineStart(text, (USize)edit->cursor);
+        edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)edit->cursor);
+    }
+
+    USize target_start;
+    if(delta < 0)
+    {
+        target_start = Str8_PrevLine(text, (USize)edit->cursor);
+    }
+    else
+    {
+        USize next = Str8_NextLine(text, (USize)edit->cursor);
+        target_start = next;
+    }
+
+    U64 pos = Str8_OffsetFromColumn(text, target_start, (U32)edit->preferred_column);
+    edit->cursor = pos;
+    if(!select) edit->mark = pos;
+    edit->blink_t = 0.0f;
+}
+
+function S32
+UI_TextLineIndex(String8_View text, USize at)
+{
+    S32 line = 0;
+    for(USize i = 0; i < at && i < text.length; i += 1)
+    {
+        if(text.data[i] == '\n') line += 1;
+    }
+    return line;
+}
+
+// screen y of the first text line's top inside a text-input box. single-line
+// inputs are vertically centered (like labels); multiline areas are top
+// aligned and scroll.
+function F32
+UI_TextBoxTop(UI_Box *box, Rng2F32 rect, Font *font, B32 multiline, U32 line_count)
+{
+    if(multiline)
+    {
+        return rect.p0.y + box->padding.t - Floor(box->text_scroll_y);
+    }
+
+    F32 visual_height = (font->ascent - font->descent) + (F32)(line_count - 1) * font->line_height;
+    F32 content_top = rect.p0.y + box->padding.t;
+    F32 content_height = Rng2F32Height(rect) - box->padding.t - box->padding.b;
+    return Floor(content_top + (content_height - visual_height) * 0.5f);
+}
+
+function U32
+UI_TextLineCount(String8_View text)
+{
+    U32 count = 1;
+    for(USize i = 0; i < text.length; i += 1)
+    {
+        if(text.data[i] == '\n') count += 1;
+    }
+    return count;
+}
+
+// byte offset of the character closest to a position inside the box.
+function U64
+UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B32 multiline)
+{
+    String8_View text = Str8_BufferView(&edit->text);
+
+    if(!font || text.length == 0)
+    {
+        return 0;
+    }
+
+    F32 text_top = UI_TextBoxTop(box, box->rect, font, multiline, UI_TextLineCount(text));
+
+    F32 local_x = mouse.x - (box->rect.p0.x + box->padding.l) + box->text_scroll_x;
+    F32 local_y = mouse.y - text_top;
+
+    S32 line = (S32)Floor(local_y / font->line_height);
+    if(line < 0) line = 0;
+
+    USize line_start = 0;
+    for(S32 i = 0; i < line; i += 1)
+    {
+        USize next = Str8_NextLine(text, line_start);
+        if(next >= text.length)
+        {
+            line_start = text.length;
+            break;
+        }
+        line_start = next;
+    }
+
+    USize line_end = Str8_LineEnd(text, line_start);
+
+    USize i = line_start;
+    F32 pen = 0.0f;
+    U32 previous = 0;
+
+    while(i < line_end)
+    {
+        USize size = 0;
+        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
+        if(!glyph)
+        {
+            cp = '?';
+            glyph = TT_FontGetGlyph(font, cp);
+        }
+
+        if(!glyph)
+        {
+            i += size;
+            previous = 0;
+            continue;
+        }
+
+        F32 advance = glyph->advance + (previous ? TT_FontGetKerning(font, previous, cp) : 0.0f);
+
+        if(local_x < pen + advance * 0.5f)
+        {
+            return i;
+        }
+
+        pen += advance;
+        previous = cp;
+        i += size;
+    }
+
+    return line_end;
+}
+
+// normalizes clipboard text: CRLF -> LF (or spaces for single-line fields).
+function String8_View
+UI_TextSanitizePaste(Arena *arena, String8_View clip, B8 multiline)
+{
+    String8_View result = {};
+
+    if(clip.length == 0)
+    {
+        return result;
+    }
+
+    U8 *memory = (U8 *)Arena_Push(arena, clip.length + 1, 0);
+    USize length = 0;
+
+    for(USize i = 0; i < clip.length; i += 1)
+    {
+        U8 c = clip.data[i];
+
+        if(c == '\r')
+        {
+            continue;
+        }
+
+        if(c == '\n' && !multiline)
+        {
+            memory[length++] = ' ';
+            continue;
+        }
+
+        memory[length++] = c;
+    }
+
+    result.data = memory;
+    result.length = length;
+    return result;
+}
+
+// selects the word (or punctuation run) around a byte offset.
+function void
+UI_TextSelectWordAt(UI_TextEdit *edit, U64 index)
+{
+    String8_View text = Str8_BufferView(&edit->text);
+
+    if(index > text.length) index = text.length;
+
+    U64 start = Str8_PrevWord(text, (USize)index);
+    U64 end = Str8_NextWord(text, (USize)index);
+
+    if(start == end)
+    {
+        // landed on whitespace: take the following word instead of nothing
+        start = (USize)index;
+        end = Str8_NextWord(text, (USize)index);
+    }
+
+    edit->mark = start;
+    edit->cursor = end;
+    edit->blink_t = 0.0f;
+}
+
+// consumes keyboard/text events belonging to this field. returns true if the
+// text changed.
+function B8
+UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
+{
+    UI_State *ui = &g_ui;
+    B8 changed = false;
+
+    for(U32 i = 0; i < ui->event_count; i += 1)
+    {
+        if(ui->event_eaten[i]) continue;
+
+        UI_Event *ev = &ui->events[i];
+
+        if(ev->kind == UI_EventKind_Text)
+        {
+            U8 utf8[4] = {};
+            USize size = Str8_EncodeCodepoint(ev->codepoint, utf8);
+
+            if(size > 0)
+            {
+                String8_View insert;
+                insert.data = utf8;
+                insert.length = size;
+                if(UI_TextReplaceSelection(edit, insert)) changed = true;
+            }
+
+            ui->event_eaten[i] = true;
+            continue;
+        }
+
+        if(ev->kind != UI_EventKind_Key) continue;
+
+        String8_View text = Str8_BufferView(&edit->text);
+        B8 ctrl = (ev->mods & UI_Mod_Ctrl) != 0;
+        B8 shift = (ev->mods & UI_Mod_Shift) != 0;
+        B8 handled = true;
+
+        switch(ev->key)
+        {
+            case VK_LEFT:
+            case VK_RIGHT:
+            {
+                U64 pos = edit->cursor;
+
+                if(ctrl)
+                {
+                    pos = (ev->key == VK_LEFT) ? Str8_PrevWord(text, (USize)edit->cursor)
+                                               : Str8_NextWord(text, (USize)edit->cursor);
+                }
+                else
+                {
+                    pos = (ev->key == VK_LEFT) ? Str8_PrevCodepoint(text, (USize)edit->cursor)
+                                               : Str8_NextCodepoint(text, (USize)edit->cursor);
+                }
+
+                UI_TextSetCursor(edit, pos, shift);
+            } break;
+
+            case VK_UP:
+            case VK_DOWN:
+            {
+                if(multiline)
+                {
+                    UI_TextMoveLine(edit, ev->key == VK_UP ? -1 : 1, shift);
+                }
+            } break;
+
+            case VK_HOME:
+            case VK_END:
+            {
+                U64 pos;
+
+                if(ctrl)
+                {
+                    pos = (ev->key == VK_HOME) ? 0 : text.length;
+                }
+                else
+                {
+                    USize line_start = Str8_LineStart(text, (USize)edit->cursor);
+                    USize line_end = Str8_LineEnd(text, line_start);
+                    pos = (ev->key == VK_HOME) ? line_start : line_end;
+                }
+
+                UI_TextSetCursor(edit, pos, shift);
+            } break;
+
+            case VK_BACK:
+            {
+                if(UI_TextHasSelection(edit))
+                {
+                    if(UI_TextReplaceSelection(edit, String8_View{})) changed = true;
+                }
+                else if(edit->cursor > 0)
+                {
+                    U64 from = ctrl ? Str8_PrevWord(text, (USize)edit->cursor)
+                                    : Str8_PrevCodepoint(text, (USize)edit->cursor);
+                    Str8_BufferRemove(&edit->text, (U32)from, (U32)(edit->cursor - from));
+                    edit->cursor = edit->mark = from;
+                    changed = true;
+                }
+            } break;
+
+            case VK_DELETE:
+            {
+                if(UI_TextHasSelection(edit))
+                {
+                    if(UI_TextReplaceSelection(edit, String8_View{})) changed = true;
+                }
+                else if(edit->cursor < edit->text.len)
+                {
+                    U64 to = ctrl ? Str8_NextWord(text, (USize)edit->cursor)
+                                  : Str8_NextCodepoint(text, (USize)edit->cursor);
+                    Str8_BufferRemove(&edit->text, (U32)edit->cursor, (U32)(to - edit->cursor));
+                    changed = true;
+                }
+            } break;
+
+            case 'A':
+            case 'C':
+            case 'X':
+            case 'V':
+            {
+                if(!ctrl)
+                {
+                    handled = false;
+                    break;
+                }
+
+                if(ev->key == 'A')
+                {
+                    edit->mark = 0;
+                    edit->cursor = edit->text.len;
+                }
+                else if(ev->key == 'C' || ev->key == 'X')
+                {
+                    U64 a = UI_TextSelMin(edit);
+                    U64 b = UI_TextSelMax(edit);
+
+                    // no selection: copy/cut the whole field
+                    if(a == b)
+                    {
+                        a = 0;
+                        b = edit->text.len;
+                    }
+
+                    String8_View selection;
+                    selection.data = text.data + a;
+                    selection.length = (USize)(b - a);
+                    Platform_ClipboardSetText(selection);
+
+                    if(ev->key == 'X')
+                    {
+                        Str8_BufferRemove(&edit->text, (U32)a, (U32)(b - a));
+                        edit->cursor = edit->mark = a;
+                        changed = true;
+                    }
+                }
+                else // 'V'
+                {
+                    String8_View clip = Platform_ClipboardGetText(g_ui.frame_arena);
+
+                    if(clip.length > 0)
+                    {
+                        clip = UI_TextSanitizePaste(g_ui.frame_arena, clip, multiline);
+                        if(UI_TextReplaceSelection(edit, clip)) changed = true;
+                    }
+                }
+            } break;
+
+            case VK_RETURN:
+            {
+                if(multiline)
+                {
+                    if(UI_TextReplaceSelection(edit, S("\n"))) changed = true;
+                }
+                // single line: consume (commit)
+            } break;
+
+            case VK_ESCAPE:
+            {
+                B8 restored = !String8_View_Equal(Str8_BufferView(&edit->text),
+                                                 Str8_BufferView(&edit->original));
+                Str8_BufferCopy(&edit->text, &edit->original);
+                edit->cursor = edit->mark = edit->text.len;
+                ui->focus_key = UI_KeyZero();
+                if(restored) changed = true;
+            } break;
+
+            default:
+            {
+                handled = false;
+            } break;
+        }
+
+        if(handled)
+        {
+            ui->event_eaten[i] = true;
+            ui->key_events_eaten += 1;
+            edit->blink_t = 0.0f;
+        }
+    }
+
+    return changed;
+}
+
+// single-line field or multiline area. the edit state must live as long as the
+// widget (allocate it in builder/persistent state, then call Init once).
+function UI_Signal
+UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size width, UI_Size height)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(edit != null);
+
+    Font *font = ui->font;
+
+    if(!edit->inited)
+    {
+        UI_TextEditInit(ui->arena, edit, 1024, String8_View{});
+    }
+
+    UI_SetNextPrefSize(Axis2_X, width);
+    UI_SetNextPrefSize(Axis2_Y, height);
+    UI_SetNextPad(UI_Em(0.3f));
+    UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 1.0f));
+
+    UI_Box *box = UI_BoxMakeFromKey(UI_BoxFlag_Clickable |
+                                    UI_BoxFlag_Focusable |
+                                    UI_BoxFlag_TextInput |
+                                    UI_BoxFlag_DrawBackground |
+                                    UI_BoxFlag_DrawBorder |
+                                    UI_BoxFlag_Clip |
+                                    UI_BoxFlag_DrawText |
+                                    extra_flags,
+                                    key);
+    box->string = Str8_BufferView(&edit->text);
+
+    UI_Signal sig = UI_SignalFromBox(box);
+    B8 focused = (B8)UI_KeyMatch(ui->focus_key, box->key);
+    B8 multiline = (box->flags & UI_BoxFlag_TextMultiline) != 0;
+
+    // snapshot for Esc-revert when focus arrives (click or Tab)
+    if(focused && !edit->was_focused)
+    {
+        Str8_BufferCopy(&edit->original, &edit->text);
+    }
+    edit->was_focused = focused;
+
+    //- mouse: click positions the caret, drag selects, double click a word
+    if(ui_pressed(sig))
+    {
+        ui->focus_key = box->key;
+        focused = true;
+        Str8_BufferCopy(&edit->original, &edit->text);
+
+        U64 index = UI_TextIndexFromPos(box, edit, font, ui->input.mouse, multiline);
+        B8 double_click = (ui->time - edit->last_click_time) < 0.50f;
+
+        if(double_click)
+        {
+            UI_TextSelectWordAt(edit, index);
+        }
+        else
+        {
+            UI_TextSetCursor(edit, index, false);
+        }
+
+        edit->last_click_time = ui->time;
+        edit->dragging = true;
+        edit->drag_last = ui->input.mouse;
+    }
+    else if(edit->dragging && focused && ui->input.left_down)
+    {
+        // drag: the anchor stays where the press happened, the caret follows.
+        // only react to actual movement so a double-click word selection is
+        // not clobbered while the button is still held.
+        if(ui->input.mouse.x != edit->drag_last.x || ui->input.mouse.y != edit->drag_last.y)
+        {
+            U64 index = UI_TextIndexFromPos(box, edit, font, ui->input.mouse, multiline);
+            UI_TextSetCursor(edit, index, true);
+            edit->drag_last = ui->input.mouse;
+        }
+    }
+
+    if(!ui->input.left_down)
+    {
+        edit->dragging = false;
+    }
+
+    if(focused)
+    {
+        if(UI_TextEditProcess(edit, multiline))
+        {
+            box->string = Str8_BufferView(&edit->text);
+        }
+
+        edit->blink_t += ui->dt;
+
+        box->text_caret = edit->cursor;
+        box->text_sel_begin = UI_TextSelMin(edit);
+        box->text_sel_end = UI_TextSelMax(edit);
+        box->text_caret_on = edit->blink_t < 0.53f;
+    }
+    else
+    {
+        box->text_caret = 0;
+        box->text_sel_begin = 0;
+        box->text_sel_end = 0;
+        box->text_caret_on = false;
+    }
+
+    return sig;
+}
+
+// draws selection, text and caret for a UI_BoxFlag_TextInput box.
+function void
+UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font)
+{
+    String8_View text = box->string;
+    F32 line_height = font->line_height;
+    F32 text_width = Max(0.0f, Rng2F32Width(rect) - box->padding.l - box->padding.r);
+    F32 text_height = Max(0.0f, Rng2F32Height(rect) - box->padding.t - box->padding.b);
+
+    if(text_height < line_height) text_height = line_height;
+
+    B32 multiline = (box->flags & UI_BoxFlag_TextMultiline) != 0;
+
+    // the box's own content must be clipped to the box (inputs must not spill
+    // text over their own borders; keep 1px so the border stays visible).
+    Rng2F32 inner = Rng2F32Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
+                                V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
+    R_SetClip(dl, Rng2F32Intersect(clip, inner));
+
+    //- caret position, in unscrolled text space
+    USize caret = (USize)box->text_caret;
+    if(caret > text.length) caret = text.length;
+
+    USize caret_line_start = Str8_LineStart(text, caret);
+    String8_View caret_line;
+    caret_line.data = text.data + caret_line_start;
+    caret_line.length = text.length - caret_line_start;
+
+    F32 caret_x = R_TextXFromIndex(font, 0.0f, caret_line, caret - caret_line_start);
+    F32 caret_y = (F32)UI_TextLineIndex(text, caret_line_start) * line_height;
+
+    //- keep the caret inside the visible area (mutating the box so the change
+    //  applies to this very frame's draw)
+    if(caret_x + 2.0f > text_width) box->text_scroll_x = caret_x + 2.0f - text_width;
+    if(caret_x < box->text_scroll_x) box->text_scroll_x = caret_x;
+    if(caret_y + line_height > text_height + box->text_scroll_y) box->text_scroll_y = caret_y + line_height - text_height;
+    if(caret_y < box->text_scroll_y) box->text_scroll_y = caret_y;
+    if(box->text_scroll_x < 0.0f) box->text_scroll_x = 0.0f;
+    if(box->text_scroll_y < 0.0f) box->text_scroll_y = 0.0f;
+
+    // don't keep a residual scroll when the text got shorter
+    if(multiline)
+    {
+        box->text_scroll_x = 0.0f;
+    }
+    else
+    {
+        F32 full_width = R_TextXFromIndex(font, 0.0f, text, text.length);
+        F32 max_scroll = Max(0.0f, full_width - text_width);
+        box->text_scroll_x = Clamp(0.0f, box->text_scroll_x, max_scroll);
+    }
+
+    F32 origin_x = rect.p0.x + box->padding.l - Floor(box->text_scroll_x);
+    F32 text_top = UI_TextBoxTop(box, rect, font, multiline, UI_TextLineCount(text));
+
+    //- selection background, line by line
+    U64 sel_begin = box->text_sel_begin;
+    U64 sel_end = box->text_sel_end;
+    if(sel_begin > sel_end)
+    {
+        U64 swap = sel_begin;
+        sel_begin = sel_end;
+        sel_end = swap;
+    }
+
+    if(sel_end > sel_begin)
+    {
+        USize line_start = 0;
+        S32 line_index = 0;
+
+        while(line_start <= text.length)
+        {
+            USize line_end = Str8_LineEnd(text, line_start);
+
+            U64 a = sel_begin > (U64)line_start ? sel_begin : (U64)line_start;
+            U64 b = sel_end < (U64)line_end ? sel_end : (U64)line_end;
+
+            if(b > a)
+            {
+                String8_View line;
+                line.data = text.data + line_start;
+                line.length = line_end - line_start;
+
+                F32 x0 = R_TextXFromIndex(font, 0.0f, line, (USize)(a - line_start));
+                F32 x1 = R_TextXFromIndex(font, 0.0f, line, (USize)(b - line_start));
+
+                R_PushRect(dl,
+                           Rng2F32FromXYWH(origin_x + x0,
+                                           text_top + (F32)line_index * line_height,
+                                           x1 - x0,
+                                           line_height),
+                           V4(0.24f, 0.44f, 0.72f, 0.85f * box->opacity));
+            }
+
+            if(line_end >= text.length) break;
+
+            line_start = line_end + 1;
+            line_index += 1;
+        }
+    }
+
+    Vec4F32 text_color = UI_ColorOpacity(box->text_color, box->opacity);
+
+    //- text
+    if(text.length > 0)
+    {
+        R_PushTextRange(dl, font, origin_x, text_top + font->ascent, text, text.length, text_color);
+    }
+
+    //- caret
+    if(box->text_caret_on)
+    {
+        R_PushRect(dl,
+                   Rng2F32FromXYWH(origin_x + Floor(caret_x),
+                                   text_top + caret_y,
+                                   1.0f,
+                                   line_height),
+                   text_color);
+    }
+}
+
+// non-editable text with alignment + ellipsis truncation.
+function void
+UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
+{
+    String8_View display = UI_DisplayPartFromString(box->string);
+
+    if(!font || display.length == 0)
+    {
+        return;
+    }
+
+    Vec2F32 dim = UI_BoxTextSize(box);
+    F32 scale = box->text_scale;
+    dim.x *= scale;
+    dim.y *= scale;
+
+    S32 line_count = 1;
+    for(USize i = 0; i < display.length; ++i)
+    {
+        if(display.data[i] == '\n') line_count += 1;
+    }
+
+    F32 visual_height = ((font->ascent - font->descent) + (F32)(line_count - 1) * font->line_height) * scale;
+
+    // content box = rect minus the per-side padding.
+    Rng2F32 content = Rng2F32Make(V2(rect.p0.x + box->padding.l, rect.p0.y + box->padding.t),
+                                  V2(Max(rect.p0.x + box->padding.l, rect.p1.x - box->padding.r),
+                                     Max(rect.p0.y + box->padding.t, rect.p1.y - box->padding.b)));
+
+    // available width inside the padding (plus 1px of slack so that rounding
+    // never truncates text that exactly fits); text wider than that is cut
+    // with an ellipsis unless the box opts out.
+    F32 available = Max(0.0f, Rng2F32Width(content) + 1.0f);
+    F32 text_width = Min(dim.x, available);
+    F32 x = content.p0.x;
+
+    switch(box->text_align)
+    {
+        case UI_TextAlign_Left:   x = content.p0.x; break;
+        case UI_TextAlign_Center: x = content.p0.x + (Rng2F32Width(content) - text_width) * 0.5f; break;
+        case UI_TextAlign_Right:  x = content.p1.x - text_width; break;
+        default: break;
+    }
+
+    F32 valign = 0.0f;
+    switch(box->text_valign)
+    {
+        case UI_VAlign_Top:    valign = 0.0f; break;
+        case UI_VAlign_Bottom: valign = 1.0f; break;
+        default:               valign = 0.5f; break;
+    }
+
+    F32 baseline = content.p0.y + (Rng2F32Height(content) - visual_height) * valign + font->ascent * scale;
+    Vec4F32 text_color = UI_ColorOpacity(box->text_color, box->opacity);
+
+    if(box->flags & UI_BoxFlag_DisableTrunc)
+    {
+        if(scale != 1.0f)
+        {
+            R_PushTextScaled(dl, font, Floor(x), Floor(baseline), display, scale, text_color);
+        }
+        else
+        {
+            R_PushText(dl, font, Floor(x), Floor(baseline), display, text_color);
+        }
+    }
+    else if(scale != 1.0f)
+    {
+        R_PushTextScaled(dl, font, Floor(x), Floor(baseline), display, scale, text_color);
+    }
+    else
+    {
+        R_PushTextClipped(dl, font, Floor(x), Floor(baseline), display, available, text_color);
+    }
+}
+
+//
+// POPUPS & TOOLTIPS
+//
+// Hover text tip: set UI_SetNextHoverText (or box->hover_text) on any box and
+// the core builds the tooltip automatically in UI_End once the box has been
+// hovered for ui_tooltip_delay seconds. UI_TooltipBegin/End remain available
+// for tooltips with custom content.
+//
+#define UI_TOOLTIP_DELAY_SECONDS ui_tooltip_delay // legacy alias
+
+function F32
+UI_HoverTime(UI_Signal sig)
+{
+    return sig.box ? sig.box->hover_time : 0.0f;
+}
+
+// Builds a popup panel in the popup layer (painted above the main tree), at
+// anchor_position. Leaves the panel as the active parent.
+function UI_Box *
+UI_PopupBegin(UI_Key key, Vec2F32 anchor_position)
+{
+    UI_State *ui = &g_ui;
+
+    UI_PushParent(ui->popup_root);
+    ui->popup_depth += 1;
+    ui->popup_built = true;
+
+    UI_SetNextFlags(UI_BoxFlag_Floating |
+                    UI_BoxFlag_KeepOnScreen |
+                    UI_BoxFlag_DrawBackground |
+                    UI_BoxFlag_DrawBorder |
+                    UI_BoxFlag_DrawDropShadow |
+                    UI_BoxFlag_Clip);
+    UI_SetNextFixedPos(anchor_position);
+    UI_SetNextPad(0.0f);
+    UI_SetNextBg(V4(0.080f, 0.090f, 0.110f, 1.0f));
+    UI_SetNextBorderColor(V4(0.30f, 0.35f, 0.43f, 1.0f));
+
+    UI_Box *panel = UI_BoxMakeFromKey(0, key);
+    UI_PushParent(panel);
+
+    return panel;
+}
+
+function void
+UI_PopupEnd(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->popup_depth > 0);
+
+    UI_PopParent(); // panel
+    ui->popup_depth -= 1;
+    UI_PopParent(); // popup root
+}
+
+// Combobox trigger behaviour: click toggles; returns whether this dropdown is
+// currently open (so builder code knows whether to build its popup).
+function B32
+UI_DropdownToggle(UI_Signal trigger)
+{
+    UI_State *ui = &g_ui;
+
+    if(ui_clicked(trigger))
+    {
+        ui->open_popup_key = UI_KeyMatch(ui->open_popup_key, trigger.box->key)
+                                 ? UI_KeyZero()
+                                 : trigger.box->key;
+    }
+
+    return UI_KeyMatch(ui->open_popup_key, trigger.box->key);
+}
+
+// Builds a floating box at the mouse, clamped to the viewport, in the tooltip
+// layer (painted above everything, including popups).
+function void
+UI_TooltipBegin(void)
+{
+    UI_State *ui = &g_ui;
+
+    ui->tooltip_build_depth += 1;
+    ui->tooltip_built = true;
+
+    UI_PushParent(ui->tooltip_root);
+
+    UI_SetNextFlags(UI_BoxFlag_Floating |
+                    UI_BoxFlag_KeepOnScreen |
+                    UI_BoxFlag_DrawBackground |
+                    UI_BoxFlag_DrawBorder |
+                    UI_BoxFlag_Clip);
+    UI_SetNextFixedPos(V2(ui->input.mouse.x + UI_Em(0.8f), ui->input.mouse.y + UI_Em(1.0f)));
+    UI_SetNextPad(UI_Em(0.3f));
+    UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 0.98f));
+    UI_SetNextBorderColor(V4(0.35f, 0.40f, 0.50f, 1.0f));
+
+    UI_Box *box = UI_BoxMake(0, S("###tooltip"));
+    UI_PushParent(box);
+}
+
+function void
+UI_TooltipEnd(void)
+{
+    UI_State *ui = &g_ui;
+
+    UI_PopParent(); // box
+    UI_PopParent(); // tooltip root
+    ui->tooltip_build_depth -= 1;
+}
+
+//
+// CONTEXT MENUS
+//
+
+#define UI_MENU_ITEM_HEIGHT (UI_Em(1.3f))
+#define UI_MENU_WIDTH (UI_Em(9.5f))
+
+function void
+UI_MenuOpen(UI_Key key, Vec2F32 at)
+{
+    UI_State *ui = &g_ui;
+
+    ui->open_popup_key = key;
+    ui->open_submenu_key = UI_KeyZero();
+    ui->next_submenu_key = UI_KeyZero();
+    ui->menu_anchor = at;
+}
+
+function void
+UI_MenuClose(void)
+{
+    UI_State *ui = &g_ui;
+
+    ui->open_popup_key = UI_KeyZero();
+    ui->open_submenu_key = UI_KeyZero();
+    ui->next_submenu_key = UI_KeyZero();
+}
+
+// popup-layer panel without touching popup_depth (used by submenus, which are
+// built while the parent menu is still open).
+function UI_Box *
+UI_MenuPanelMake(UI_Key key, Vec2F32 at, F32 width)
+{
+    UI_State *ui = &g_ui;
+
+    UI_PushParent(ui->popup_root);
+
+    UI_SetNextFlags(UI_BoxFlag_Floating |
+                    UI_BoxFlag_KeepOnScreen |
+                    UI_BoxFlag_DrawBackground |
+                    UI_BoxFlag_DrawBorder |
+                    UI_BoxFlag_DrawDropShadow |
+                    UI_BoxFlag_Clip);
+    UI_SetNextFixedPos(at);
+    UI_SetNextPad(0.0f);
+    UI_SetNextBg(V4(0.080f, 0.090f, 0.110f, 1.0f));
+    UI_SetNextBorderColor(V4(0.30f, 0.35f, 0.43f, 1.0f));
+
+    UI_Box *panel = UI_BoxMakeFromKey(0, key);
+    panel->pref_size[Axis2_X] = UI_Px(width, 1.0f);
+
+    UI_PushParent(panel);
+    return panel;
+}
+
+// one-line label pinned to the right edge of the current parent (shortcuts,
+// submenu arrows).
+function void
+UI_MenuRightLabel(String8_View text)
+{
+    UI_State *ui = &g_ui;
+
+    String8_View key = Str8_View_PushF(ui->frame_arena, "%.*s##right",
+                                       (int)text.length, (char *)text.data);
+
+    UI_SetNextFlags(UI_BoxFlag_Floating);
+    UI_SetNextFixedPos(V2(0.0f, 0.0f));
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
+    UI_SetNextPad(UI_Em(0.4f));
+    UI_SetNextTextColor(V4(0.55f, 0.60f, 0.68f, 1.0f));
+
+    UI_BoxMake(UI_BoxFlag_DrawText | UI_BoxFlag_TextRight, key);
+}
+
+function B32
+UI_MenuBegin(UI_Key key)
+{
+    UI_State *ui = &g_ui;
+
+    if(!UI_KeyMatch(ui->open_popup_key, key))
+    {
+        return false;
+    }
+
+
+
+    ui->next_submenu_key = UI_KeyZero();
+
+    UI_Box *panel = UI_PopupBegin(key, ui->menu_anchor);
+    panel->pref_size[Axis2_X] = UI_Px(UI_MENU_WIDTH, 1.0f);
+    ui->menu_panel = panel;
+
+    return true;
+}
+
+function void
+UI_MenuEnd(void)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->menu_panel != null);
+
+    // if an item closed the menu during this build, don't reopen a submenu
+    if(UI_KeyMatch(ui->open_popup_key, UI_KeyZero()))
+    {
+        ui->open_submenu_key = UI_KeyZero();
+    }
+    else
+    {
+        ui->open_submenu_key = ui->next_submenu_key;
+    }
+
+    ui->menu_panel = null;
+
+    UI_PopupEnd();
+}
+
+function B32
+UI_MenuItem(String8_View label, B8 enabled, String8_View shortcut)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->menu_panel != null);
+
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
+    UI_SetNextPad(UI_Em(0.4f));
+    UI_SetNextBg(V4(0.110f, 0.120f, 0.145f, 1.0f));
+
+    UI_BoxFlags flags = UI_BoxFlag_DrawBackground | UI_BoxFlag_DrawText | UI_BoxFlag_DrawHotEffects;
+    if(enabled)
+    {
+        flags |= UI_BoxFlag_Clickable;
+    }
+
+    UI_Box *item = UI_BoxMake(flags, label);
+
+    if(!enabled)
+    {
+        item->text_color = V4(0.45f, 0.48f, 0.55f, 1.0f);
+    }
+
+    UI_PushParent(item);
+    if(shortcut.length > 0)
+    {
+        UI_MenuRightLabel(shortcut);
+    }
+    UI_PopParent();
+
+    UI_Signal sig = UI_SignalFromBox(item);
+
+    // hovering a plain item closes any open submenu
+    if(item->hovered)
+    {
+        ui->next_submenu_key = UI_KeyZero();
+    }
+
+    return enabled && ui_clicked(sig);
+}
+
+function void
+UI_MenuSeparator(void)
+{
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(1.0f, 1.0f));
+    UI_SetNextPad(0.0f);
+    UI_SetNextBg(V4(0.20f, 0.22f, 0.26f, 1.0f));
+
+    UI_BoxMake(UI_BoxFlag_DrawBackground, S(""));
+}
+
+// returns true while the submenu is open; caller must call UI_MenuSubmenuEnd.
+function B32
+UI_MenuSubmenuBegin(String8_View label)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(ui->menu_panel != null);
+
+    String8_View item_key = Str8_View_PushF(ui->frame_arena, "%.*s##submenu",
+                                            (int)label.length, (char *)label.data);
+
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
+    UI_SetNextPad(UI_Em(0.4f));
+    UI_SetNextBg(V4(0.110f, 0.120f, 0.145f, 1.0f));
+
+    UI_Box *item = UI_BoxMake(UI_BoxFlag_Clickable |
+                              UI_BoxFlag_DrawBackground |
+                              UI_BoxFlag_DrawText |
+                              UI_BoxFlag_DrawHotEffects,
+                              item_key);
+
+    UI_PushParent(item);
+    UI_MenuRightLabel(S(">"));
+    UI_PopParent();
+
+    UI_SignalFromBox(item);
+
+    if(item->hovered)
+    {
+        ui->next_submenu_key = item->key;
+    }
+
+    if(!UI_KeyMatch(ui->open_submenu_key, item->key))
+    {
+        return false;
+    }
+
+    UI_PopParent(); // leave the parent menu panel
+
+    UI_Key sub_key = UI_KeyFromString(item->key, S("###subpanel"));
+    UI_MenuPanelMake(sub_key, V2(item->rect.p1.x - UI_Em(0.3f), item->rect.p0.y - UI_Em(0.2f)), UI_Em(7.5f));
+    ui->submenu_open = true;
+
+    return true;
+}
+
+function void
+UI_MenuSubmenuEnd(void)
+{
+    UI_State *ui = &g_ui;
+
+    // safe to call unconditionally: no-op when the submenu was not opened.
+    if(!ui->submenu_open)
+    {
+        return;
+    }
+
+    UI_PopParent(); // submenu panel
+    UI_PopParent(); // popup root
+    UI_PushParent(ui->menu_panel);
+    ui->submenu_open = false;
+}
+
+//
+// TABLE / DATA GRID
+//
+
+#define UI_TABLE_MAX_COLUMNS 8
+
+typedef struct UI_TableColumn
+{
+    String8_View label;
+    F32 width;
+    B8 sortable;
+} UI_TableColumn;
+
+typedef struct UI_Table
+{
+    UI_TableColumn *columns;
+    U32 column_count;
+    U32 row_count;
+    F32 row_height;
+    F32 header_height;
+    S32 sort_column;
+    B8 sort_descending;
+    UI_Box *body;
+    UI_Signal body_signal;
+} UI_Table;
+
+// builds container + header + scroll body, and returns the row range to build
+// (the visible range plus overscan). returns the column index that was clicked
+// for sorting (-1 if none).
+function S32
+UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *out_last_row)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(table != null);
+    Assertion(table->columns != null);
+    Assertion(table->column_count > 0 && table->column_count <= UI_TABLE_MAX_COLUMNS);
+    Assertion(out_first_row != null && out_last_row != null);
+
+    S32 sort_request = -1;
+
+    if(table->row_height <= 0.0f) table->row_height = UI_Em(1.3f);
+    if(table->header_height <= 0.0f) table->header_height = UI_Em(1.5f);
+
+    F32 total_width = 0.0f;
+    for(U32 i = 0; i < table->column_count; i += 1)
+    {
+        total_width += table->columns[i].width;
+    }
+
+    //- container
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(height, 1.0f));
+    UI_SetNextPad(0.0f);
+    UI_SetNextBg(V4(0.075f, 0.085f, 0.105f, 1.0f));
+
+    UI_Box *container = UI_BoxMakeFromKey(UI_BoxFlag_Clip |
+                                          UI_BoxFlag_DrawBackground |
+                                          UI_BoxFlag_DrawBorder,
+                                          UI_KeyFromString(key, S("###table")));
+    UI_PushParent(container);
+    {
+        //- header
+        UI_Key body_key = UI_KeyFromString(key, S("###body"));
+        UI_Box *prev_body = UI_BoxFromKey(body_key);
+        F32 header_scroll_x = prev_body ? prev_body->view_off.x : 0.0f;
+
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px(table->header_height, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_SetNextBg(V4(0.130f, 0.145f, 0.175f, 1.0f));
+
+        UI_Box *header = UI_BoxMake(UI_BoxFlag_DrawBackground |
+                                    UI_BoxFlag_LayoutRow |
+                                    UI_BoxFlag_Clip,
+                                    S("###header"));
+        header->scroll_sync_x = header_scroll_x;
+        UI_PushParent(header);
+        {
+            F32 x = 0.0f;
+
+            for(U32 i = 0; i < table->column_count; i += 1)
+            {
+                UI_TableColumn *column = &table->columns[i];
+
+                String8_View column_key = Str8_View_PushF(ui->frame_arena, "%.*s##col",
+                                                          (int)column->label.length,
+                                                          (char *)column->label.data);
+                UI_SetNextFlags(UI_BoxFlag_FloatingX);
+                UI_SetNextFixedPos(V2(x, 0.0f));
+                UI_SetNextPrefSize(Axis2_X, UI_Px(column->width, 1.0f));
+                UI_SetNextPrefSize(Axis2_Y, UI_Px(table->header_height, 1.0f));
+                UI_SetNextPad(UI_Em(0.3f));
+                UI_SetNextTextColor(V4(0.78f, 0.82f, 0.88f, 1.0f));
+
+                UI_BoxFlags cell_flags = UI_BoxFlag_DrawText;
+                if(column->sortable)
+                {
+                    cell_flags |= UI_BoxFlag_Clickable | UI_BoxFlag_DrawHotEffects;
+                }
+
+                UI_Box *cell = UI_BoxMake(cell_flags, column_key);
+
+                if(column->sortable && ui_clicked(UI_SignalFromBox(cell)))
+                {
+                    sort_request = (S32)i;
+                }
+
+                //- resize grip on the column's right edge
+                UI_SetNextFlags(UI_BoxFlag_FloatingX);
+                UI_SetNextFixedPos(V2(x + column->width - UI_Em(0.25f), 0.0f));
+                UI_SetNextPrefSize(Axis2_X, UI_EmSize(0.25f, 1.0f));
+                UI_SetNextPrefSize(Axis2_Y, UI_Px(table->header_height, 1.0f));
+                UI_SetNextPad(0.0f);
+
+                UI_Box *grip = UI_BoxMake(UI_BoxFlag_Clickable,
+                                          Str8_View_PushF(ui->frame_arena, "##colresize_%u", i));
+                UI_Signal grip_sig = UI_SignalFromBox(grip);
+
+                if(ui_active(grip_sig))
+                {
+                    column->width = Clamp(40.0f, column->width + ui->input.mouse_delta.x, 600.0f);
+                }
+
+                x += column->width;
+            }
+        }
+        UI_PopParent();
+
+        //- body
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px(Max(0.0f, height - table->header_height), 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_SetNextViewSize(V2(total_width, (F32)table->row_count * table->row_height));
+
+        UI_Box *body = UI_BoxMakeFromKey(UI_BoxFlag_Clip |
+                                         UI_BoxFlag_ScrollY |
+                                         UI_BoxFlag_AllowOverflowY |
+                                         UI_BoxFlag_ScrollX |
+                                         UI_BoxFlag_AllowOverflowX |
+                                         UI_BoxFlag_Focusable,
+                                         body_key);
+        table->body = body;
+        table->body_signal = UI_SignalFromBox(body);
+
+        //- rows to build, from the geometry laid out last frame. The range is
+        //  the union of the current offset and the target, plus an adaptive
+        //  overscan so fast wheel/drag input still has rows to draw in the
+        //  frame where the offset jumps. See docs/ui_table_fast_scroll.md.
+        UI_Box *previous = UI_BoxFromKey(body_key);
+        F32 view_off = previous ? previous->view_off.y : 0.0f;
+        F32 view_height = previous ? previous->computed_size[Axis2_Y] : (height - table->header_height);
+        view_height = Max(0.0f, view_height);
+
+        F32 max_off = previous
+                          ? Max(0.0f, previous->view_bounds.y - previous->computed_size[Axis2_Y])
+                          : 0.0f;
+        F32 off_a = Clamp(0.0f, view_off, max_off);
+        F32 off_b = previous
+                        ? Clamp(0.0f, previous->view_off_target.y, max_off)
+                        : off_a;
+
+        F32 jump = Abs((F32)ui->input.wheel * 48.0f) + view_height;
+
+        // if the vertical scrollbar is being dragged, estimate how far this
+        // frame's mouse delta can move the content.
+        UI_Box *bar = UI_BoxFromKey(UI_KeyFromString(body_key, S("###scrollbar_y")));
+        if(bar && UI_KeyMatch(ui->active_key, bar->key))
+        {
+            UI_ScrollbarGeom g = UI_ScrollbarGeomFromBox(bar);
+            F32 scrollable = g.track_len - g.thumb_len;
+            if(g.valid && scrollable > 0.5f)
+            {
+                jump += Abs(ui->input.mouse_delta.y) * (g.max_off / scrollable);
+            }
+        }
+
+        F32 overscan = Max(2.0f * table->row_height, jump);
+        overscan = Min(overscan, view_height * 4.0f);
+
+        F32 range_lo = Max(0.0f, Min(off_a, off_b) - overscan);
+        F32 range_hi = Max(range_lo, Max(off_a, off_b) + view_height + overscan);
+
+        U32 first_row = (U32)Max(0.0f, Floor(range_lo / table->row_height));
+        U32 last_row = (U32)Max(0.0f, Floor(range_hi / table->row_height)) + 1;
+
+        if(first_row > table->row_count) first_row = table->row_count;
+        if(last_row > table->row_count) last_row = table->row_count;
+        if(last_row < first_row) last_row = first_row;
+
+        *out_first_row = first_row;
+        *out_last_row = last_row;
+
+        UI_PushParent(body);
+
+        //- spacer that puts the first virtual row at its real offset
+        UI_SetNextPrefSize(Axis2_X, UI_Px(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px((F32)first_row * table->row_height, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_BoxMake(0, S("###topspacer"));
+    }
+
+    return sort_request;
+}
+
+function void
+UI_TableEnd(void)
+{
+    UI_Box *body = UI_TopParent();
+    Assertion(body != null);
+
+    UI_Scrollbar(body, Axis2_Y);
+    UI_Scrollbar(body, Axis2_X);
+
+    UI_PopParent(); // body
+    UI_PopParent(); // container
+}
+
+function UI_Box *
+UI_TableRowBegin(UI_Table *table, U32 index)
+{
+    UI_State *ui = &g_ui;
+
+    Assertion(table != null && table->body != null);
+
+    F32 total_width = 0.0f;
+    for(U32 i = 0; i < table->column_count; i += 1)
+    {
+        total_width += table->columns[i].width;
+    }
+
+    UI_SetNextPrefSize(Axis2_X, UI_Px(total_width, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(table->row_height, 1.0f));
+    UI_SetNextPad(0.0f);
+
+    UI_Key row_key = UI_KeyFromString(table->body->key,
+                                      Str8_View_PushF(ui->frame_arena, "##row_%u", index));
+
+    UI_Box *row = UI_BoxMakeFromKey(UI_BoxFlag_Clickable |
+                                    UI_BoxFlag_DrawBackground |
+                                    UI_BoxFlag_DrawHotEffects |
+                                    UI_BoxFlag_LayoutRow,
+                                    row_key);
+
+    // zebra background keeps long rows readable
+    row->bg = (index & 1) ? V4(0.090f, 0.100f, 0.122f, 1.0f)
+                          : V4(0.100f, 0.112f, 0.138f, 1.0f);
+
+    UI_PushParent(row);
+    return row;
+}
+
+function void
+UI_TableRowEnd(void)
+{
+    UI_PopParent();
+}
+
+function void
+UI_TableCell(UI_Table *table, U32 column, String8_View text)
+{
+    UI_State *ui = &g_ui;
+
+    if(column >= table->column_count) return;
+
+    F32 x = 0.0f;
+    for(U32 i = 0; i < column; i += 1)
+    {
+        x += table->columns[i].width;
+    }
+
+    UI_SetNextFlags(UI_BoxFlag_FloatingX);
+    UI_SetNextFixedPos(V2(x, 0.0f));
+    UI_SetNextPrefSize(Axis2_X, UI_Px(table->columns[column].width, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Px(table->row_height, 1.0f));
+    UI_SetNextPad(UI_Em(0.3f));
+    UI_SetNextTextColor(V4(0.82f, 0.85f, 0.90f, 1.0f));
+
+    UI_BoxMake(UI_BoxFlag_DrawText,
+               Str8_View_PushF(ui->frame_arena, "%.*s##c%u",
+                               (int)text.length, (char *)text.data, column));
+}
+
+// keyboard navigation for the selected row. consumes the events it uses.
+function B8
+UI_TableNav(U32 *selected, U32 row_count, U32 page_size)
+{
+    UI_State *ui = &g_ui;
+
+    if(row_count == 0)
+    {
+        *selected = 0;
+        return false;
+    }
+
+    if(*selected >= row_count)
+    {
+        *selected = row_count - 1;
+    }
+
+    B8 changed = false;
+
+    for(U32 i = 0; i < ui->event_count; i += 1)
+    {
+        if(ui->event_eaten[i]) continue;
+
+        UI_Event *ev = &ui->events[i];
+        if(ev->kind != UI_EventKind_Key) continue;
+
+        U32 sel = *selected;
+
+        switch(ev->key)
+        {
+            case VK_UP:    { if(sel > 0) sel -= 1; } break;
+            case VK_DOWN:  { if(sel + 1 < row_count) sel += 1; } break;
+            case VK_PRIOR: { sel = sel > page_size ? sel - page_size : 0; } break;
+            case VK_NEXT:  { sel += page_size; if(sel >= row_count) sel = row_count - 1; } break;
+            case VK_HOME:  { sel = 0; } break;
+            case VK_END:   { sel = row_count - 1; } break;
+            default: continue;
+        }
+
+        if(sel != *selected)
+        {
+            *selected = sel;
+            changed = true;
+        }
+
+        ui->event_eaten[i] = true;
+        ui->key_events_eaten += 1;
+    }
+
+    return changed;
+}
+
+//
+// SCOPED STYLE MACROS
+//
+
+#define UI_Parent(v)          DeferLoop(UI_PushParent(v), UI_PopParent())
+#define UI_Bg(v)              DeferLoop((UI_PushStyle(), UI_TopStyle()->bg = (v)), UI_PopStyle())
+#define UI_TextColor(v)       DeferLoop((UI_PushStyle(), UI_TopStyle()->text_color = (v)), UI_PopStyle())
+#define UI_BorderColor(v)     DeferLoop((UI_PushStyle(), UI_TopStyle()->border_color = (v)), UI_PopStyle())
+#define UI_Pad(v)             DeferLoop((UI_PushStyle(), UI_TopStyle()->padding = UI_PaddingAll(v)), UI_PopStyle())
+#define UI_Padding(v)         DeferLoop((UI_PushStyle(), UI_TopStyle()->padding = (v)), UI_PopStyle())
+#define UI_Gap(v)             DeferLoop((UI_PushStyle(), UI_TopStyle()->child_gap = (v)), UI_PopStyle())
+#define UI_AlignX(v)          DeferLoop((UI_PushStyle(), UI_TopStyle()->child_align[Axis2_X] = (v)), UI_PopStyle())
+#define UI_AlignY(v)          DeferLoop((UI_PushStyle(), UI_TopStyle()->child_align[Axis2_Y] = (v)), UI_PopStyle())
+#define UI_Opacity(v)         DeferLoop((UI_PushStyle(), UI_TopStyle()->opacity = (v)), UI_PopStyle())
+#define UI_TextScale(v)       DeferLoop((UI_PushStyle(), UI_TopStyle()->text_scale = (v)), UI_PopStyle())
+#define UI_TextVAlignStyle(v) DeferLoop((UI_PushStyle(), UI_TopStyle()->text_valign = (v)), UI_PopStyle())
+#define UI_Flags(v)           DeferLoop((UI_PushStyle(), UI_TopStyle()->extra_flags |= (v)), UI_PopStyle())
+#define UI_TextAlignStyle(v)  DeferLoop((UI_PushStyle(), UI_TopStyle()->text_align = (v)), UI_PopStyle())
+#define UI_ChildLayoutAxis(v) DeferLoop((UI_PushStyle(), UI_TopStyle()->child_layout_axis = (v), UI_TopStyle()->layout = ((v) == Axis2_X ? UI_Layout_Row : UI_Layout_Column)), UI_PopStyle())
+#define UI_PrefWidth(v)       DeferLoop((UI_PushStyle(), UI_TopStyle()->pref_size[Axis2_X] = (v)), UI_PopStyle())
+#define UI_PrefHeight(v)      DeferLoop((UI_PushStyle(), UI_TopStyle()->pref_size[Axis2_Y] = (v)), UI_PopStyle())
+
+#define UI_WidthFill  UI_PrefWidth(UI_Pct(1.0f, 0.0f))
+#define UI_HeightFill UI_PrefHeight(UI_Pct(1.0f, 0.0f))
