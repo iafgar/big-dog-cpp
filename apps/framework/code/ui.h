@@ -2255,40 +2255,46 @@ UI_ScrollUpdate(void)
 {
     UI_State *ui = &g_ui;
 
-    //- wheel goes to the topmost hovered scrollable box (last built wins),
-    //  unless a box built later (e.g. a floating window) covers it.
+    //- wheel goes to the topmost scrollable box under the pointer. Hover alone
+    //  is not enough: a scrollable box with non-interactive content (e.g. a
+    //  list of text rows) never owns the pointer, so the opaque panel behind it
+    //  becomes pointer_owner and the list is not in pointer_chain. Use geometry
+    //  plus paint order instead: skip a scroll box only when a higher-painted
+    //  pointer owner covers it (and the owner is not inside that scroll box).
     if(ui->input.wheel != 0)
     {
-        S32 hot_index = -1;
+        UI_Box *owner = ui->pointer_owner;
+        S32 owner_index = -1;
         for(U64 i = 0; i < ui->build_box_count; ++i)
         {
-            if(UI_KeyMatch(ui->build_boxes[i]->key, ui->hot_key))
+            if(ui->build_boxes[i] == owner)
             {
-                hot_index = (S32)i;
+                owner_index = (S32)i;
+                break;
             }
         }
 
         for(S64 i = (S64)ui->build_box_count - 1; i >= 0; --i)
         {
             UI_Box *box = ui->build_boxes[i];
-            if(!box->hovered) continue;
             if(!(box->flags & UI_BoxFlag_Scroll)) continue;
+            if(!UI_BoxContainsPointer(box)) continue;
 
-            if(hot_index > (S32)i)
+            if(owner_index > (S32)i)
             {
-                B32 hot_is_inside = false;
-                for(UI_Box *p = ui->build_boxes[hot_index]; p; p = p->parent)
+                B32 owner_inside = false;
+                for(UI_Box *p = owner; p; p = p->parent)
                 {
                     if(p == box)
                     {
-                        hot_is_inside = true;
+                        owner_inside = true;
                         break;
                     }
                 }
 
-                if(!hot_is_inside)
+                if(!owner_inside)
                 {
-                    break;
+                    continue;
                 }
             }
 
@@ -2298,6 +2304,13 @@ UI_ScrollUpdate(void)
                         (box->view_bounds.x - UI_ContentSize(box, Axis2_X) > 0.5f);
             B32 can_y = scroll_y &&
                         (box->view_bounds.y - UI_ContentSize(box, Axis2_Y) > 0.5f);
+
+            // a nested box that cannot scroll on either axis must not swallow
+            // the wheel: let an outer scrollable ancestor handle it.
+            if(!can_x && !can_y)
+            {
+                continue;
+            }
 
             // Shift selects the horizontal axis when the box can scroll both
             // ways; a horizontal-only box always uses the wheel.
