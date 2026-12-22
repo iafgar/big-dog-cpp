@@ -221,6 +221,39 @@ R_PushRect(R_DrawList *dl, Rng2F32 rect, Vec4F32 color)
     R_PushQuadUV(dl, rect, dl->white_uv, color, 0.0f);
 }
 
+// solid quad with a different color per corner. the renderer already
+// interpolates vertex colors, so gradients need no texture or shader change.
+// colors are top-left, top-right, bottom-left, bottom-right.
+function void
+R_PushRectGradient(R_DrawList *dl, Rng2F32 rect,
+                   Vec4F32 top_left, Vec4F32 top_right,
+                   Vec4F32 bottom_left, Vec4F32 bottom_right)
+{
+    if(Rng2F32IsEmpty(rect))
+    {
+        return;
+    }
+
+    if(top_left.a <= 0.0f && top_right.a <= 0.0f &&
+       bottom_left.a <= 0.0f && bottom_right.a <= 0.0f)
+    {
+        return;
+    }
+
+    F32 x0 = 2.0f * rect.p0.x / dl->width - 1.0f;
+    F32 x1 = 2.0f * rect.p1.x / dl->width - 1.0f;
+    F32 y0 = 1.0f - 2.0f * rect.p0.y / dl->height;
+    F32 y1 = 1.0f - 2.0f * rect.p1.y / dl->height;
+
+    R_Vertex *v = R_PushVertices(dl, 6);
+    v[0] = {x0, y0, 0.0f, 0.0f, 0.0f, top_left.r, top_left.g, top_left.b, top_left.a, 0.0f};
+    v[1] = {x1, y0, 0.0f, 0.0f, 0.0f, top_right.r, top_right.g, top_right.b, top_right.a, 0.0f};
+    v[2] = {x1, y1, 0.0f, 0.0f, 0.0f, bottom_right.r, bottom_right.g, bottom_right.b, bottom_right.a, 0.0f};
+    v[3] = {x0, y0, 0.0f, 0.0f, 0.0f, top_left.r, top_left.g, top_left.b, top_left.a, 0.0f};
+    v[4] = {x1, y1, 0.0f, 0.0f, 0.0f, bottom_right.r, bottom_right.g, bottom_right.b, bottom_right.a, 0.0f};
+    v[5] = {x0, y1, 0.0f, 0.0f, 0.0f, bottom_left.r, bottom_left.g, bottom_left.b, bottom_left.a, 0.0f};
+}
+
 // draws a texture with normalized UVs. The caller is responsible for choosing
 // the sampler stored in R_Texture (linear for UI, nearest for pixel art).
 function void

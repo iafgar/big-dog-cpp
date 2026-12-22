@@ -220,6 +220,56 @@ UI_ImageMake(R_Texture *texture, Rng2F32 uv, Vec4F32 tint, UI_ImageFit fit)
     return image;
 }
 
+// a box/canvas background can be a solid color, an image, or both (color
+// first, image over it). image.tint is the tint used when drawing the image.
+typedef struct UI_Background
+{
+    B8 has_color;
+    Vec4F32 color;
+    B8 has_image;
+    UI_Image image;
+} UI_Background;
+
+function UI_Image
+UI_ImageTintNormalize(UI_Image image)
+{
+    if(image.tint.r == 0.0f && image.tint.g == 0.0f &&
+       image.tint.b == 0.0f && image.tint.a == 0.0f)
+    {
+        image.tint = V4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    return image;
+}
+
+function UI_Background
+UI_BackgroundColor(Vec4F32 color)
+{
+    UI_Background background = {};
+    background.has_color = true;
+    background.color = color;
+    return background;
+}
+
+function UI_Background
+UI_BackgroundImage(UI_Image image)
+{
+    UI_Background background = {};
+    background.has_image = true;
+    background.image = UI_ImageTintNormalize(image);
+    return background;
+}
+
+function UI_Background
+UI_BackgroundColorImage(Vec4F32 color, UI_Image image)
+{
+    UI_Background background = {};
+    background.has_color = true;
+    background.color = color;
+    background.has_image = true;
+    background.image = UI_ImageTintNormalize(image);
+    return background;
+}
+
 function F32
 UI_AlignFactor(UI_Align align)
 {
@@ -384,6 +434,7 @@ typedef struct UI_Signal
 //
 
 typedef struct UI_Box UI_Box;
+typedef void UI_CustomDrawFn(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user);
 struct UI_Box
 {
     //- persistent across frames
@@ -419,10 +470,10 @@ struct UI_Box
     Vec2F32 fixed_position;
     B8 has_attach;
     UI_Attach attach;
-    UI_Image image;
-    B8 has_image;
+    UI_Background background;
     F32 scroll_sync_x; // extra child X offset synced to another box (table header)
-    Vec4F32 bg;
+    UI_CustomDrawFn *custom_draw; // optional, set again every frame by the builder
+    void *custom_draw_user;
     Vec4F32 text_color;
     Vec4F32 border_color;
     UI_TextAlign text_align;
@@ -524,14 +575,14 @@ typedef struct UI_BoxOpt
     Vec2F32 fixed_position;
     B32 has_attach;
     UI_Attach attach;
-    UI_Image image;
-    B32 has_image;
+    UI_Background background;
+    B32 has_background;
+    UI_CustomDrawFn *custom_draw;
+    void *custom_draw_user;
     UI_Insets padding;
     B32 has_padding;
     F32 child_gap;
     B32 has_child_gap;
-    Vec4F32 bg;
-    B32 has_bg;
     Vec4F32 text_color;
     B32 has_text_color;
     Vec4F32 border_color;
@@ -993,6 +1044,21 @@ UI_BoxInLayer(UI_Box *box, UI_Box *layer_root)
     return false;
 }
 
+function B32
+UI_BackgroundOpaque(UI_Background background)
+{
+    if(background.has_color && background.color.a > 0.01f)
+    {
+        return true;
+    }
+    if(background.has_image && background.image.texture &&
+       background.image.texture->srv && background.image.tint.a > 0.01f)
+    {
+        return true;
+    }
+    return false;
+}
+
 // Resolves the topmost painted box under the pointer from the previous frame's
 // geometry and build order, then marks that box and its ancestors as the only
 // ones allowed to be hovered this frame. Without this, every overlapping box
@@ -1030,8 +1096,10 @@ UI_PointerOwnerResolve(void)
             B32 interactive = (box->flags & (UI_BoxFlag_Clickable |
                                              UI_BoxFlag_CapturePointer |
                                              UI_BoxFlag_Focusable)) != 0;
-            B32 opaque = (box->flags & UI_BoxFlag_DrawBackground) &&
-                         (box->bg.a * box->opacity > 0.01f);
+            B32 opaque = ((box->flags & UI_BoxFlag_DrawBackground) ||
+                          (box->flags & UI_BoxFlag_DrawImage)) &&
+                         UI_BackgroundOpaque(box->background) &&
+                         (box->opacity > 0.01f);
 
             // Transparent, non-interactive overlays do not own the pointer:
             // keep searching downwards so widgets underneath stay hoverable.
@@ -1061,7 +1129,10 @@ UI_PointerOwnerResolve(void)
             break;
         }
 
-        if((box->flags & UI_BoxFlag_DrawBackground) && box->bg.a > 0.01f)
+        if(((box->flags & UI_BoxFlag_DrawBackground) ||
+            (box->flags & UI_BoxFlag_DrawImage)) &&
+           UI_BackgroundOpaque(box->background) &&
+           box->opacity > 0.01f)
         {
             captured = true;
             break;
@@ -1237,7 +1308,39 @@ function void UI_SetNextPadding(UI_Insets padding)          { g_ui.next.padding 
 function void UI_SetNextGap(F32 gap)                       { g_ui.next.child_gap = gap; g_ui.next.has_child_gap = true; }
 function void UI_SetNextAlign(Axis2 axis, UI_Align align)  { g_ui.next.align[axis] = align; g_ui.next.has_align[axis] = true; }
 function void UI_SetNextSelfAlign(Axis2 axis, UI_Align align) { g_ui.next.self_align[axis] = align; g_ui.next.has_self_align[axis] = true; }
-function void UI_SetNextBg(Vec4F32 color)                  { g_ui.next.bg = color; g_ui.next.has_bg = true; }
+function void
+UI_SetNextBackground(UI_Background background)
+{
+    background.image = UI_ImageTintNormalize(background.image);
+    g_ui.next.background = background;
+    g_ui.next.has_background = true;
+
+    if(background.has_color)
+    {
+        g_ui.next.flags |= UI_BoxFlag_DrawBackground;
+    }
+    if(background.has_image)
+    {
+        g_ui.next.flags |= UI_BoxFlag_DrawImage;
+    }
+}
+
+function void
+UI_SetNextBg(Vec4F32 color)
+{
+    g_ui.next.background.has_color = true;
+    g_ui.next.background.color = color;
+    g_ui.next.has_background = true;
+    g_ui.next.flags |= UI_BoxFlag_DrawBackground;
+}
+
+function void
+UI_SetNextCustomDraw(UI_CustomDrawFn *fn, void *user)
+{
+    g_ui.next.custom_draw = fn;
+    g_ui.next.custom_draw_user = user;
+}
+
 function void UI_SetNextTextColor(Vec4F32 color)           { g_ui.next.text_color = color; g_ui.next.has_text_color = true; }
 function void UI_SetNextBorderColor(Vec4F32 color)         { g_ui.next.border_color = color; g_ui.next.has_border_color = true; }
 function void UI_SetNextOpacity(F32 opacity)               { g_ui.next.opacity = opacity; g_ui.next.has_opacity = true; }
@@ -1268,14 +1371,9 @@ UI_SetNextAttachViewport(UI_AnchorPoint self, UI_AnchorPoint parent, Vec2F32 off
 function void
 UI_SetNextImage(UI_Image image)
 {
-    if(image.tint.r == 0.0f && image.tint.g == 0.0f &&
-       image.tint.b == 0.0f && image.tint.a == 0.0f)
-    {
-        image.tint = V4(1.0f, 1.0f, 1.0f, 1.0f);
-    }
-
-    g_ui.next.image = image;
-    g_ui.next.has_image = true;
+    g_ui.next.background.has_image = true;
+    g_ui.next.background.image = UI_ImageTintNormalize(image);
+    g_ui.next.has_background = true;
     g_ui.next.flags |= UI_BoxFlag_DrawImage;
 }
 
@@ -1361,9 +1459,11 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
     box->fixed_position = ui->next.fixed_position;
     box->has_attach = (B8)ui->next.has_attach;
     box->attach = ui->next.attach;
-    box->has_image = (B8)ui->next.has_image;
-    box->image = ui->next.image;
-    box->bg = ui->next.has_bg ? ui->next.bg : style->bg;
+    box->background = ui->next.has_background
+                          ? ui->next.background
+                          : UI_BackgroundColor(style->bg);
+    box->custom_draw = ui->next.custom_draw;
+    box->custom_draw_user = ui->next.custom_draw_user;
     box->text_color = ui->next.has_text_color ? ui->next.text_color : style->text_color;
     box->border_color = ui->next.has_border_color ? ui->next.border_color : style->border_color;
     box->text_align = style->text_align;
@@ -2638,7 +2738,7 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
         box->child_align[axis] = UI_Align_Start;
         box->self_align[axis] = UI_Align_Start;
     }
-    box->bg = V4(0.0f, 0.0f, 0.0f, 0.0f);
+    box->background = UI_BackgroundColor(V4(0.0f, 0.0f, 0.0f, 0.0f));
     box->text_color = V4(0.90f, 0.92f, 0.95f, 1.0f);
     box->border_color = V4(0.30f, 0.34f, 0.40f, 1.0f);
 
@@ -2867,13 +2967,19 @@ UI_Root(void)
 function void UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font);
 function void UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font);
 
+// draws an image inside rect using the fit/uv/slice from image. the caller
+// supplies the final tint (including opacity/hot effects). shared by box
+// backgrounds and, later, canvas world backgrounds.
 function void
-UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
+UI_DrawImageRect(R_DrawList *dl, UI_Image *image, Rng2F32 rect, Rng2F32 clip, Vec4F32 tint)
 {
-    UI_Image *image = &box->image;
-    R_Texture *texture = image->texture;
+    if(!image)
+    {
+        return;
+    }
 
-    if(!texture || !box->has_image)
+    R_Texture *texture = image->texture;
+    if(!texture || !texture->srv || tint.a <= 0.0f)
     {
         return;
     }
@@ -2883,17 +2989,6 @@ UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
     {
         uv = Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f);
     }
-
-    Vec4F32 tint = image->tint;
-    if(box->flags & UI_BoxFlag_DrawHotEffects)
-    {
-        tint = Vec4F32Lerp(tint, V4(1.0f, 1.0f, 1.0f, tint.a), box->hot_t * 0.10f);
-    }
-    if(box->flags & UI_BoxFlag_DrawActiveEffects)
-    {
-        tint = Vec4F32Lerp(tint, V4(0.0f, 0.0f, 0.0f, tint.a), box->active_t * 0.25f);
-    }
-    tint = UI_ColorOpacity(tint, box->opacity);
 
     Rng2F32 image_clip = Rng2F32Intersect(clip, rect);
     if(Rng2F32IsEmpty(image_clip))
@@ -2963,6 +3058,29 @@ UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
 }
 
 function void
+UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
+{
+    if(!box->background.has_image)
+    {
+        return;
+    }
+
+    UI_Image *image = &box->background.image;
+    Vec4F32 tint = image->tint;
+    if(box->flags & UI_BoxFlag_DrawHotEffects)
+    {
+        tint = Vec4F32Lerp(tint, V4(1.0f, 1.0f, 1.0f, tint.a), box->hot_t * 0.10f);
+    }
+    if(box->flags & UI_BoxFlag_DrawActiveEffects)
+    {
+        tint = Vec4F32Lerp(tint, V4(0.0f, 0.0f, 0.0f, tint.a), box->active_t * 0.25f);
+    }
+    tint = UI_ColorOpacity(tint, box->opacity);
+
+    UI_DrawImageRect(dl, image, rect, clip, tint);
+}
+
+function void
 UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
 {
     Rng2F32 rect = box->rect;
@@ -2981,7 +3099,9 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     R_SetClip(dl, clip);
 
     //- colors, modulated by interaction animations
-    Vec4F32 bg = box->bg;
+    Vec4F32 bg = box->background.has_color
+                     ? box->background.color
+                     : V4(0.0f, 0.0f, 0.0f, 0.0f);
     if(box->flags & UI_BoxFlag_DrawHotEffects)
     {
         bg = Vec4F32Lerp(bg, V4(1.0f, 1.0f, 1.0f, bg.a), box->hot_t * 0.10f);
@@ -3004,15 +3124,23 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     R_SetClip(dl, child_clip);
 
     //- background
-    if(box->flags & UI_BoxFlag_DrawBackground)
+    if((box->flags & UI_BoxFlag_DrawBackground) && box->background.has_color)
     {
         R_PushRect(dl, rect, bg);
     }
 
-    //- image (icons, nine-slice panels, sprites)
-    if(box->flags & UI_BoxFlag_DrawImage)
+    //- image (icons, nine-slice panels, sprites, box background images)
+    if((box->flags & UI_BoxFlag_DrawImage) && box->background.has_image)
     {
         UI_DrawImageBox(dl, box, rect, child_clip);
+    }
+
+    //- custom drawing (gradients, handles, canvas content, ...)
+    if(box->custom_draw)
+    {
+        R_SetClip(dl, child_clip);
+        box->custom_draw(dl, box, rect, child_clip, box->custom_draw_user);
+        R_SetClip(dl, child_clip);
     }
 
     //- scrollbar thumb (drawn from the parent's current scroll state)
@@ -3995,6 +4123,596 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     return sig;
 }
 
+//
+// COLOR PICKER
+//
+
+typedef struct UI_ColorPickerState
+{
+    F32 h, s, v; // h in [0, 360), s/v in [0, 1]
+    Vec4F32 last_color;
+    B8 inited;
+
+    UI_TextEdit hex_edit;
+    B8 hex_was_focused;
+} UI_ColorPickerState;
+
+function Vec4F32
+UI_ColorFromHSV(F32 h, F32 s, F32 v, F32 a)
+{
+    h = h - Floor(h / 360.0f) * 360.0f;
+    if(h < 0.0f) h += 360.0f;
+    s = Clamp(0.0f, s, 1.0f);
+    v = Clamp(0.0f, v, 1.0f);
+
+    F32 c = v * s;
+    F32 hp = h / 60.0f;
+    F32 x = c * (1.0f - Abs(hp - 2.0f * Floor(hp * 0.5f) - 1.0f));
+
+    F32 r = 0.0f, g = 0.0f, b = 0.0f;
+    switch((S32)Floor(hp))
+    {
+        case 0: r = c; g = x; break;
+        case 1: r = x; g = c; break;
+        case 2: g = c; b = x; break;
+        case 3: g = x; b = c; break;
+        case 4: r = x; b = c; break;
+        default: r = c; b = x; break;
+    }
+
+    F32 m = v - c;
+    return V4(r + m, g + m, b + m, a);
+}
+
+function void
+UI_ColorToHSV(Vec4F32 color, F32 *out_h, F32 *out_s, F32 *out_v)
+{
+    F32 r = Clamp(0.0f, color.r, 1.0f);
+    F32 g = Clamp(0.0f, color.g, 1.0f);
+    F32 b = Clamp(0.0f, color.b, 1.0f);
+
+    F32 max = Max(r, Max(g, b));
+    F32 min = Min(r, Min(g, b));
+    F32 delta = max - min;
+
+    F32 h = 0.0f;
+    F32 s = 0.0f;
+
+    if(delta > 0.00001f)
+    {
+        if(max == r)
+        {
+            h = (g - b) / delta;
+        }
+        else if(max == g)
+        {
+            h = 2.0f + (b - r) / delta;
+        }
+        else
+        {
+            h = 4.0f + (r - g) / delta;
+        }
+
+        h *= 60.0f;
+        if(h < 0.0f) h += 360.0f;
+        if(h >= 360.0f) h -= 360.0f;
+        s = max > 0.0f ? delta / max : 0.0f;
+    }
+
+    if(out_h) *out_h = h;
+    if(out_s) *out_s = s;
+    if(out_v) *out_v = max;
+}
+
+function B8
+UI_ColorVecEqual(Vec4F32 a, Vec4F32 b)
+{
+    return Abs(a.r - b.r) < 0.00001f &&
+           Abs(a.g - b.g) < 0.00001f &&
+           Abs(a.b - b.b) < 0.00001f &&
+           Abs(a.a - b.a) < 0.00001f;
+}
+
+function U8
+UI_ColorByte(F32 value)
+{
+    return (U8)(Clamp(0.0f, value, 1.0f) * 255.0f + 0.5f);
+}
+
+function USize
+UI_ColorToHex(Vec4F32 color, B8 with_alpha, char *out)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    U8 bytes[4] = {UI_ColorByte(color.r), UI_ColorByte(color.g),
+                   UI_ColorByte(color.b), UI_ColorByte(color.a)};
+    S32 count = with_alpha ? 4 : 3;
+
+    USize at = 0;
+    out[at++] = '#';
+    for(S32 i = 0; i < count; i += 1)
+    {
+        out[at++] = digits[(bytes[i] >> 4) & 0xF];
+        out[at++] = digits[bytes[i] & 0xF];
+    }
+    out[at] = 0;
+    return at;
+}
+
+function S32
+UI_HexNibble(U8 c)
+{
+    if(c >= '0' && c <= '9') return (S32)(c - '0');
+    if(c >= 'a' && c <= 'f') return (S32)(c - 'a' + 10);
+    if(c >= 'A' && c <= 'F') return (S32)(c - 'A' + 10);
+    return -1;
+}
+
+// accepts #RRGGBB or #RRGGBBAA (the # is optional). out_has_alpha reports
+// whether the input carried alpha; the caller decides what to do with it.
+function B8
+UI_ColorFromHex(String8_View text, Vec4F32 *out, B8 *out_has_alpha)
+{
+    USize at = 0;
+    if(text.length > 0 && text.data[0] == '#')
+    {
+        at = 1;
+    }
+
+    USize digits = text.length - at;
+    if(digits != 6 && digits != 8)
+    {
+        return false;
+    }
+
+    U8 bytes[4] = {0, 0, 0, 255};
+    for(USize i = 0; i < digits / 2; i += 1)
+    {
+        S32 hi = UI_HexNibble(text.data[at + i * 2]);
+        S32 lo = UI_HexNibble(text.data[at + i * 2 + 1]);
+        if(hi < 0 || lo < 0)
+        {
+            return false;
+        }
+        bytes[i] = (U8)((hi << 4) | lo);
+    }
+
+    if(out)
+    {
+        *out = V4((F32)bytes[0] / 255.0f, (F32)bytes[1] / 255.0f,
+                  (F32)bytes[2] / 255.0f, (F32)bytes[3] / 255.0f);
+    }
+    if(out_has_alpha)
+    {
+        *out_has_alpha = (digits == 8);
+    }
+    return true;
+}
+
+function void
+UI_ColorDrawChecker(R_DrawList *dl, Rng2F32 rect, F32 cell)
+{
+    Vec4F32 dark = V4(0.16f, 0.18f, 0.21f, 1.0f);
+    Vec4F32 light = V4(0.30f, 0.33f, 0.38f, 1.0f);
+
+    S32 row = 0;
+    for(F32 y = rect.p0.y; y < rect.p1.y; y += cell, row += 1)
+    {
+        S32 col = 0;
+        for(F32 x = rect.p0.x; x < rect.p1.x; x += cell, col += 1)
+        {
+            Rng2F32 square = Rng2F32Intersect(Rng2F32FromXYWH(x, y, cell, cell), rect);
+            R_PushRect(dl, square, ((row + col) & 1) ? dark : light);
+        }
+    }
+}
+
+function void
+UI_ColorDrawBarHandle(R_DrawList *dl, Rng2F32 rect, F32 x)
+{
+    F32 cx = Clamp(rect.p0.x + 3.0f, x, rect.p1.x - 3.0f);
+    R_PushRect(dl, Rng2F32FromXYWH(cx - 3.0f, rect.p0.y, 6.0f, Rng2F32Height(rect)),
+               V4(0.0f, 0.0f, 0.0f, 0.90f));
+    R_PushRect(dl, Rng2F32FromXYWH(cx - 2.0f, rect.p0.y + 1.0f, 4.0f,
+                                   Max(0.0f, Rng2F32Height(rect) - 2.0f)),
+               V4(1.0f, 1.0f, 1.0f, 1.0f));
+}
+
+function void
+UI_ColorDrawSVHandle(R_DrawList *dl, Rng2F32 rect, F32 s, F32 v, Vec4F32 color)
+{
+    F32 x = rect.p0.x + Clamp(0.0f, s, 1.0f) * Rng2F32Width(rect);
+    F32 y = rect.p0.y + (1.0f - Clamp(0.0f, v, 1.0f)) * Rng2F32Height(rect);
+    x = Clamp(rect.p0.x + 5.0f, x, rect.p1.x - 5.0f);
+    y = Clamp(rect.p0.y + 5.0f, y, rect.p1.y - 5.0f);
+
+    R_PushRect(dl, Rng2F32FromXYWH(x - 5.0f, y - 5.0f, 10.0f, 10.0f), V4(0.0f, 0.0f, 0.0f, 0.95f));
+    R_PushRect(dl, Rng2F32FromXYWH(x - 4.0f, y - 4.0f, 8.0f, 8.0f), V4(1.0f, 1.0f, 1.0f, 1.0f));
+    R_PushRect(dl, Rng2F32FromXYWH(x - 2.0f, y - 2.0f, 4.0f, 4.0f), color);
+}
+
+function void
+UI_ColorPickerDrawSV(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+
+    UI_ColorPickerState *state = (UI_ColorPickerState *)user;
+    const S32 grid = 16;
+
+    for(S32 gy = 0; gy < grid; gy += 1)
+    {
+        F32 v0 = 1.0f - (F32)gy / (F32)grid;
+        F32 v1 = 1.0f - (F32)(gy + 1) / (F32)grid;
+        F32 y0 = rect.p0.y + Rng2F32Height(rect) * (F32)gy / (F32)grid;
+        F32 y1 = rect.p0.y + Rng2F32Height(rect) * (F32)(gy + 1) / (F32)grid;
+
+        for(S32 gx = 0; gx < grid; gx += 1)
+        {
+            F32 s0 = (F32)gx / (F32)grid;
+            F32 s1 = (F32)(gx + 1) / (F32)grid;
+            F32 x0 = rect.p0.x + Rng2F32Width(rect) * (F32)gx / (F32)grid;
+            F32 x1 = rect.p0.x + Rng2F32Width(rect) * (F32)(gx + 1) / (F32)grid;
+
+            Rng2F32 cell = Rng2F32Make(V2(x0, y0), V2(x1, y1));
+            R_PushRectGradient(dl, cell,
+                               UI_ColorFromHSV(state->h, s0, v0, 1.0f),
+                               UI_ColorFromHSV(state->h, s1, v0, 1.0f),
+                               UI_ColorFromHSV(state->h, s0, v1, 1.0f),
+                               UI_ColorFromHSV(state->h, s1, v1, 1.0f));
+        }
+    }
+
+    Vec4F32 current = UI_ColorFromHSV(state->h, state->s, state->v, 1.0f);
+    UI_ColorDrawSVHandle(dl, rect, state->s, state->v, current);
+}
+
+function void
+UI_ColorPickerDrawHue(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+
+    UI_ColorPickerState *state = (UI_ColorPickerState *)user;
+    for(S32 i = 0; i < 6; i += 1)
+    {
+        F32 t0 = (F32)i / 6.0f;
+        F32 t1 = (F32)(i + 1) / 6.0f;
+        F32 x0 = rect.p0.x + Rng2F32Width(rect) * t0;
+        F32 x1 = rect.p0.x + Rng2F32Width(rect) * t1;
+
+        Vec4F32 c0 = UI_ColorFromHSV((F32)i * 60.0f, 1.0f, 1.0f, 1.0f);
+        Vec4F32 c1 = UI_ColorFromHSV((F32)(i + 1) * 60.0f, 1.0f, 1.0f, 1.0f);
+        R_PushRectGradient(dl, Rng2F32Make(V2(x0, rect.p0.y), V2(x1, rect.p1.y)),
+                           c0, c1, c0, c1);
+    }
+
+    F32 handle_x = rect.p0.x + Rng2F32Width(rect) * (state->h / 360.0f);
+    UI_ColorDrawBarHandle(dl, rect, handle_x);
+}
+
+function void
+UI_ColorPickerDrawAlpha(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+
+    Vec4F32 *color = (Vec4F32 *)user;
+    UI_ColorDrawChecker(dl, rect, 6.0f);
+
+    Vec4F32 left = V4(color->r, color->g, color->b, 0.0f);
+    Vec4F32 right = V4(color->r, color->g, color->b, 1.0f);
+    R_PushRectGradient(dl, rect, left, right, left, right);
+
+    F32 handle_x = rect.p0.x + Rng2F32Width(rect) * Clamp(0.0f, color->a, 1.0f);
+    UI_ColorDrawBarHandle(dl, rect, handle_x);
+}
+
+function void
+UI_ColorPickerDrawSwatch(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+
+    Vec4F32 *color = (Vec4F32 *)user;
+    UI_ColorDrawChecker(dl, rect, 6.0f);
+    R_PushRect(dl, rect, *color);
+}
+
+function void
+UI_ColorPickerConsumeArrows(UI_Box *box, F32 *value, F32 step, F32 vmin, F32 vmax, B8 wrap, B8 *changed)
+{
+    if(!UI_KeyMatch(box->key, g_ui.focus_key))
+    {
+        return;
+    }
+
+    for(U32 i = 0; i < g_ui.event_count; i += 1)
+    {
+        if(g_ui.event_eaten[i]) continue;
+
+        UI_Event *ev = &g_ui.events[i];
+        if(ev->kind != UI_EventKind_Key) continue;
+
+        B8 handled = true;
+        switch(ev->key)
+        {
+            case VK_LEFT:
+            case VK_DOWN:
+            {
+                *value -= step;
+                if(wrap && *value < vmin) *value = vmax - step;
+            } break;
+
+            case VK_RIGHT:
+            case VK_UP:
+            {
+                *value += step;
+                if(wrap && *value > vmax) *value = vmin;
+            } break;
+
+            case VK_HOME: *value = vmin; break;
+            case VK_END:  *value = vmax; break;
+            default: handled = false; break;
+        }
+
+        if(handled)
+        {
+            if(!wrap)
+            {
+                *value = Clamp(vmin, *value, vmax);
+            }
+            g_ui.event_eaten[i] = true;
+            g_ui.key_events_eaten += 1;
+            *changed = true;
+        }
+    }
+}
+
+// compact inline color picker: saturation/value square, hue bar, optional
+// alpha bar, checker-backed preview swatch and an editable hex field.
+// state persists HSV and the hex edit buffer across frames; color is the
+// canonical RGBA value. returns true when the picker changed color.
+function B8
+UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_alpha)
+{
+    Assertion(state != null && color != null);
+
+    B8 changed = false;
+
+    if(!state->inited)
+    {
+        UI_ColorToHSV(*color, &state->h, &state->s, &state->v);
+        state->last_color = *color;
+        state->inited = true;
+    }
+    else if(!UI_ColorVecEqual(*color, state->last_color))
+    {
+        UI_ColorToHSV(*color, &state->h, &state->s, &state->v);
+        state->last_color = *color;
+    }
+
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPad(0.0f);
+    UI_SetNextGap(UI_Em(0.45f));
+    UI_Box *root = UI_BoxMakeFromKey(0, key);
+    UI_PushParent(root);
+    {
+        //- saturation / value square
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(8.5f, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_Box *sv = UI_BoxMake(UI_BoxFlag_Clickable |
+                                UI_BoxFlag_Focusable |
+                                UI_BoxFlag_Clip,
+                                S("###sv"));
+        sv->custom_draw = UI_ColorPickerDrawSV;
+        sv->custom_draw_user = state;
+
+        UI_Signal sv_sig = UI_SignalFromBox(sv);
+        B8 sv_changed = false;
+        B32 sv_press = ui_pressed(sv_sig) && g_ui.input.left_pressed && sv->hovered;
+        if(ui_active(sv_sig) || sv_press)
+        {
+            F32 t_x = (sv_sig.mouse.x - sv->rect.p0.x) / Max(1.0f, Rng2F32Width(sv->rect));
+            F32 t_y = (sv_sig.mouse.y - sv->rect.p0.y) / Max(1.0f, Rng2F32Height(sv->rect));
+            state->s = Clamp(0.0f, t_x, 1.0f);
+            state->v = 1.0f - Clamp(0.0f, t_y, 1.0f);
+            sv_changed = true;
+        }
+
+        if(UI_KeyMatch(sv->key, g_ui.focus_key))
+        {
+            F32 step = g_ui.input.shift_down ? 0.01f : 0.05f;
+            for(U32 i = 0; i < g_ui.event_count; i += 1)
+            {
+                if(g_ui.event_eaten[i]) continue;
+                UI_Event *ev = &g_ui.events[i];
+                if(ev->kind != UI_EventKind_Key) continue;
+
+                B8 handled = true;
+                switch(ev->key)
+                {
+                    case VK_LEFT:  state->s -= step; break;
+                    case VK_RIGHT: state->s += step; break;
+                    case VK_DOWN:  state->v -= step; break;
+                    case VK_UP:    state->v += step; break;
+                    default: handled = false; break;
+                }
+                if(handled)
+                {
+                    state->s = Clamp(0.0f, state->s, 1.0f);
+                    state->v = Clamp(0.0f, state->v, 1.0f);
+                    g_ui.event_eaten[i] = true;
+                    g_ui.key_events_eaten += 1;
+                    sv_changed = true;
+                }
+            }
+        }
+
+        if(sv_changed)
+        {
+            Vec4F32 next = UI_ColorFromHSV(state->h, state->s, state->v, color->a);
+            *color = next;
+            state->last_color = next;
+            changed = true;
+        }
+
+        //- hue bar
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.15f, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_Box *hue = UI_BoxMake(UI_BoxFlag_Clickable |
+                                 UI_BoxFlag_Focusable |
+                                 UI_BoxFlag_Clip,
+                                 S("###hue"));
+        hue->custom_draw = UI_ColorPickerDrawHue;
+        hue->custom_draw_user = state;
+
+        UI_Signal hue_sig = UI_SignalFromBox(hue);
+        B8 hue_changed = false;
+        B32 hue_press = ui_pressed(hue_sig) && g_ui.input.left_pressed && hue->hovered;
+        if(ui_active(hue_sig) || hue_press)
+        {
+            F32 t = (hue_sig.mouse.x - hue->rect.p0.x) / Max(1.0f, Rng2F32Width(hue->rect));
+            // keep 360 out of the state so clicking the right edge doesn't
+            // make the handle jump back to the left edge (both are red).
+            state->h = Clamp(0.0f, t, 1.0f) * 359.999f;
+            hue_changed = true;
+        }
+
+        UI_ColorPickerConsumeArrows(hue, &state->h,
+                                    g_ui.input.shift_down ? 1.0f : 5.0f,
+                                    0.0f, 360.0f, true, &hue_changed);
+        if(hue_changed)
+        {
+            if(state->h >= 360.0f) state->h = 0.0f;
+            if(state->h < 0.0f) state->h += 360.0f;
+            Vec4F32 next = UI_ColorFromHSV(state->h, state->s, state->v, color->a);
+            *color = next;
+            state->last_color = next;
+            changed = true;
+        }
+
+        //- alpha bar
+        if(with_alpha)
+        {
+            UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.15f, 1.0f));
+            UI_SetNextPad(0.0f);
+            UI_Box *alpha = UI_BoxMake(UI_BoxFlag_Clickable |
+                                       UI_BoxFlag_Focusable |
+                                       UI_BoxFlag_Clip,
+                                       S("###alpha"));
+            alpha->custom_draw = UI_ColorPickerDrawAlpha;
+            alpha->custom_draw_user = color;
+
+            UI_Signal alpha_sig = UI_SignalFromBox(alpha);
+            B8 alpha_changed = false;
+            B32 alpha_press = ui_pressed(alpha_sig) && g_ui.input.left_pressed && alpha->hovered;
+            if(ui_active(alpha_sig) || alpha_press)
+            {
+                F32 t = (alpha_sig.mouse.x - alpha->rect.p0.x) / Max(1.0f, Rng2F32Width(alpha->rect));
+                color->a = Clamp(0.0f, t, 1.0f);
+                alpha_changed = true;
+            }
+
+            UI_ColorPickerConsumeArrows(alpha, &color->a,
+                                        g_ui.input.shift_down ? 0.01f : 0.05f,
+                                        0.0f, 1.0f, false, &alpha_changed);
+            if(alpha_changed)
+            {
+                state->last_color = *color;
+                changed = true;
+            }
+        }
+
+        //- preview swatch + hex field
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.8f, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_SetNextGap(UI_Em(0.4f));
+        UI_Box *hex_row = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###hex_row"));
+        UI_PushParent(hex_row);
+        {
+            UI_SetNextPrefSize(Axis2_X, UI_EmSize(2.4f, 1.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.8f, 1.0f));
+            UI_SetNextPad(0.0f);
+            UI_Box *swatch = UI_BoxMake(UI_BoxFlag_Clip, S("###swatch"));
+            swatch->custom_draw = UI_ColorPickerDrawSwatch;
+            swatch->custom_draw_user = color;
+
+            UI_Key hex_key = UI_KeyFromString(hex_row->key, S("###hex_input"));
+            B8 was_focused = state->hex_was_focused;
+            B8 enter_pressed = false;
+            if(was_focused)
+            {
+                for(U32 i = 0; i < g_ui.event_count; i += 1)
+                {
+                    if(g_ui.event_eaten[i]) continue;
+                    UI_Event *ev = &g_ui.events[i];
+                    if(ev->kind == UI_EventKind_Key && ev->key == VK_RETURN)
+                    {
+                        enter_pressed = true;
+                        break;
+                    }
+                }
+            }
+
+            UI_Signal hex_sig = UI_TextInput(hex_key, &state->hex_edit, 0,
+                                             UI_Fill(1.0f, 1.0f),
+                                             UI_EmSize(1.8f, 1.0f));
+            B8 now_focused = (B8)UI_KeyMatch(g_ui.focus_key, hex_sig.box->key);
+
+            if(was_focused && (enter_pressed || !now_focused))
+            {
+                // if focus left because another picker control was clicked this
+                // frame, that control already changed the color: don't let the
+                // stale hex text overwrite it.
+                if(enter_pressed || !changed)
+                {
+                    String8_View text = Str8_BufferView(&state->hex_edit.text);
+                    Vec4F32 parsed = {};
+                    B8 has_alpha = false;
+                    if(UI_ColorFromHex(text, &parsed, &has_alpha))
+                    {
+                        if(!has_alpha || !with_alpha)
+                        {
+                            parsed.a = color->a;
+                        }
+                        *color = parsed;
+                        UI_ColorToHSV(parsed, &state->h, &state->s, &state->v);
+                        state->last_color = parsed;
+                        changed = true;
+                    }
+                }
+
+                if(enter_pressed)
+                {
+                    g_ui.focus_key = UI_KeyZero();
+                }
+                now_focused = false;
+            }
+
+            if(!now_focused)
+            {
+                char hex_text[16];
+                USize hex_len = UI_ColorToHex(*color, with_alpha, hex_text);
+                String8_View hex_view = {(U8 *)hex_text, hex_len};
+                Str8_BufferSet(&state->hex_edit.text, hex_view);
+                state->hex_edit.cursor = state->hex_edit.text.len;
+                state->hex_edit.mark = state->hex_edit.text.len;
+                hex_sig.box->string = Str8_BufferView(&state->hex_edit.text);
+            }
+
+            state->hex_was_focused = now_focused;
+        }
+        UI_PopParent();
+    }
+    UI_PopParent();
+
+    return changed;
+}
+
 // draws selection, text and caret for a UI_BoxFlag_TextInput box.
 function void
 UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font)
@@ -4800,8 +5518,9 @@ UI_TableRowBegin(UI_Table *table, U32 index)
                                     row_key);
 
     // zebra background keeps long rows readable
-    row->bg = (index & 1) ? V4(0.090f, 0.100f, 0.122f, 1.0f)
-                          : V4(0.100f, 0.112f, 0.138f, 1.0f);
+    row->background.color = (index & 1) ? V4(0.090f, 0.100f, 0.122f, 1.0f)
+                                        : V4(0.100f, 0.112f, 0.138f, 1.0f);
+    row->background.has_color = true;
 
     UI_PushParent(row);
     return row;

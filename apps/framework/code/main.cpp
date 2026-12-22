@@ -1151,7 +1151,7 @@ D3D11_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R
 }
 
 function B8
-D3D11_TextureLoadPNG(char *path, B8 nearest, R_Texture *out)
+D3D11_TextureLoadImage(char *path, B8 nearest, R_Texture *out)
 {
     Assertion(out != null);
 
@@ -1220,6 +1220,8 @@ Icons_Init(Arena *arena)
     Arena_TempEnd(&temp);
     return ok;
 }
+
+#include "demos\\demo_ui.h"
 
 //
 // UI DRAWING
@@ -1883,6 +1885,7 @@ App_LoadAssets(void)
 function void
 App_Shutdown(void)
 {
+    DemoUI_Shutdown();
     D3D11_FontRelease(&g_font);
     D3D11_TextureRelease(&g_icon_texture);
     Platform_MemZero(&g_font_texture, sizeof(g_font_texture));
@@ -1907,113 +1910,6 @@ App_Shutdown(void)
     if(g_app.scratch.base)
     {
         Arena_Release(&g_app.scratch);
-    }
-}
-
-//
-// DEMO UI (temporal: ejercita los widgets del framework)
-//
-
-global_var UI_TextEdit g_demo_edit;
-global_var B32 g_demo_check = true;
-global_var F32 g_demo_slider = 0.35f;
-global_var U32 g_demo_clicks = 0;
-
-function void
-App_BuildUI(void)
-{
-    UI_SetNextFixedPos(V2(48.0f, 48.0f));
-    UI_SetNextPrefSize(Axis2_X, UI_EmSize(30.0f, 1.0f));
-    UI_SetNextPad(UI_Em(0.8f));
-    UI_SetNextGap(UI_Em(0.4f));
-    UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 0.96f));
-    UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
-
-    UI_Box *panel = UI_BoxMake(UI_BoxFlag_Floating |
-                               UI_BoxFlag_DrawBackground |
-                               UI_BoxFlag_DrawBorder |
-                               UI_BoxFlag_Clip,
-                               S("###demo_panel"));
-
-    UI_Parent(panel)
-    {
-        UI_Text(S("cpp-tools framework"));
-
-        // iconos embebidos
-        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.6f, 1.0f));
-        UI_SetNextPad(0.0f);
-        UI_Box *icons = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###icons"));
-        UI_Parent(icons)
-        {
-            for(U32 i = 0; i < Icon_Count; i += 1)
-            {
-                UI_SetNextPrefSize(Axis2_X, UI_EmSize(1.5f, 1.0f));
-                UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 1.0f));
-                UI_ImageBox(&g_icon_texture, Icon_UV((Icon_Kind)i), UI_ImageFit_Stretch);
-            }
-        }
-
-        if(ui_clicked(UI_Button(S("Button"))))
-        {
-            g_demo_clicks += 1;
-        }
-
-        UI_Text(Str8_View_PushF(g_ui.frame_arena, "clicks: %u", g_demo_clicks));
-
-        UI_Checkbox(&g_demo_check, S("Checkbox"));
-        UI_Slider(&g_demo_slider, 0.0f, 1.0f, S("slider"));
-
-        UI_TextInput(UI_KeyFromString(UI_Root()->key, S("###demo_text")),
-                     &g_demo_edit, 0,
-                     UI_Pct(1.0f, 1.0f), UI_EmSize(1.6f, 1.0f));
-
-        // lista con scroll
-        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-        UI_SetNextPrefSize(Axis2_Y, UI_Px(120.0f, 1.0f));
-        UI_Box *list = UI_BoxMake(UI_BoxFlag_ScrollY |
-                                  UI_BoxFlag_AllowOverflowY |
-                                  UI_BoxFlag_Clip,
-                                  S("###demo_list"));
-        UI_Parent(list)
-        {
-            for(U32 i = 0; i < 40; i += 1)
-            {
-                UI_Text(Str8_View_PushF(g_ui.frame_arena, "row %u", i));
-            }
-        }
-        UI_Scrollbar(list, Axis2_Y);
-    }
-
-    // snippets de texto a varios tamaños
-    {
-        const U32 snippet_sizes[] = {11, 16, 22};
-
-        UI_SetNextFixedPos(V2(720.0f, 48.0f));
-        UI_SetNextPrefSize(Axis2_X, UI_Px(500.0f, 1.0f));
-        UI_SetNextPad(UI_Em(0.5f));
-        UI_SetNextGap(UI_Em(0.35f));
-        UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 0.96f));
-        UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
-        UI_Box *type_panel = UI_BoxMake(UI_BoxFlag_Floating |
-                                        UI_BoxFlag_DrawBackground |
-                                        UI_BoxFlag_DrawBorder,
-                                        S("###type_scale_panel"));
-        UI_Parent(type_panel)
-        {
-            for(U32 i = 0; i < ArrayCount(snippet_sizes); i += 1)
-            {
-                UI_TextSize((F32)snippet_sizes[i])
-                {
-                    UI_Text(Str8_View_PushF(g_ui.frame_arena,
-                                            "%u · The quick brown fox jumps over\n"
-                                            "     the lazy dog. 0123456789\n"
-                                            "!@#$%^&*()_+-=[]{};:'\",.<>/?\\|~`\n"
-                                            "ÁÉÍÓÚ áéíóú ñÑ ¿¡«»©®£¥§¬°±µ¶·",
-                                            snippet_sizes[i]));
-                }
-            }
-        }
     }
 }
 
@@ -2102,8 +1998,8 @@ App_RenderFrame(B8 live_resize)
              Clamp(0.0f, delta_seconds, 0.1f));
     Tele_PopScope();
 
-    Tele_PushScope("App.UI");
-    App_BuildUI();
+    Tele_PushScope("Demo.UI");
+    DemoUI_Build();
     Tele_PopScope();
 
     Tele_PushScope("UI.End");
@@ -2205,6 +2101,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         return 1;
     }
 
+    DemoUI_Init();
     Tele_StartupEnd();
 
     ShowWindow(hwnd, show_cmd);
