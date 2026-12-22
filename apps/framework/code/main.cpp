@@ -56,7 +56,7 @@ static const U32 APP_DEFAULT_REFERENCE_HEIGHT = 720;
 
 static const bool USE_VSYNC = true;
 static const UINT FALLBACK_FRAME_CAP = 60; // Used only when USE_VSYNC == false.
-static const F32 UI_FONT_SIZE = 18.0f;
+static const F32 UI_FONT_SIZE = 22.0f;
 static const wchar_t WINDOW_CLASS_NAME[] = L"D3D11_C_API_Window";
 
 // directory of the running executable, always ending in a separator.
@@ -1850,7 +1850,7 @@ App_LoadAssets(void)
     {
         Tele_PushScope("Font.Load");
         char font_path[MAX_PATH];
-        App_Path(font_path, sizeof(font_path), "..\\assets\\fonts\\JetBrainsMono-Regular.ttf");
+        App_Path(font_path, sizeof(font_path), "..\\assets\\fonts\\JetBrainsMono-2.304\\fonts\\ttf\\JetBrainsMono-Regular.ttf");
         ok = TT_FontLoad(&g_app.assets, font_path, UI_FONT_SIZE, &g_font.data);
         Tele_PopScope();
     }

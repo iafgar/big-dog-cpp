@@ -249,7 +249,7 @@ TT_FontLoad(Arena *arena, char *filepath, F32 pixel_height, Font *out_font)
         return false;
     }
 
-    stbtt_PackSetOversampling(&pack, 2, 2);
+    stbtt_PackSetOversampling(&pack, 1, 1);
 
     stbtt_pack_range ascii_range = {};
     ascii_range.font_size = pixel_height;
