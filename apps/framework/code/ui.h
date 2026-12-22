@@ -318,6 +318,7 @@ enum
 #define UI_BoxFlag_PointerPassthrough (1ull << 30)
 #define UI_BoxFlag_CapturePointer     (1ull << 31)
 #define UI_BoxFlag_DrawImage          (1ull << 32)
+#define UI_BoxFlag_TableBody          (1ull << 33)
 
 #define UI_BoxFlag_Floating (UI_BoxFlag_FloatingX|UI_BoxFlag_FloatingY)
 #define UI_BoxFlag_Scroll   (UI_BoxFlag_ScrollX|UI_BoxFlag_ScrollY)
@@ -503,6 +504,7 @@ typedef struct UI_BoxOpt
 {
     UI_BoxFlags flags;
     UI_Size pref_size[Axis2_COUNT];
+    B32 has_pref_size[Axis2_COUNT];
     Axis2 child_layout_axis; // Axis2_COUNT == inherit
     UI_LayoutKind layout;    // UI_Layout_COUNT == inherit
     B32 has_align[Axis2_COUNT];
@@ -643,6 +645,7 @@ typedef struct UI_State
     UI_Key focus_key;
     Vec2F32 drag_start;
     UI_Box *pointer_owner; // topmost painted box under the pointer (last frame)
+    B32 pointer_captured;  // cached UI_PointerCaptured() result for the frame
 
     //- hover text (tooltips): topmost hovered box built this frame, and a
     //  guard so boxes of the tooltip layer don't become hover targets
@@ -650,6 +653,7 @@ typedef struct UI_State
     UI_Box *top_hover_box;
     S32 tooltip_build_depth;
     B32 tooltip_built;       // a tooltip was built this frame (manual or auto)
+    U32 tooltip_seq;         // manual tooltips built this frame (unique keys)
 
     //- popups / dropdowns
     UI_Key open_popup_key;
@@ -671,6 +675,7 @@ typedef struct UI_State
     U32 event_count;
     B8 event_eaten[UI_MAX_EVENTS];
     U32 key_events_eaten;    // >0 means a widget handled keys; focus nav backs off
+    B32 accept_eaten;        // keyboard activation consumed accept this frame
 
     //- accumulated time (caret blink, spinners)
     F32 time;
@@ -692,6 +697,7 @@ typedef struct UI_State
 global_var UI_State g_ui;
 global_var Arena g_ui_arena;
 global_var Arena g_ui_frame_arena;
+global_var U64 g_ui_generation = 0;
 
 // accent color used by the slider/checkbox fastpaths and by builder code.
 global_var Vec4F32 ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
@@ -720,6 +726,9 @@ UI_Init(void)
     // one init per app lifetime: calling it twice would leak both arenas.
     Assertion(ui->arena == null);
 
+    Platform_MemZero(ui, sizeof(*ui));
+
+    g_ui_generation += 1;
     g_ui_arena = Arena_Alloc(0, 0);
     g_ui_frame_arena = Arena_Alloc(0, 0);
 
@@ -869,18 +878,24 @@ UI_BoxReset(UI_Box *box, UI_Key key)
     }
 }
 
-// geometric hit test for one box (clip- and disabled-aware). This alone does
-// not know about boxes painted above it; UI_PointerOwnerResolve supplies the
-// occlusion gate used by UI_BoxMakeFromKey.
 function B32
-UI_BoxHovered(UI_Box *box)
+UI_BoxIsDisabled(UI_Box *box)
+{
+    for(UI_Box *p = box; p; p = p->parent)
+    {
+        if(p->flags & UI_BoxFlag_Disabled)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function B32
+UI_BoxContainsPointer(UI_Box *box)
 {
     UI_State *ui = &g_ui;
-
-    if(box->flags & UI_BoxFlag_Disabled)
-    {
-        return false;
-    }
 
     Rng2F32 rect = box->rect;
     for(UI_Box *p = box->parent; p; p = p->parent)
@@ -892,6 +907,20 @@ UI_BoxHovered(UI_Box *box)
     }
 
     return Rng2F32Contains(rect, ui->input.mouse);
+}
+
+// geometric hit test for one box (clip-aware). does not know about boxes
+// painted above it; UI_PointerOwnerResolve supplies the occlusion gate used by
+// UI_BoxMakeFromKey.
+function B32
+UI_BoxHovered(UI_Box *box)
+{
+    if(UI_BoxIsDisabled(box))
+    {
+        return false;
+    }
+
+    return UI_BoxContainsPointer(box);
 }
 
 function B32
@@ -945,16 +974,18 @@ UI_PointerOwnerResolve(void)
         if(UI_BoxInLayer(box, ui->tooltip_root)) continue; // tooltips never own input
         if(box->flags & UI_BoxFlag_PointerPassthrough) continue;
 
-        if(UI_BoxHovered(box))
+        if(UI_BoxContainsPointer(box))
         {
-            B8 interactive = (box->flags & (UI_BoxFlag_Clickable |
-                                            UI_BoxFlag_CapturePointer |
-                                            UI_BoxFlag_Focusable)) != 0;
-            B8 opaque = (box->flags & UI_BoxFlag_DrawBackground) &&
-                        (box->bg.a * box->opacity > 0.01f);
+            B32 interactive = (box->flags & (UI_BoxFlag_Clickable |
+                                             UI_BoxFlag_CapturePointer |
+                                             UI_BoxFlag_Focusable)) != 0;
+            B32 opaque = (box->flags & UI_BoxFlag_DrawBackground) &&
+                         (box->bg.a * box->opacity > 0.01f);
 
             // Transparent, non-interactive overlays do not own the pointer:
             // keep searching downwards so widgets underneath stay hoverable.
+            // A disabled control/surface still occludes; the chain gate below
+            // keeps it and its ancestors non-hovered.
             if(interactive || opaque)
             {
                 owner = box;
@@ -965,6 +996,35 @@ UI_PointerOwnerResolve(void)
 
     ui->pointer_owner = owner;
 
+    B32 captured = false;
+    for(UI_Box *box = owner; box; box = box->parent)
+    {
+        if(box->flags & UI_BoxFlag_PointerPassthrough)
+        {
+            continue;
+        }
+
+        if(box->flags & (UI_BoxFlag_Clickable | UI_BoxFlag_CapturePointer | UI_BoxFlag_Focusable))
+        {
+            captured = true;
+            break;
+        }
+
+        if((box->flags & UI_BoxFlag_DrawBackground) && box->bg.a > 0.01f)
+        {
+            captured = true;
+            break;
+        }
+    }
+    ui->pointer_captured = captured;
+
+    // A disabled owner still swallows the pointer, but nothing in its chain
+    // (including a clickable parent) may hover or activate through it.
+    if(owner && UI_BoxIsDisabled(owner))
+    {
+        return;
+    }
+
     for(UI_Box *box = owner; box; box = box->parent)
     {
         box->pointer_chain = true;
@@ -974,29 +1034,12 @@ UI_PointerOwnerResolve(void)
 // Whether the UI wants the pointer this frame: the resolved owner or one of
 // its ancestors is interactive, or paints an opaque surface. Game code can use
 // this instead of rectangle checks to let clicks fall through transparent HUD
-// areas (e.g. a grid whose empty cells do not capture the mouse).
+// areas (e.g. a grid whose empty cells do not capture the mouse). The result
+// is cached during UI_Begin so it stays valid after UI_End/UI_Prune.
 function B32
 UI_PointerCaptured(void)
 {
-    for(UI_Box *box = g_ui.pointer_owner; box; box = box->parent)
-    {
-        if(box->flags & UI_BoxFlag_PointerPassthrough)
-        {
-            continue;
-        }
-
-        if(box->flags & (UI_BoxFlag_Clickable | UI_BoxFlag_CapturePointer | UI_BoxFlag_Focusable))
-        {
-            return true;
-        }
-
-        if((box->flags & UI_BoxFlag_DrawBackground) && box->bg.a > 0.01f)
-        {
-            return true;
-        }
-    }
-
-    return false;
+    return g_ui.pointer_captured;
 }
 
 // Whether keyboard input belongs to the UI this frame: a text field has focus
@@ -1005,7 +1048,7 @@ UI_PointerCaptured(void)
 function B8
 UI_WantsKeyboard(void)
 {
-    if(g_ui.key_events_eaten > 0)
+    if(g_ui.key_events_eaten > 0 || g_ui.accept_eaten)
     {
         return true;
     }
@@ -1124,7 +1167,7 @@ UI_NextClear(void)
     ui->next.layout = UI_Layout_COUNT;
 }
 
-function void UI_SetNextPrefSize(Axis2 axis, UI_Size size) { g_ui.next.pref_size[axis] = size; }
+function void UI_SetNextPrefSize(Axis2 axis, UI_Size size) { g_ui.next.pref_size[axis] = size; g_ui.next.has_pref_size[axis] = true; }
 function void
 UI_SetNextChildLayoutAxis(Axis2 axis)
 {
@@ -1252,8 +1295,8 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
 
     //- equipment
     box->flags = flags | style->extra_flags | ui->next.flags;
-    box->pref_size[Axis2_X] = ui->next.pref_size[Axis2_X].kind != UI_SizeKind_Null ? ui->next.pref_size[Axis2_X] : style->pref_size[Axis2_X];
-    box->pref_size[Axis2_Y] = ui->next.pref_size[Axis2_Y].kind != UI_SizeKind_Null ? ui->next.pref_size[Axis2_Y] : style->pref_size[Axis2_Y];
+    box->pref_size[Axis2_X] = ui->next.has_pref_size[Axis2_X] ? ui->next.pref_size[Axis2_X] : style->pref_size[Axis2_X];
+    box->pref_size[Axis2_Y] = ui->next.has_pref_size[Axis2_Y] ? ui->next.pref_size[Axis2_Y] : style->pref_size[Axis2_Y];
     box->layout = ui->next.layout != UI_Layout_COUNT ? ui->next.layout : style->layout;
     box->child_layout_axis = (box->layout == UI_Layout_Row) ? Axis2_X : Axis2_Y;
     box->padding = ui->next.has_padding ? ui->next.padding : style->padding;
@@ -1425,6 +1468,7 @@ UI_SignalFromBox(UI_Box *box)
            ui->input.accept_pressed)
         {
             sig.f |= UI_SignalFlag_Pressed | UI_SignalFlag_Clicked;
+            ui->accept_eaten = true;
         }
     }
 
@@ -1445,6 +1489,13 @@ UI_SignalFromBox(UI_Box *box)
         {
             sig.f |= UI_SignalFlag_Clicked;
         }
+    }
+    else if(over && ui->input.left_pressed && ui->input.left_released &&
+            (box->flags & UI_BoxFlag_Clickable))
+    {
+        // press and release arrived in the same frame (fast click / synthetic
+        // input): there was never a frame with active_key == box->key.
+        sig.f |= UI_SignalFlag_Released | UI_SignalFlag_Clicked;
     }
 
     if(over && ui->input.right_pressed)
@@ -2448,7 +2499,7 @@ UI_Prune(void)
 
     // The pointer owner resolved at UI_Begin can stop being built this frame
     // (and is then freed below). Drop it so nothing can read a freed box after
-    // UI_End (e.g. app code calling UI_PointerCaptured() during its draw pass).
+    // UI_End; UI_PointerCaptured() uses the cached pointer_captured bool.
     ui->pointer_owner = null;
 
     for(U64 slot = 0; slot < ui->table_cap; ++slot)
@@ -2574,6 +2625,7 @@ UI_Begin(Font *font, Rng2F32 viewport, UI_Input input, F32 dt)
         ui->event_eaten[i] = false;
     }
     ui->key_events_eaten = 0;
+    ui->accept_eaten = false;
 
     if(input.focus_lost)
     {
@@ -2589,6 +2641,7 @@ UI_Begin(Font *font, Rng2F32 viewport, UI_Input input, F32 dt)
     ui->top_hover_box = null;
     ui->tooltip_build_depth = 0;
     ui->tooltip_built = false;
+    ui->tooltip_seq = 0;
 
     ui->popup_depth = 0;
     ui->popup_hovered = false;
@@ -3031,9 +3084,10 @@ UI_Shutdown(void)
     }
 
     // do not leave g_ui pointing at freed arenas: a later UI_Begin must
-    // re-initialize instead of using released memory.
-    g_ui.arena = null;
-    g_ui.frame_arena = null;
+    // re-initialize instead of using released memory. zero the whole state so
+    // free lists and build arrays from the old arena never survive.
+    Platform_MemZero(&g_ui, sizeof(g_ui));
+    ui_em_font = null;
 }
 
 //
@@ -3201,8 +3255,10 @@ UI_Slider(F32 *value, F32 vmin, F32 vmax, String8_View label)
     UI_Signal sig = UI_SignalFromBox(box);
 
     // Uses the previous frame's rect on purpose (see the articles: interaction
-    // geometry is one frame behind, rendering is not).
-    if(value && (ui_active(sig) || ui_pressed(sig)))
+    // geometry is one frame behind, rendering is not). Keyboard accept is not a
+    // mouse press and must not jump the value to the cursor position.
+    B32 mouse_press = ui_pressed(sig) && g_ui.input.left_pressed && box->hovered;
+    if(value && (ui_active(sig) || mouse_press))
     {
         F32 track_x = box->rect.p0.x + 4.0f;
         F32 track_w = Max(1.0f, Rng2F32Width(box->rect) - 8.0f);
@@ -3265,7 +3321,18 @@ typedef struct UI_TextEdit
     B8 inited;
     B8 was_focused;
     B8 dragging;            // mouse drag-selection in progress
+    Arena *arena;           // arena that owns text/original
+    U64 generation;         // g_ui_generation when initialized
 } UI_TextEdit;
+
+function void
+UI_TextUpdatePreferredColumn(UI_TextEdit *edit)
+{
+    String8_View text = Str8_BufferView(&edit->text);
+    U64 cursor = edit->cursor > text.length ? text.length : edit->cursor;
+    USize line_start = Str8_LineStart(text, (USize)cursor);
+    edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)cursor);
+}
 
 function void
 UI_TextEditInit(Arena *arena, UI_TextEdit *edit, U32 capacity, String8_View initial)
@@ -3276,7 +3343,10 @@ UI_TextEditInit(Arena *arena, UI_TextEdit *edit, U32 capacity, String8_View init
     Str8_BufferSet(&edit->text, initial);
     Str8_BufferCopy(&edit->original, &edit->text);
     edit->cursor = edit->mark = edit->text.len;
+    edit->arena = arena;
+    edit->generation = g_ui_generation;
     edit->inited = true;
+    UI_TextUpdatePreferredColumn(edit);
 }
 
 function B8
@@ -3311,10 +3381,22 @@ UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
 {
     U64 a = UI_TextSelMin(edit);
     U64 b = UI_TextSelMax(edit);
+    U64 len = edit->text.len;
+    if(a > len) a = len;
+    if(b > len) b = len;
 
-    if(b > a)
+    U64 removed = b - a;
+
+    // do not remove the selection if the replacement will not fit: that would
+    // lose the selected text without inserting anything.
+    if(len - removed + insert.length > edit->text.cap)
     {
-        Str8_BufferRemove(&edit->text, (U32)a, (U32)(b - a));
+        return false;
+    }
+
+    if(removed > 0)
+    {
+        Str8_BufferRemove(&edit->text, (U32)a, (U32)removed);
     }
 
     B8 inserted = Str8_BufferInsert(&edit->text, (U32)a, insert);
@@ -3323,9 +3405,10 @@ UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
     // pretending the text went in.
     edit->cursor = edit->mark = a + (inserted ? insert.length : 0);
     UI_TextClampCursor(edit);
+    UI_TextUpdatePreferredColumn(edit);
     edit->blink_t = 0.0f;
 
-    return (b > a) || inserted;
+    return (removed > 0) || inserted;
 }
 
 function void
@@ -3338,8 +3421,7 @@ UI_TextSetCursor(UI_TextEdit *edit, U64 pos, B8 select)
     edit->cursor = pos;
     if(!select) edit->mark = pos;
 
-    USize line_start = Str8_LineStart(text, (USize)pos);
-    edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)pos);
+    UI_TextUpdatePreferredColumn(edit);
     edit->blink_t = 0.0f;
 }
 
@@ -3348,13 +3430,8 @@ UI_TextMoveLine(UI_TextEdit *edit, S32 delta, B8 select)
 {
     String8_View text = Str8_BufferView(&edit->text);
 
-    if(!select)
-    {
-        // keep the column we came from when moving vertically
-        USize line_start = Str8_LineStart(text, (USize)edit->cursor);
-        edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)edit->cursor);
-    }
-
+    // keep preferred_column across consecutive vertical moves; horizontal
+    // moves and edits refresh it through UI_TextUpdatePreferredColumn
     USize target_start;
     if(delta < 0)
     {
@@ -3539,6 +3616,7 @@ UI_TextSelectWordAt(UI_TextEdit *edit, U64 index)
     edit->mark = start;
     edit->cursor = end;
     edit->blink_t = 0.0f;
+    UI_TextUpdatePreferredColumn(edit);
 }
 
 // consumes keyboard/text events belonging to this field. returns true if the
@@ -3640,6 +3718,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                                     : Str8_PrevCodepoint(text, (USize)edit->cursor);
                     Str8_BufferRemove(&edit->text, (U32)from, (U32)(edit->cursor - from));
                     edit->cursor = edit->mark = from;
+                    UI_TextUpdatePreferredColumn(edit);
                     changed = true;
                 }
             } break;
@@ -3674,6 +3753,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                 {
                     edit->mark = 0;
                     edit->cursor = edit->text.len;
+                    UI_TextUpdatePreferredColumn(edit);
                 }
                 else if(ev->key == 'C' || ev->key == 'X')
                 {
@@ -3696,6 +3776,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                     {
                         Str8_BufferRemove(&edit->text, (U32)a, (U32)(b - a));
                         edit->cursor = edit->mark = a;
+                        UI_TextUpdatePreferredColumn(edit);
                         changed = true;
                     }
                 }
@@ -3726,6 +3807,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                                                  Str8_BufferView(&edit->original));
                 Str8_BufferCopy(&edit->text, &edit->original);
                 edit->cursor = edit->mark = edit->text.len;
+                UI_TextUpdatePreferredColumn(edit);
                 ui->focus_key = UI_KeyZero();
                 if(restored) changed = true;
             } break;
@@ -3758,7 +3840,8 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
 
     Font *font = ui->font;
 
-    if(!edit->inited)
+    if(!edit->inited ||
+       (edit->arena == ui->arena && edit->generation != g_ui_generation))
     {
         UI_TextEditInit(ui->arena, edit, 1024, String8_View{});
     }
@@ -4045,7 +4128,7 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
     }
     else if(scale != 1.0f)
     {
-        R_PushTextScaled(dl, font, Floor(x), Floor(baseline), display, scale, text_color);
+        R_PushTextClippedScaled(dl, font, Floor(x), Floor(baseline), display, available, scale, text_color);
     }
     else
     {
@@ -4148,7 +4231,11 @@ UI_TooltipBegin(void)
     UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 0.98f));
     UI_SetNextBorderColor(V4(0.35f, 0.40f, 0.50f, 1.0f));
 
-    UI_Box *box = UI_BoxMake(0, S("###tooltip"));
+    // unique key per tooltip built in this frame: two manual tooltips in one
+    // frame must not collide in the box cache
+    String8_View box_key = Str8_View_PushF(ui->frame_arena, "###tooltip_%u", ui->tooltip_seq);
+    ui->tooltip_seq += 1;
+    UI_Box *box = UI_BoxMake(0, box_key);
     UI_PushParent(box);
 }
 
@@ -4314,8 +4401,9 @@ UI_MenuItem(String8_View label, B8 enabled, String8_View shortcut)
 
     UI_Signal sig = UI_SignalFromBox(item);
 
-    // hovering a plain item closes any open submenu
-    if(item->hovered)
+    // hovering a plain item closes any open submenu; items inside the submenu
+    // itself (submenu_open) must not clear the key that keeps it open
+    if(item->hovered && !ui->submenu_open)
     {
         ui->next_submenu_key = UI_KeyZero();
     }
@@ -4370,6 +4458,18 @@ UI_MenuSubmenuBegin(String8_View label)
     if(!UI_KeyMatch(ui->open_submenu_key, item->key))
     {
         return false;
+    }
+
+    // keep the submenu open while the pointer is inside its panel; otherwise
+    // next_submenu_key becomes zero as soon as the mouse leaves the parent
+    // item and the panel disappears before a submenu item can be clicked.
+    {
+        UI_Key prev_sub_key = UI_KeyFromString(item->key, S("###subpanel"));
+        UI_Box *prev_panel = UI_BoxFromKey(prev_sub_key);
+        if(prev_panel && ui->pointer_owner && UI_BoxInLayer(ui->pointer_owner, prev_panel))
+        {
+            ui->next_submenu_key = item->key;
+        }
     }
 
     UI_PopParent(); // leave the parent menu panel
@@ -4538,7 +4638,8 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
                                          UI_BoxFlag_AllowOverflowY |
                                          UI_BoxFlag_ScrollX |
                                          UI_BoxFlag_AllowOverflowX |
-                                         UI_BoxFlag_Focusable,
+                                         UI_BoxFlag_Focusable |
+                                         UI_BoxFlag_TableBody,
                                          body_key);
         table->body = body;
         table->body_signal = UI_SignalFromBox(body);
@@ -4681,11 +4782,18 @@ UI_TableCell(UI_Table *table, U32 column, String8_View text)
                                (int)text.length, (char *)text.data, column));
 }
 
-// keyboard navigation for the selected row. consumes the events it uses.
+// keyboard navigation for the selected row. only acts while the table body is
+// the focused widget, and consumes the events it uses.
 function B8
 UI_TableNav(U32 *selected, U32 row_count, U32 page_size)
 {
     UI_State *ui = &g_ui;
+
+    UI_Box *focus = UI_CacheLookup(ui->focus_key);
+    if(!focus || !(focus->flags & UI_BoxFlag_TableBody) || UI_BoxIsDisabled(focus))
+    {
+        return false;
+    }
 
     if(row_count == 0)
     {

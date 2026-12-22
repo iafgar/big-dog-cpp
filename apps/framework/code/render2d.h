@@ -558,27 +558,37 @@ R_TextXFromIndex(Font *font, F32 x, String8_View text, USize byte_index)
     return pen_x;
 }
 
-// same as R_PushText, but cuts the string with "..." when it does not fit in
-// max_width. (ASCII dots on purpose: the atlas only carries Latin-1.)
+// draws one line (no '\n') with "..." when it exceeds max_width. scale is the
+// text scale (1 = native glyph size, rounded like R_PushTextRange).
 function void
-R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 max_width, Vec4F32 color)
+R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View line, F32 max_width, F32 scale, Vec4F32 color)
 {
-    if(!font || text.length == 0 || color.a <= 0.0f)
+    F32 line_width = TT_FontMeasureText(font, line).x * scale;
+    if(line_width <= max_width)
     {
+        if(scale == 1.0f)
+        {
+            R_PushTextRange(dl, font, x, baseline_y, line, line.length, color);
+        }
+        else
+        {
+            R_PushTextScaled(dl, font, x, baseline_y, line, scale, color);
+        }
         return;
     }
 
-    if(TT_FontMeasureText(font, text).x <= max_width)
-    {
-        R_PushTextRange(dl, font, x, baseline_y, text, text.length, color);
-        return;
-    }
-
-    F32 ellipsis_width = TT_FontGetStringWidth(font, "...");
+    F32 ellipsis_width = TT_FontGetStringWidth(font, "...") * scale;
 
     if(max_width <= ellipsis_width)
     {
-        R_PushTextRange(dl, font, x, baseline_y, S("..."), 3, color);
+        if(scale == 1.0f)
+        {
+            R_PushTextRange(dl, font, x, baseline_y, S("..."), 3, color);
+        }
+        else
+        {
+            R_PushTextScaled(dl, font, x, baseline_y, S("..."), scale, color);
+        }
         return;
     }
 
@@ -587,15 +597,15 @@ R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_Vie
     USize cut = 0;
     U32 previous = 0;
 
-    while(cut < text.length)
+    while(cut < line.length)
     {
-        if(text.data[cut] == '\n' || text.data[cut] == '\r')
+        if(line.data[cut] == '\n' || line.data[cut] == '\r')
         {
             break;
         }
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, cut, &size);
+        Codepoint_Decoded cp = Str8_DecodeAt(line, cut, &size);
         USize next = cut + size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
@@ -612,7 +622,7 @@ R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_Vie
             continue;
         }
 
-        F32 advance = glyph->advance + (previous ? TT_FontGetKerning(font, previous, cp) : 0.0f);
+        F32 advance = (glyph->advance + (previous ? TT_FontGetKerning(font, previous, cp) : 0.0f)) * scale;
 
         if(pen + advance > limit)
         {
@@ -624,6 +634,64 @@ R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_Vie
         cut = next;
     }
 
-    F32 end_x = R_PushTextRange(dl, font, x, baseline_y, text, cut, color);
-    R_PushTextRange(dl, font, end_x, baseline_y, S("..."), 3, color);
+    F32 end_x;
+    if(scale == 1.0f)
+    {
+        end_x = R_PushTextRange(dl, font, x, baseline_y, line, cut, color);
+        R_PushTextRange(dl, font, end_x, baseline_y, S("..."), 3, color);
+    }
+    else
+    {
+        end_x = R_PushTextScaled(dl, font, x, baseline_y, Str8_View_Prefix(line, cut), scale, color);
+        R_PushTextScaled(dl, font, end_x, baseline_y, S("..."), scale, color);
+    }
+}
+
+// same as R_PushText, but cuts each line with "..." when it does not fit in
+// max_width and applies an optional scale around the pen/baseline.
+function void
+R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 max_width, F32 scale, Vec4F32 color)
+{
+    if(!font || text.length == 0 || color.a <= 0.0f || scale <= 0.0f)
+    {
+        return;
+    }
+
+    if(TT_FontMeasureText(font, text).x * scale <= max_width)
+    {
+        if(scale == 1.0f)
+        {
+            R_PushTextRange(dl, font, x, baseline_y, text, text.length, color);
+        }
+        else
+        {
+            R_PushTextScaled(dl, font, x, baseline_y, text, scale, color);
+        }
+        return;
+    }
+
+    F32 pen_y = baseline_y;
+    USize start = 0;
+    while(start <= text.length)
+    {
+        USize end = Str8_LineEnd(text, start);
+
+        String8_View line = {};
+        line.data = text.data + start;
+        line.length = end - start;
+        R_PushTextLineClipped(dl, font, x, pen_y, line, max_width, scale, color);
+
+        if(end >= text.length)
+        {
+            break;
+        }
+        start = end + 1;
+        pen_y += font->line_height * scale;
+    }
+}
+
+function void
+R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 max_width, Vec4F32 color)
+{
+    R_PushTextClippedScaled(dl, font, x, baseline_y, text, max_width, 1.0f, color);
 }
