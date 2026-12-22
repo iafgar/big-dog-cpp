@@ -146,6 +146,12 @@ struct App
     UINT display_width;
     UINT display_height;
 
+    // deferred resize: WM_SIZE only records the size; the frame loop applies it
+    // outside the message pump, with nothing bound to the back buffer.
+    UINT pending_width;
+    UINT pending_height;
+    B8 has_pending_resize;
+
     F64 tick_freq;
     S64 previous_frame;
 
@@ -342,6 +348,67 @@ D3D11_CreateDisplayTarget()
 
     Tele_PopFunc();
     return SUCCEEDED(hr);
+}
+
+// Applies a size recorded by WM_SIZE. Runs at the top of the frame, outside the
+// message pump, with no render target bound: ResizeBuffers refuses to run while
+// anything still references the back buffer (the context keeps the last RTV
+// bound after Present).
+function void
+D3D11_ApplyPendingResize(void)
+{
+    if(!g_app.has_pending_resize || !g_app.swap_chain)
+    {
+        return;
+    }
+
+    g_app.has_pending_resize = false;
+
+    UINT width = g_app.pending_width;
+    UINT height = g_app.pending_height;
+
+    if(width == g_app.display_width && height == g_app.display_height && g_app.display_rtv)
+    {
+        return;
+    }
+
+    Tele_PushFunc();
+
+    ID3D11DeviceContext_OMSetRenderTargets(g_app.context, 0, NULL, NULL);
+    ID3D11DeviceContext_Flush(g_app.context);
+    D3D11_ReleaseDisplayTarget();
+
+    // The flags must match the ones used at creation (waitable object), or
+    // ResizeBuffers fails with E_INVALIDARG.
+    HRESULT hr = IDXGISwapChain_ResizeBuffers(
+        g_app.swap_chain, 0, width, height, DXGI_FORMAT_UNKNOWN,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+
+    persist_var B8 failure_logged = false;
+
+    if(SUCCEEDED(hr))
+    {
+        failure_logged = false;
+        g_app.display_width = width;
+        g_app.display_height = height;
+
+        if(!D3D11_CreateDisplayTarget())
+        {
+            printf("[window] could not recreate the display target after resize\n");
+        }
+    }
+    else
+    {
+        // keep the requested size so the next frame retries; log once.
+        g_app.has_pending_resize = true;
+        if(!failure_logged)
+        {
+            failure_logged = true;
+            printf("[window] ResizeBuffers failed (hr=0x%08X); retrying\n", (unsigned)hr);
+        }
+    }
+
+    Tele_PopFunc();
 }
 
 function B8
@@ -1548,20 +1615,13 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             UINT width = LOWORD(lparam);
             UINT height = HIWORD(lparam);
 
-            if (width && height && (width != g_app.display_width || height != g_app.display_height))
+            if (width && height)
             {
-                g_app.display_width = width;
-                g_app.display_height = height;
-
-                D3D11_ReleaseDisplayTarget();
-                HRESULT resize_hr = IDXGISwapChain_ResizeBuffers(
-                    g_app.swap_chain, 0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-
-                if (FAILED(resize_hr) || !D3D11_CreateDisplayTarget())
-                {
-                    printf("[window] resize failed (hr=0x%08X)\n", (unsigned)resize_hr);
-                    g_app.device_lost = true;
-                }
+                // Record only: the resize runs at the top of the frame, outside
+                // this message handler (see D3D11_ApplyPendingResize).
+                g_app.pending_width = width;
+                g_app.pending_height = height;
+                g_app.has_pending_resize = true;
             }
         }
     } break;
@@ -1881,6 +1941,9 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             WaitMessage();
             continue;
         }
+
+        // Apply a resize requested by WM_SIZE before touching any render target.
+        D3D11_ApplyPendingResize();
 
         if(g_app.input.pressed[VK_F10])
         {
