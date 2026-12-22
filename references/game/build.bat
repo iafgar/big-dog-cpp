@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableExtensions
 
 cls
 
@@ -49,20 +50,35 @@ set COMPILER_FLAGS=/EHsc /nologo /std:c++17 /W4 /wd4505 /wd4456 %COMPILER_MACROS
 set LINKER_FLAGS=user32.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib
 
 set RUN_BUILD=no
+set SHOW_BUILD_TIME=yes
 
-if /I "%~1"=="run" (
-    set RUN_BUILD=yes
-)
+rem Arguments: run, /silent, /no-time (the last two only hide the build timer).
+:parse_args
+if "%~1"=="" goto :args_done
+if /I "%~1"=="run"     set RUN_BUILD=yes
+if /I "%~1"=="/silent" set SHOW_BUILD_TIME=no
+if /I "%~1"=="/no-time" set SHOW_BUILD_TIME=no
+shift
+goto :parse_args
+:args_done
 
 IF NOT EXIST %BUILD_DIR% mkdir %BUILD_DIR%
 pushd %BUILD_DIR%
 
-cl %COMPILER_FLAGS% /link %LINKER_FLAGS%
+if /I "%SHOW_BUILD_TIME%"=="yes" call :TimeMark BUILD_T0
 
-if %ERRORLEVEL% neq 0 (
+cl %COMPILER_FLAGS% /link %LINKER_FLAGS%
+set "BUILD_EXIT=%ERRORLEVEL%"
+
+if /I "%SHOW_BUILD_TIME%"=="yes" (
+    call :TimeMark BUILD_T1
+    call :TimeElapsed BUILD_T0 BUILD_T1
+)
+
+if %BUILD_EXIT% neq 0 (
     echo build failed... exiting
     popd
-    exit /b %ERRORLEVEL%
+    exit /b %BUILD_EXIT%
 )
 
 if /I "%RUN_BUILD%"=="yes" (
@@ -70,3 +86,33 @@ if /I "%RUN_BUILD%"=="yes" (
 )
 
 popd
+
+goto :eof
+
+rem --- build timer (centisecond resolution, pure batch) -----------------------
+
+:TimeMark
+for /f "tokens=1-4 delims=:,. " %%a in ("%TIME%") do call :TimeMarkTokens %%a %%b %%c %%d
+set "%~1=%_cs%"
+goto :eof
+
+:TimeMarkTokens
+set "TH=0%1"
+set "TM=0%2"
+set "TS=0%3"
+set "TC=0%4"
+if "%4"=="" set "TC=00"
+set /a _cs=((1%TH:~-2%-100)*3600+(1%TM:~-2%-100)*60+(1%TS:~-2%-100))*100+(1%TC:~-2%-100)
+goto :eof
+
+:TimeElapsed
+set /a _el=%~2-%~1
+if %_el% lss 0 set /a _el+=8640000
+set /a _el_s=_el/100
+set /a _el_cs=_el%%100
+if %_el_cs% lss 10 (
+    echo build time: %_el_s%.0%_el_cs% s
+) else (
+    echo build time: %_el_s%.%_el_cs% s
+)
+goto :eof
