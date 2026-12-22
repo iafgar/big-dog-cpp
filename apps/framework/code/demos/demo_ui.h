@@ -118,6 +118,25 @@ global_var B32 g_demo_show_legacy = false;
 global_var Vec4F32 g_demo_color = {0.95f, 0.45f, 0.15f, 1.0f};
 global_var UI_ColorPickerState g_demo_color_state;
 global_var R_Texture g_demo_image;
+global_var UI_CanvasState g_demo_canvas;
+global_var B8 g_demo_canvas_has_click = false;
+global_var Vec2F32 g_demo_canvas_click_world;
+
+function void
+DemoUI_DrawCanvas(R_DrawList *dl, UI_CanvasView view, Rng2F32 clip, void *user)
+{
+    (void)clip;
+    (void)user;
+
+    if(g_demo_canvas_has_click)
+    {
+        Vec2F32 p = UI_CanvasWorldToScreen(view, g_demo_canvas_click_world);
+        R_PushRect(dl, Rng2F32FromXYWH(p.x - 7.0f, p.y - 7.0f, 14.0f, 14.0f),
+                   V4(0.0f, 0.0f, 0.0f, 0.85f));
+        R_PushRect(dl, Rng2F32FromXYWH(p.x - 5.0f, p.y - 5.0f, 10.0f, 10.0f),
+                   g_demo_color);
+    }
+}
 
 function void
 DemoUI_Init(void)
@@ -177,31 +196,43 @@ DemoUI_Build(void)
             UI_BoxMake(UI_BoxFlag_DrawBorder, S("###current_color"));
 
             UI_Checkbox(&g_demo_show_legacy, S("Panel de widgets"));
-            UI_Text(S("Próximo paso: canvas."));
+            UI_Text(S("Arrastra: mover el canvas."));
+            UI_Text(S("Clic: marcar un punto."));
+
+            if(g_demo_canvas_has_click)
+            {
+                UI_Text(Str8_View_PushF(g_ui.frame_arena, "mundo: %.1f, %.1f",
+                                        g_demo_canvas_click_world.x,
+                                        g_demo_canvas_click_world.y));
+            }
         }
 
-        //- área principal: por ahora una vista previa con imagen de fondo
+        //- área principal: canvas con la imagen como fondo en espacio del mundo
         UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
         UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
-        UI_SetNextPad(UI_Em(1.0f));
-        UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
-        UI_SetNextBackground(UI_BackgroundColorImage(
-            V4(0.045f, 0.050f, 0.065f, 1.0f),
-            UI_ImageMake(&g_demo_image,
-                         Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f),
-                         V4(1.0f, 1.0f, 1.0f, 1.0f),
-                         UI_ImageFit_Contain)));
-
-        UI_Box *stage = UI_BoxMake(UI_BoxFlag_DrawBorder | UI_BoxFlag_Clip,
-                                   S("###demo_stage"));
-        UI_Parent(stage)
+        UI_SetNextPad(0.0f);
+        UI_Box *canvas_host = UI_BoxMake(0, S("###demo_canvas_host"));
+        UI_Parent(canvas_host)
         {
-            UI_SetNextPrefSize(Axis2_X, UI_TextContent(0.0f, 0.0f));
-            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 0.0f));
-            UI_SetNextPad(UI_Em(0.35f));
-            UI_SetNextBg(V4(0.03f, 0.04f, 0.06f, 0.78f));
-            UI_BoxMake(UI_BoxFlag_DrawBackground | UI_BoxFlag_DrawText,
-                       S("mc.jpg · vista previa"));
+            UI_CanvasOpt opt = {};
+            opt.world_bounds = Rng2F32FromXYWH(0.0f, 0.0f, 640.0f, 427.0f);
+            opt.background = UI_BackgroundColorImage(
+                V4(0.045f, 0.050f, 0.065f, 1.0f),
+                UI_ImageMake(&g_demo_image,
+                             Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f),
+                             V4(1.0f, 1.0f, 1.0f, 1.0f),
+                             UI_ImageFit_Contain));
+            opt.fit_on_init = true;
+
+            UI_CanvasInput canvas_in = UI_Canvas(
+                UI_KeyFromString(canvas_host->key, S("###canvas")),
+                &g_demo_canvas, opt, DemoUI_DrawCanvas, null);
+
+            if(canvas_in.clicked)
+            {
+                g_demo_canvas_click_world = canvas_in.mouse_world;
+                g_demo_canvas_has_click = true;
+            }
         }
     }
 

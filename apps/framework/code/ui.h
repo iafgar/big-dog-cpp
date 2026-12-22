@@ -4713,6 +4713,265 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
     return changed;
 }
 
+//
+// CANVAS
+//
+
+typedef struct UI_CanvasView
+{
+    Rng2F32 viewport;      // screen rect
+    Rng2F32 world_bounds;  // content extents in world units
+    Vec2F32 view_origin;   // world point at the viewport's top-left corner
+    F32 zoom;              // screen pixels per world unit
+} UI_CanvasView;
+
+function UI_CanvasView
+UI_CanvasViewMake(Rng2F32 viewport, Rng2F32 world_bounds, Vec2F32 view_origin, F32 zoom)
+{
+    UI_CanvasView view = {};
+    view.viewport = viewport;
+    view.world_bounds = world_bounds;
+    view.view_origin = view_origin;
+    view.zoom = zoom > 0.0001f ? zoom : 1.0f;
+    return view;
+}
+
+function Vec2F32
+UI_CanvasWorldToScreen(UI_CanvasView view, Vec2F32 world)
+{
+    return V2(view.viewport.p0.x + (world.x - view.view_origin.x) * view.zoom,
+              view.viewport.p0.y + (world.y - view.view_origin.y) * view.zoom);
+}
+
+function Vec2F32
+UI_CanvasScreenToWorld(UI_CanvasView view, Vec2F32 screen)
+{
+    F32 zoom = view.zoom > 0.0001f ? view.zoom : 1.0f;
+    return V2(view.view_origin.x + (screen.x - view.viewport.p0.x) / zoom,
+              view.view_origin.y + (screen.y - view.viewport.p0.y) / zoom);
+}
+
+function Rng2F32
+UI_CanvasWorldRectToScreen(UI_CanvasView view, Rng2F32 world)
+{
+    return Rng2F32Make(UI_CanvasWorldToScreen(view, world.p0),
+                       UI_CanvasWorldToScreen(view, world.p1));
+}
+
+typedef void UI_CanvasDrawFn(R_DrawList *dl, UI_CanvasView view, Rng2F32 clip, void *user);
+
+typedef struct UI_CanvasState
+{
+    Vec2F32 view_origin;
+    F32 zoom;
+    B8 inited;
+
+    // per-frame canvas config, kept here so the draw callback can read it
+    // after layout without allocating.
+    Rng2F32 world_bounds;
+    UI_Background background;
+    UI_CanvasDrawFn *draw;
+    void *draw_user;
+
+    // pointer gesture state (click vs pan)
+    B8 press_pending;
+    B8 panning;
+    Vec2F32 press_mouse;
+    Vec2F32 press_view_origin;
+    F32 press_zoom;
+} UI_CanvasState;
+
+typedef struct UI_CanvasOpt
+{
+    Rng2F32 world_bounds;
+    UI_Background background;
+    B8 fit_on_init;
+} UI_CanvasOpt;
+
+typedef struct UI_CanvasInput
+{
+    B8 hovered;
+    B8 focused;
+    B8 clicked;   // press + release without crossing the pan threshold
+    B8 panning;   // this frame is consuming a drag as a pan
+    Vec2F32 mouse_screen;
+    Vec2F32 mouse_world;
+} UI_CanvasInput;
+
+// internal custom draw: paints the canvas background in world space, then
+// delegates content to user code.
+function void
+UI_CanvasDrawInternal(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+
+    UI_CanvasState *state = (UI_CanvasState *)user;
+    UI_CanvasView view = UI_CanvasViewMake(rect, state->world_bounds,
+                                           state->view_origin, state->zoom);
+
+    if(state->background.has_color)
+    {
+        R_PushRect(dl, rect, state->background.color);
+    }
+
+    if(state->background.has_image)
+    {
+        Rng2F32 world_screen = UI_CanvasWorldRectToScreen(view, state->world_bounds);
+        Rng2F32 image_clip = Rng2F32Intersect(clip, world_screen);
+        if(!Rng2F32IsEmpty(image_clip))
+        {
+            R_SetClip(dl, image_clip);
+            UI_DrawImageRect(dl, &state->background.image, world_screen,
+                             image_clip, state->background.image.tint);
+        }
+        R_SetClip(dl, clip);
+    }
+
+    if(state->draw)
+    {
+        R_SetClip(dl, clip);
+        state->draw(dl, view, clip, state->draw_user);
+    }
+}
+
+// interactive canvas surface. UI owns the camera, the background and pointer
+// gestures (click vs drag-to-pan); user code owns the content via the draw
+// callback. Coordinates given to user code are in world units.
+function UI_CanvasInput
+UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
+          UI_CanvasDrawFn *draw, void *user)
+{
+    Assertion(state != null);
+
+    UI_CanvasInput result = {};
+
+    if(!state->inited)
+    {
+        state->zoom = 1.0f;
+        state->view_origin = opt.world_bounds.p0;
+    }
+
+    state->world_bounds = opt.world_bounds;
+    state->background = opt.background;
+    state->background.image = UI_ImageTintNormalize(state->background.image);
+    state->draw = draw;
+    state->draw_user = user;
+
+    UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
+    UI_SetNextPad(0.0f);
+    UI_Box *root = UI_BoxMakeFromKey(0, key);
+    UI_PushParent(root);
+    {
+        UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_Box *viewport = UI_BoxMake(UI_BoxFlag_Clickable |
+                                      UI_BoxFlag_Focusable |
+                                      UI_BoxFlag_Clip,
+                                      S("###viewport"));
+        viewport->custom_draw = UI_CanvasDrawInternal;
+        viewport->custom_draw_user = state;
+
+        // fit once the previous layout gives us a real viewport rect.
+        if(!state->inited)
+        {
+            F32 view_w = Rng2F32Width(viewport->rect);
+            F32 view_h = Rng2F32Height(viewport->rect);
+            F32 world_w = Rng2F32Width(opt.world_bounds);
+            F32 world_h = Rng2F32Height(opt.world_bounds);
+
+            if(view_w > 0.0f && view_h > 0.0f && world_w > 0.0f && world_h > 0.0f)
+            {
+                if(opt.fit_on_init)
+                {
+                    F32 fit = Min(view_w / world_w, view_h / world_h);
+                    state->zoom = fit > 0.0001f ? fit : 1.0f;
+
+                    Vec2F32 world_center = Rng2F32Center(opt.world_bounds);
+                    state->view_origin = V2(world_center.x - (view_w * 0.5f) / state->zoom,
+                                            world_center.y - (view_h * 0.5f) / state->zoom);
+                }
+                else
+                {
+                    state->zoom = 1.0f;
+                    state->view_origin = opt.world_bounds.p0;
+                }
+                state->inited = true;
+            }
+        }
+
+        UI_Signal sig = UI_SignalFromBox(viewport);
+        UI_CanvasView view = UI_CanvasViewMake(viewport->rect, opt.world_bounds,
+                                               state->view_origin, state->zoom);
+
+        B32 press_now = ui_pressed(sig) && g_ui.input.left_pressed && viewport->hovered;
+        B32 clicked = false;
+
+        if(g_ui.input.focus_lost)
+        {
+            state->press_pending = false;
+            state->panning = false;
+        }
+
+        if(press_now)
+        {
+            state->press_pending = true;
+            state->panning = false;
+            state->press_mouse = g_ui.input.mouse;
+            state->press_view_origin = state->view_origin;
+            state->press_zoom = state->zoom;
+        }
+
+        if(state->press_pending && g_ui.input.left_down && !press_now)
+        {
+            Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
+            if(Abs(delta.x) > 4.0f || Abs(delta.y) > 4.0f)
+            {
+                state->press_pending = false;
+                state->panning = true;
+            }
+        }
+
+        if(state->panning && g_ui.input.left_down)
+        {
+            F32 zoom = state->press_zoom > 0.0001f ? state->press_zoom : 1.0f;
+            Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
+            state->view_origin = V2(state->press_view_origin.x - delta.x / zoom,
+                                    state->press_view_origin.y - delta.y / zoom);
+        }
+
+        if(g_ui.input.left_released)
+        {
+            if(state->press_pending && !state->panning && viewport->hovered)
+            {
+                clicked = true;
+            }
+            state->press_pending = false;
+            state->panning = false;
+        }
+
+        if(!g_ui.input.left_down && !g_ui.input.left_released)
+        {
+            state->press_pending = false;
+            state->panning = false;
+        }
+
+        view = UI_CanvasViewMake(viewport->rect, opt.world_bounds,
+                                 state->view_origin, state->zoom);
+
+        result.hovered = (B8)viewport->hovered;
+        result.focused = (B8)UI_KeyMatch(viewport->key, g_ui.focus_key);
+        result.clicked = (B8)clicked;
+        result.panning = state->panning;
+        result.mouse_screen = g_ui.input.mouse;
+        result.mouse_world = UI_CanvasScreenToWorld(view, g_ui.input.mouse);
+    }
+    UI_PopParent();
+
+    return result;
+}
+
 // draws selection, text and caret for a UI_BoxFlag_TextInput box.
 function void
 UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font)
