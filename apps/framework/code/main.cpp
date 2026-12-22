@@ -161,12 +161,14 @@ struct App
     F32 aspect_ratio;
     U32 reference_height;
 
-    // deferred resize: WM_SIZE only records the size; the frame loop applies it
-    // outside the message pump, with nothing bound to the back buffer.
+    // pending resize: WM_SIZE records the size and applies it right away when
+    // the app is already running; the frame loop also drains it before drawing.
     UINT pending_width;
     UINT pending_height;
     B8 has_pending_resize;
+    B8 in_frame;
 
+    S64 start_time;
     F64 tick_freq;
     S64 previous_frame;
 
@@ -403,10 +405,11 @@ D3D11_CreateDisplayTarget()
     return SUCCEEDED(hr);
 }
 
-// Applies a size recorded by WM_SIZE. Runs at the top of the frame, outside the
-// message pump, with no render target bound: ResizeBuffers refuses to run while
-// anything still references the back buffer (the context keeps the last RTV
-// bound after Present).
+// Applies a size recorded by WM_SIZE. Runs before a frame, either at the top of
+// the main loop or directly from WM_SIZE during interactive resizing. It unbinds
+// the render target first: ResizeBuffers refuses to run while anything still
+// references the back buffer (the context keeps the last RTV bound after
+// Present).
 function B8 D3D11_CreateInternalTarget(void);
 
 function void
@@ -843,7 +846,7 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;
-    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.Scaling = DXGI_SCALING_NONE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -857,6 +860,15 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
         Tele_PopFunc();
         return false;
     }
+
+    // DXGI_SCALING_NONE fills any area outside a mismatched back buffer with
+    // this color while the resize is in flight; match the frame clear color.
+    DXGI_RGBA background = {};
+    background.r = 34.0f / 255.0f;
+    background.g = 35.0f / 255.0f;
+    background.b = 35.0f / 255.0f;
+    background.a = 1.0f;
+    IDXGISwapChain1_SetBackgroundColor(swap_chain1, &background);
 
     // one frame in flight: the lowest input latency. Raise to 2 if a given
     // machine shows more stutter than latency.
@@ -1364,7 +1376,7 @@ D3D11_SaveScreenshot(char *path)
 }
 
 function void
-DrawFrame(F64 elapsed_seconds)
+DrawFrame(F64 elapsed_seconds, B8 live_resize)
 {
     Tele_PushFunc();
     (void)elapsed_seconds;
@@ -1428,7 +1440,10 @@ DrawFrame(F64 elapsed_seconds)
     ID3D11DeviceContext_PSSetShaderResources(g_app.context, 0, 1, &null_srv);
 
     Tele_PushScope("D3D.Present");
-    HRESULT present_hr = IDXGISwapChain_Present(g_app.swap_chain, USE_VSYNC ? 1 : 0, 0);
+    // Live resize frames present without vsync so the modal sizing loop is not
+    // blocked waiting for a vblank; normal frames keep the vsync pacing.
+    UINT sync_interval = (USE_VSYNC && !live_resize) ? 1 : 0;
+    HRESULT present_hr = IDXGISwapChain_Present(g_app.swap_chain, sync_interval, 0);
     Tele_PopScope();
 
     if(present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET)
@@ -1625,6 +1640,8 @@ SetMouseState(int button, bool is_down)
     g_app.input.mouse_down[button] = is_down;
 }
 
+function void App_RenderFrame(B8 live_resize);
+
 function LRESULT CALLBACK
 WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
@@ -1756,11 +1773,21 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
             if (width && height)
             {
-                // Record only: the resize runs at the top of the frame, outside
-                // this message handler (see D3D11_ApplyPendingResize).
+                // Record the size. If the app is already running, apply it and
+                // render right away: interactive resizing runs inside Windows'
+                // modal sizing loop, where the main frame loop is blocked. Without
+                // this the stale back buffer would be stretched by DXGI until the
+                // user releases the window border.
                 g_app.pending_width = width;
                 g_app.pending_height = height;
                 g_app.has_pending_resize = true;
+
+                if(g_app.running && !g_app.in_frame)
+                {
+                    D3D11_ApplyPendingResize();
+                    App_RenderFrame(true);
+                    ResetInputTransitions();
+                }
             }
         }
     } break;
@@ -1960,6 +1987,110 @@ App_BuildUI(void)
     }
 }
 
+function void
+App_RenderFrame(B8 live_resize)
+{
+    if(g_app.in_frame)
+    {
+        return;
+    }
+
+    g_app.in_frame = true;
+
+    // Smooth frame
+    S64 now = Time_GetTicks();
+    F64 delta = Time_TicksToSeconds(now - g_app.previous_frame);
+#pragma warning(suppress : 4127) // USE_VSYNC/FALLBACK_FRAME_CAP are compile-time switches
+    if (!USE_VSYNC && FALLBACK_FRAME_CAP > 0)
+    {
+        F64 target = 1.0 / (F64)FALLBACK_FRAME_CAP;
+        if (delta < target)
+        {
+            DWORD sleep_ms = (DWORD)((target - delta) * 1000.0);
+            if (sleep_ms > 0)
+            {
+                Sleep(sleep_ms);
+            }
+
+            do
+            {
+                now = Time_GetTicks();
+                delta = Time_TicksToSeconds(now - g_app.previous_frame);
+            } while (delta < target);
+        }
+    }
+
+    g_app.previous_frame = now;
+    F64 elapsed = Time_TicksToSeconds(now - g_app.start_time);
+
+    // per-frame arena: strings, the box list and UI geometry all come from
+    // here and are dropped once per frame.
+    Arena_SetPos(&g_app.frame, 0);
+
+    Tele_PushScope("Input");
+    // the UI lives in render space; Native mode maps 1:1 to the client area.
+    UI_Input ui_input = {};
+    ui_input.mouse = App_DisplayToRender(V2((F32)g_app.input.mouse_x,
+                                           (F32)g_app.input.mouse_y));
+
+    Vec2F32 mouse_delta = Vec2F32Sub(ui_input.mouse, g_app.prev_mouse);
+    ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
+                              Clamp(-200.0f, mouse_delta.y, 200.0f));
+    g_app.prev_mouse = ui_input.mouse;
+
+    ui_input.left_down = g_app.input.mouse_down[0];
+    ui_input.left_pressed = g_app.input.mouse_pressed[0];
+    ui_input.left_released = g_app.input.mouse_released[0];
+    ui_input.right_pressed = g_app.input.mouse_pressed[1];
+    ui_input.wheel = g_app.input.wheel;
+
+    ui_input.tab_pressed = g_app.input.pressed[VK_TAB];
+    ui_input.nav_prev_pressed = g_app.input.pressed[VK_LEFT] ||
+                                g_app.input.pressed[VK_UP] ||
+                                (g_app.input.pressed[VK_TAB] && g_app.input.down[VK_SHIFT]);
+    ui_input.nav_next_pressed = g_app.input.pressed[VK_RIGHT] || g_app.input.pressed[VK_DOWN];
+    ui_input.accept_pressed = g_app.input.pressed[VK_RETURN] || g_app.input.pressed[VK_SPACE];
+    ui_input.cancel_pressed = g_app.input.pressed[VK_ESCAPE];
+    ui_input.shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0 || g_app.input.down[VK_SHIFT];
+
+    ui_input.events = g_app.input_events;
+    ui_input.event_count = g_app.input_event_count;
+    ui_input.focus_lost = g_app.input.focus_lost;
+    Tele_PopScope();
+
+    //- per-frame budget. The UI displays the previous frame's numbers
+    //  because the draw stats are only complete after DrawFrame(); start a
+    //  fresh accumulator for this frame.
+    g_app.render_metrics = {};
+
+    F32 delta_seconds = (F32)delta;
+
+    Tele_PushScope("UI.Begin");
+    UI_Begin(&g_font.data,
+             Rng2F32FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
+             ui_input,
+             Clamp(0.0f, delta_seconds, 0.1f));
+    Tele_PopScope();
+
+    Tele_PushScope("App.UI");
+    App_BuildUI();
+    Tele_PopScope();
+
+    Tele_PushScope("UI.End");
+    UI_End();
+    Tele_PopScope();
+
+    DrawFrame(elapsed, live_resize);
+
+    if(g_app.device_lost)
+    {
+        printf("[d3d] device lost; exiting\n");
+        g_app.running = false;
+    }
+
+    g_app.in_frame = false;
+}
+
 int WINAPI
 wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 {
@@ -2051,8 +2182,8 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     MSG msg = {};
 
     g_app.running = true;
-    S64 start_time = Time_GetTicks();
-    g_app.previous_frame = start_time;
+    g_app.start_time = Time_GetTicks();
+    g_app.previous_frame = g_app.start_time;
 
     while (g_app.running)
     {
@@ -2104,97 +2235,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             Tele_PopScope();
         }
 
-        // Smooth frame
-        S64 now = Time_GetTicks();
-        F64 delta = Time_TicksToSeconds(now - g_app.previous_frame);
-#pragma warning(suppress : 4127) // USE_VSYNC/FALLBACK_FRAME_CAP are compile-time switches
-        if (!USE_VSYNC && FALLBACK_FRAME_CAP > 0)
-        {
-            F64 target = 1.0 / (F64)FALLBACK_FRAME_CAP;
-            if (delta < target)
-            {
-                DWORD sleep_ms = (DWORD)((target - delta) * 1000.0);
-                if (sleep_ms > 0)
-                {
-                    Sleep(sleep_ms);
-                }
-
-                do
-                {
-                    now = Time_GetTicks();
-                    delta = Time_TicksToSeconds(now - g_app.previous_frame);
-                } while (delta < target);
-            }
-        }
-
-        g_app.previous_frame = now;
-        F64 elapsed = Time_TicksToSeconds(now - start_time);
-
-        // per-frame arena: strings, the box list and UI geometry all come from
-        // here and are dropped once per frame.
-        Arena_SetPos(&g_app.frame, 0);
-
-        Tele_PushScope("Input");
-        // the UI lives in internal 1280x720 space; the blit stretches to the
-        // client area, so mouse coordinates map with a plain scale.
-        UI_Input ui_input = {};
-        ui_input.mouse = App_DisplayToRender(V2((F32)g_app.input.mouse_x,
-                                               (F32)g_app.input.mouse_y));
-
-        Vec2F32 mouse_delta = Vec2F32Sub(ui_input.mouse, g_app.prev_mouse);
-        ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
-                                  Clamp(-200.0f, mouse_delta.y, 200.0f));
-        g_app.prev_mouse = ui_input.mouse;
-
-        ui_input.left_down = g_app.input.mouse_down[0];
-        ui_input.left_pressed = g_app.input.mouse_pressed[0];
-        ui_input.left_released = g_app.input.mouse_released[0];
-        ui_input.right_pressed = g_app.input.mouse_pressed[1];
-        ui_input.wheel = g_app.input.wheel;
-
-        ui_input.tab_pressed = g_app.input.pressed[VK_TAB];
-        ui_input.nav_prev_pressed = g_app.input.pressed[VK_LEFT] ||
-                                    g_app.input.pressed[VK_UP] ||
-                                    (g_app.input.pressed[VK_TAB] && g_app.input.down[VK_SHIFT]);
-        ui_input.nav_next_pressed = g_app.input.pressed[VK_RIGHT] || g_app.input.pressed[VK_DOWN];
-        ui_input.accept_pressed = g_app.input.pressed[VK_RETURN] || g_app.input.pressed[VK_SPACE];
-        ui_input.cancel_pressed = g_app.input.pressed[VK_ESCAPE];
-        ui_input.shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0 || g_app.input.down[VK_SHIFT];
-
-        ui_input.events = g_app.input_events;
-        ui_input.event_count = g_app.input_event_count;
-        ui_input.focus_lost = g_app.input.focus_lost;
-        Tele_PopScope();
-
-        //- per-frame budget. The UI displays the previous frame's numbers
-        //  because the draw stats are only complete after DrawFrame(); start a
-        //  fresh accumulator for this frame.
-        g_app.render_metrics = {};
-
-        F32 delta_seconds = (F32)delta;
-
-        Tele_PushScope("UI.Begin");
-        UI_Begin(&g_font.data,
-                 Rng2F32FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
-                 ui_input,
-                 Clamp(0.0f, delta_seconds, 0.1f));
-        Tele_PopScope();
-
-        Tele_PushScope("App.UI");
-        App_BuildUI();
-        Tele_PopScope();
-
-        Tele_PushScope("UI.End");
-        UI_End();
-        Tele_PopScope();
-
-        DrawFrame(elapsed);
-
-        if(g_app.device_lost)
-        {
-            printf("[d3d] device lost; exiting\n");
-            g_app.running = false;
-        }
+        App_RenderFrame(false);
 
         Tele_FrameSetCounters(g_app.render_metrics.draw_calls,
                               g_app.render_metrics.commands,
