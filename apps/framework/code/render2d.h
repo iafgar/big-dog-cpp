@@ -354,6 +354,238 @@ R_PushTri(R_DrawList *dl, Vec2F32 a, Vec2F32 b, Vec2F32 c, Vec4F32 color)
     v[2] = {cx, cy, 0.0f, 0.0f, 0.0f, color.r, color.g, color.b, color.a, 0.0f};
 }
 
+// thick line segment as a quad with square caps (extended by half a thickness
+// on both ends so consecutive segments overlap at the joints).
+function void
+R_PushLine(R_DrawList *dl, Vec2F32 a, Vec2F32 b, F32 thickness, Vec4F32 color)
+{
+    if(color.a <= 0.0f || thickness <= 0.0f)
+    {
+        return;
+    }
+
+    F32 dx = b.x - a.x;
+    F32 dy = b.y - a.y;
+    F32 len = sqrtf(dx * dx + dy * dy);
+    if(len <= 0.0001f)
+    {
+        return;
+    }
+
+    F32 dir_x = dx / len;
+    F32 dir_y = dy / len;
+    F32 half = thickness * 0.5f;
+
+    F32 ext_x = dir_x * half;
+    F32 ext_y = dir_y * half;
+    F32 nrm_x = -dir_y * half;
+    F32 nrm_y = dir_x * half;
+
+    Vec2F32 p0 = V2(a.x - ext_x + nrm_x, a.y - ext_y + nrm_y);
+    Vec2F32 p1 = V2(a.x - ext_x - nrm_x, a.y - ext_y - nrm_y);
+    Vec2F32 p2 = V2(b.x + ext_x - nrm_x, b.y + ext_y - nrm_y);
+    Vec2F32 p3 = V2(b.x + ext_x + nrm_x, b.y + ext_y + nrm_y);
+
+    R_PushTri(dl, p0, p1, p2, color);
+    R_PushTri(dl, p0, p2, p3, color);
+}
+
+function void
+R_PushPolyline(R_DrawList *dl, Vec2F32 *points, U32 count, B8 closed, F32 thickness, Vec4F32 color)
+{
+    if(!points || count < 2 || color.a <= 0.0f)
+    {
+        return;
+    }
+
+    for(U32 i = 0; i + 1 < count; i += 1)
+    {
+        R_PushLine(dl, points[i], points[i + 1], thickness, color);
+    }
+
+    if(closed && count >= 3)
+    {
+        R_PushLine(dl, points[count - 1], points[0], thickness, color);
+    }
+}
+
+//
+// POLYGON FILL (simple polygons, concave allowed)
+//
+
+#define R_POLYGON_MAX_POINTS 256
+
+function F32
+R_Cross2(Vec2F32 a, Vec2F32 b, Vec2F32 c)
+{
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+function B8
+R_PointsNear(Vec2F32 a, Vec2F32 b, F32 eps)
+{
+    F32 dx = a.x - b.x;
+    F32 dy = a.y - b.y;
+    return dx * dx + dy * dy <= eps * eps;
+}
+
+function B8
+R_PointInTri(Vec2F32 p, Vec2F32 a, Vec2F32 b, Vec2F32 c)
+{
+    F32 c1 = R_Cross2(a, b, p);
+    F32 c2 = R_Cross2(b, c, p);
+    F32 c3 = R_Cross2(c, a, p);
+    return c1 >= -0.0001f && c2 >= -0.0001f && c3 >= -0.0001f;
+}
+
+// ear clipping. accepts either winding and concave simple polygons; returns
+// false if the input is degenerate or no ear can be found (e.g. self-crossing).
+function B8
+R_PushPolygonFill(R_DrawList *dl, Vec2F32 *points, U32 count, Vec4F32 color)
+{
+    if(!points || count < 3 || color.a <= 0.0f || count > R_POLYGON_MAX_POINTS)
+    {
+        return false;
+    }
+
+    Vec2F32 pts[R_POLYGON_MAX_POINTS];
+    U32 n = 0;
+
+    // drop consecutive duplicates (and a repeated closing point)
+    for(U32 i = 0; i < count; i += 1)
+    {
+        if(n == 0 || !R_PointsNear(points[i], pts[n - 1], 0.0001f))
+        {
+            pts[n++] = points[i];
+        }
+    }
+    if(n > 1 && R_PointsNear(pts[0], pts[n - 1], 0.0001f))
+    {
+        n -= 1;
+    }
+    if(n < 3)
+    {
+        return false;
+    }
+
+    F32 area2 = 0.0f;
+    for(U32 i = 0; i < n; i += 1)
+    {
+        U32 j = (i + 1) % n;
+        area2 += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
+    }
+    if(Abs(area2) < 0.0001f)
+    {
+        return false;
+    }
+
+    S32 idx[R_POLYGON_MAX_POINTS];
+    for(U32 i = 0; i < n; i += 1)
+    {
+        // work in CCW order regardless of the input winding
+        idx[i] = area2 > 0.0f ? (S32)i : (S32)(n - 1 - i);
+    }
+
+    U32 remaining = n;
+    U32 guard = 0;
+
+    while(remaining > 3 && guard < n * n + n)
+    {
+        guard += 1;
+        B8 clipped = false;
+
+        for(U32 k = 0; k < remaining; k += 1)
+        {
+            U32 k_prev = (k + remaining - 1) % remaining;
+            U32 k_next = (k + 1) % remaining;
+            Vec2F32 a = pts[idx[k_prev]];
+            Vec2F32 b = pts[idx[k]];
+            Vec2F32 c = pts[idx[k_next]];
+
+            if(R_Cross2(a, b, c) <= 0.00001f)
+            {
+                continue;
+            }
+
+            B8 contains = false;
+            for(U32 m = 0; m < remaining; m += 1)
+            {
+                if(m == k || m == k_prev || m == k_next) continue;
+
+                Vec2F32 p = pts[idx[m]];
+                if(R_PointsNear(p, a, 0.0001f) ||
+                   R_PointsNear(p, b, 0.0001f) ||
+                   R_PointsNear(p, c, 0.0001f))
+                {
+                    continue;
+                }
+                if(R_PointInTri(p, a, b, c))
+                {
+                    contains = true;
+                    break;
+                }
+            }
+
+            if(contains)
+            {
+                continue;
+            }
+
+            R_PushTri(dl, a, b, c, color);
+            for(U32 m = k; m + 1 < remaining; m += 1)
+            {
+                idx[m] = idx[m + 1];
+            }
+            remaining -= 1;
+            clipped = true;
+            break;
+        }
+
+        if(!clipped)
+        {
+            // collinear vertices can block every ear; remove one without
+            // emitting a degenerate triangle.
+            B8 removed = false;
+            for(U32 k = 0; k < remaining; k += 1)
+            {
+                U32 k_prev = (k + remaining - 1) % remaining;
+                U32 k_next = (k + 1) % remaining;
+                Vec2F32 a = pts[idx[k_prev]];
+                Vec2F32 b = pts[idx[k]];
+                Vec2F32 c = pts[idx[k_next]];
+                if(Abs(R_Cross2(a, b, c)) <= 0.0001f)
+                {
+                    for(U32 m = k; m + 1 < remaining; m += 1)
+                    {
+                        idx[m] = idx[m + 1];
+                    }
+                    remaining -= 1;
+                    removed = true;
+                    break;
+                }
+            }
+
+            if(!removed)
+            {
+                return false;
+            }
+        }
+    }
+
+    if(remaining == 3)
+    {
+        Vec2F32 a = pts[idx[0]];
+        Vec2F32 b = pts[idx[1]];
+        Vec2F32 c = pts[idx[2]];
+        if(Abs(R_Cross2(a, b, c)) > 0.00001f)
+        {
+            R_PushTri(dl, a, b, c, color);
+        }
+    }
+
+    return true;
+}
+
 // draws text[0..max_bytes) and returns the final pen x. '\n' starts a new line.
 function F32
 R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, USize max_bytes, Vec4F32 color)

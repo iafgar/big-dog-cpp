@@ -4499,7 +4499,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
     {
         //- saturation / value square
         UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(8.5f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_EmSize(7.5f, 1.0f));
         UI_SetNextPad(0.0f);
         UI_Box *sv = UI_BoxMake(UI_BoxFlag_Clickable |
                                 UI_BoxFlag_Focusable |
