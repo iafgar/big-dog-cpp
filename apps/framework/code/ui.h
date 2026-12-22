@@ -245,17 +245,22 @@ UI_AnchorFactor(UI_AnchorPoint point, Axis2 axis)
     return (row == 0u) ? 0.0f : (row == 1u) ? 0.5f : 1.0f;
 }
 
-//- em units: 1em == the UI font's pixel height (like CSS em). Use it for
-//  paddings, control heights and anything that should follow the font size.
-//  Set by UI_Begin; the fallback keeps it usable before the first frame.
-global_var Font *ui_em_font = null;
+//- em units scale with the active UI font size (1em = the font's line height),
+//  so paddings and control heights follow whatever text size is in effect.
+//  UI_Em is defined after UI_State, where the active style/next box is known.
 
-function F32
-UI_Em(F32 factor)
+#define UI_FONT_SIZE_DEFAULT 17
+global_var U32 ui_default_font_size = UI_FONT_SIZE_DEFAULT;
+
+function U32
+UI_FontSizeClamp(F32 size)
 {
-    F32 em = ui_em_font ? ui_em_font->pixel_height : 16.0f;
-    return factor * em;
+    if(size < (F32)FONT_SIZE_MIN) return FONT_SIZE_MIN;
+    if(size > (F32)FONT_SIZE_MAX) return FONT_SIZE_MAX;
+    return (U32)(size + 0.5f);
 }
+
+function F32 UI_Em(F32 factor);
 
 function UI_Size
 UI_EmSize(F32 factor, F32 strictness)
@@ -423,6 +428,8 @@ struct UI_Box
     UI_TextAlign text_align;
     UI_VAlign text_valign;
     F32 text_scale;
+    U32 font_size; // chosen rasterized size (FONT_SIZE_MIN..FONT_SIZE_MAX)
+    Font *font;    // resolved from font_size at box creation
     F32 opacity;
     F32 value; // slider/checkbox fastpath payload, only used by drawing
 
@@ -470,6 +477,7 @@ typedef struct UI_Style
     UI_TextAlign text_align;
     UI_VAlign text_valign;
     F32 text_scale;
+    U32 font_size;
     F32 opacity;
 } UI_Style;
 
@@ -492,6 +500,7 @@ UI_StyleDefault(void)
     s.text_align = UI_TextAlign_Left;
     s.text_valign = UI_VAlign_Center;
     s.text_scale = 1.0f;
+    s.font_size = ui_default_font_size;
     s.opacity = 1.0f;
     return s;
 }
@@ -531,6 +540,8 @@ typedef struct UI_BoxOpt
     B32 has_text_valign;
     F32 text_scale;
     B32 has_text_scale;
+    U32 font_size;
+    B32 has_font_size;
     F32 opacity;
     B32 has_opacity;
     B32 has_view_size;
@@ -616,7 +627,8 @@ typedef struct UI_State
 {
     Arena *arena;
     Arena *frame_arena;
-    Font *font;
+    Font_Atlas *font_atlas;
+    U32 default_font_size;
 
     U64 build_index;
     UI_Box *root;
@@ -698,6 +710,45 @@ global_var UI_State g_ui;
 global_var Arena g_ui_arena;
 global_var Arena g_ui_frame_arena;
 global_var U64 g_ui_generation = 0;
+
+function Font *
+UI_FontAtSize(Font_Atlas *atlas, U32 size)
+{
+    return TT_FontAtSize(atlas, UI_FontSizeClamp((F32)size));
+}
+
+function F32
+UI_EmFromFont(Font *font, F32 factor)
+{
+    F32 em = font ? font->line_height : 16.0f;
+    return factor * em;
+}
+
+// active em font while building: next-box override > current style > default.
+function Font *
+UI_ActiveEmFont(void)
+{
+    UI_State *ui = &g_ui;
+    U32 size = ui->default_font_size ? ui->default_font_size : ui_default_font_size;
+
+    if(ui->style_stack_top >= 0)
+    {
+        size = ui->style_stack[ui->style_stack_top].font_size;
+    }
+
+    if(ui->next.has_font_size)
+    {
+        size = ui->next.font_size;
+    }
+
+    return UI_FontAtSize(ui->font_atlas, size);
+}
+
+function F32
+UI_Em(F32 factor)
+{
+    return UI_EmFromFont(UI_ActiveEmFont(), factor);
+}
 
 // accent color used by the slider/checkbox fastpaths and by builder code.
 global_var Vec4F32 ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
@@ -1191,6 +1242,7 @@ function void UI_SetNextTextColor(Vec4F32 color)           { g_ui.next.text_colo
 function void UI_SetNextBorderColor(Vec4F32 color)         { g_ui.next.border_color = color; g_ui.next.has_border_color = true; }
 function void UI_SetNextOpacity(F32 opacity)               { g_ui.next.opacity = opacity; g_ui.next.has_opacity = true; }
 function void UI_SetNextTextScale(F32 scale)               { g_ui.next.text_scale = scale; g_ui.next.has_text_scale = true; }
+function void UI_SetNextTextSize(F32 size)                { g_ui.next.font_size = UI_FontSizeClamp(size); g_ui.next.has_font_size = true; }
 function void UI_SetNextTextVAlign(UI_VAlign align)        { g_ui.next.text_valign = align; g_ui.next.has_text_valign = true; }
 function void UI_SetNextHoverText(String8_View text)       { g_ui.next.hover_text = text; }
 
@@ -1303,6 +1355,8 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
     box->child_gap = ui->next.has_child_gap ? ui->next.child_gap : style->child_gap;
     box->opacity = ui->next.has_opacity ? ui->next.opacity : style->opacity;
     box->text_scale = ui->next.has_text_scale ? ui->next.text_scale : style->text_scale;
+    box->font_size = ui->next.has_font_size ? ui->next.font_size : style->font_size;
+    box->font = UI_FontAtSize(ui->font_atlas, box->font_size);
     box->text_valign = ui->next.has_text_valign ? ui->next.text_valign : style->text_valign;
     box->fixed_position = ui->next.fixed_position;
     box->has_attach = (B8)ui->next.has_attach;
@@ -1577,7 +1631,8 @@ UI_BoxTextSize(UI_Box *box)
 {
     if(!box->text_size_valid)
     {
-        box->text_size = TT_FontMeasureText(g_ui.font, UI_DisplayPartFromString(box->string));
+        Font *font = box->font;
+        box->text_size = font ? TT_FontMeasureText(font, UI_DisplayPartFromString(box->string)) : V2(0.0f, 0.0f);
         box->text_size_valid = true;
     }
     return box->text_size;
@@ -2240,10 +2295,10 @@ UI_ScrollbarGeomFromBox(UI_Box *bar)
     Rng2F32 rect = bar->rect;
     F32 minor = (axis == Axis2_Y) ? Rng2F32Width(rect) : Rng2F32Height(rect);
     F32 major = (axis == Axis2_Y) ? Rng2F32Height(rect) : Rng2F32Width(rect);
-    F32 margin = Min(UI_Em(ui_scrollbar_margin_em), Max(0.0f, minor * 0.25f));
+    F32 margin = Min(UI_EmFromFont(bar->font, ui_scrollbar_margin_em), Max(0.0f, minor * 0.25f));
     F32 track_len = Max(0.0f, major - margin * 2.0f);
 
-    F32 min_thumb = Min(track_len, UI_Em(ui_scrollbar_min_thumb_em));
+    F32 min_thumb = Min(track_len, UI_EmFromFont(bar->font, ui_scrollbar_min_thumb_em));
     F32 thumb_len = Clamp(min_thumb, track_len * (view / total), track_len);
     F32 max_off = Max(0.0f, total - view);
     F32 t = (max_off > 0.0f) ? Clamp(0.0f, content->view_off.v[axis] / max_off, 1.0f) : 0.0f;
@@ -2575,6 +2630,8 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
     box->child_gap = 0.0f;
     box->opacity = 1.0f;
     box->text_scale = 1.0f;
+    box->font_size = ui->default_font_size ? ui->default_font_size : ui_default_font_size;
+    box->font = UI_FontAtSize(ui->font_atlas, box->font_size);
     box->text_valign = UI_VAlign_Center;
     for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
     {
@@ -2591,7 +2648,7 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
 }
 
 function void
-UI_Begin(Font *font, Rng2F32 viewport, UI_Input input, F32 dt)
+UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Input input, F32 dt)
 {
     UI_State *ui = &g_ui;
 
@@ -2606,8 +2663,9 @@ UI_Begin(Font *font, Rng2F32 viewport, UI_Input input, F32 dt)
     // into it until the next UI_Begin.
     Arena_SetPos(ui->frame_arena, 0);
 
-    ui->font = font;
-    ui_em_font = font;
+    ui_default_font_size = UI_FontSizeClamp((F32)default_font_size);
+    ui->default_font_size = ui_default_font_size;
+    ui->font_atlas = font_atlas;
     ui->viewport = viewport;
     ui->input = input;
     ui->dt = dt;
@@ -2967,7 +3025,7 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     if(box->flags & UI_BoxFlag_Slider)
     {
         F32 t = Clamp(0.0f, box->value, 1.0f);
-        F32 inset = UI_Em(0.2f);
+        F32 inset = UI_EmFromFont(box->font, 0.2f);
         Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
                                         Rng2F32Width(rect) - inset * 2.0f,
                                         Rng2F32Height(rect) - inset * 2.0f);
@@ -2975,18 +3033,18 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
                                        Rng2F32Width(inner) * t, Rng2F32Height(inner)),
                    UI_ColorOpacity(ui_accent, box->opacity));
 
-        F32 thumb_half = UI_Em(0.15f);
+        F32 thumb_half = UI_EmFromFont(box->font, 0.15f);
         F32 thumb_x = inner.p0.x + Rng2F32Width(inner) * t;
-        R_PushRect(dl, Rng2F32FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_Em(0.1f),
+        R_PushRect(dl, Rng2F32FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_EmFromFont(box->font, 0.1f),
                                        thumb_half * 2.0f,
-                                       Rng2F32Height(rect) - UI_Em(0.2f)),
+                                       Rng2F32Height(rect) - UI_EmFromFont(box->font, 0.2f)),
                    UI_ColorOpacity(V4(0.95f, 0.97f, 1.0f, 1.0f), box->opacity));
     }
 
     //- checkbox mark
     if(box->flags & UI_BoxFlag_CheckMark && box->value != 0.0f)
     {
-        F32 inset = UI_Em(0.2f);
+        F32 inset = UI_EmFromFont(box->font, 0.2f);
         Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
                                         Rng2F32Width(rect) - inset * 2.0f,
                                         Rng2F32Height(rect) - inset * 2.0f);
@@ -3010,10 +3068,10 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     {
         for(S32 i = 0; i < 3; i += 1)
         {
-            F32 bar_width = UI_Em(0.55f) - (F32)i * UI_Em(0.15f);
+            F32 bar_width = UI_EmFromFont(box->font, 0.55f) - (F32)i * UI_EmFromFont(box->font, 0.15f);
             R_PushRect(dl,
-                       Rng2F32FromXYWH(rect.p1.x - bar_width - UI_Em(0.05f),
-                                       rect.p1.y - UI_Em(0.1f) - (F32)i * UI_Em(0.15f),
+                       Rng2F32FromXYWH(rect.p1.x - bar_width - UI_EmFromFont(box->font, 0.05f),
+                                       rect.p1.y - UI_EmFromFont(box->font, 0.1f) - (F32)i * UI_EmFromFont(box->font, 0.15f),
                                        bar_width, 1.0f),
                        V4(1.0f, 1.0f, 1.0f, 0.30f * box->opacity));
         }
@@ -3040,13 +3098,13 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     //- text
     if(box->flags & UI_BoxFlag_DrawText)
     {
-        if((box->flags & UI_BoxFlag_TextInput) && g_ui.font)
+        if((box->flags & UI_BoxFlag_TextInput) && box->font)
         {
-            UI_TextBoxDraw(dl, box, rect, child_clip, g_ui.font);
+            UI_TextBoxDraw(dl, box, rect, child_clip, box->font);
         }
         else
         {
-            UI_TextLabelDraw(dl, box, rect, g_ui.font);
+            UI_TextLabelDraw(dl, box, rect, box->font);
         }
     }
 
@@ -3087,7 +3145,6 @@ UI_Shutdown(void)
     // re-initialize instead of using released memory. zero the whole state so
     // free lists and build arrays from the old arena never survive.
     Platform_MemZero(&g_ui, sizeof(g_ui));
-    ui_em_font = null;
 }
 
 //
@@ -3838,8 +3895,6 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
 
     Assertion(edit != null);
 
-    Font *font = ui->font;
-
     if(!edit->inited ||
        (edit->arena == ui->arena && edit->generation != g_ui_generation))
     {
@@ -3862,6 +3917,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
                                     key);
     box->string = Str8_BufferView(&edit->text);
 
+    Font *font = box->font;
     UI_Signal sig = UI_SignalFromBox(box);
     B8 focused = (B8)UI_KeyMatch(ui->focus_key, box->key);
     B8 multiline = (box->flags & UI_BoxFlag_TextMultiline) != 0;
@@ -4856,6 +4912,7 @@ UI_TableNav(U32 *selected, U32 row_count, U32 page_size)
 #define UI_AlignY(v)          DeferLoop((UI_PushStyle(), UI_TopStyle()->child_align[Axis2_Y] = (v)), UI_PopStyle())
 #define UI_Opacity(v)         DeferLoop((UI_PushStyle(), UI_TopStyle()->opacity = (v)), UI_PopStyle())
 #define UI_TextScale(v)       DeferLoop((UI_PushStyle(), UI_TopStyle()->text_scale = (v)), UI_PopStyle())
+#define UI_TextSize(v)        DeferLoop((UI_PushStyle(), UI_TopStyle()->font_size = UI_FontSizeClamp((F32)(v))), UI_PopStyle())
 #define UI_TextVAlignStyle(v) DeferLoop((UI_PushStyle(), UI_TopStyle()->text_valign = (v)), UI_PopStyle())
 #define UI_Flags(v)           DeferLoop((UI_PushStyle(), UI_TopStyle()->extra_flags |= (v)), UI_PopStyle())
 #define UI_TextAlignStyle(v)  DeferLoop((UI_PushStyle(), UI_TopStyle()->text_align = (v)), UI_PopStyle())

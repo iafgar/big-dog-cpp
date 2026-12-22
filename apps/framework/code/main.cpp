@@ -56,7 +56,6 @@ static const U32 APP_DEFAULT_REFERENCE_HEIGHT = 720;
 
 static const bool USE_VSYNC = true;
 static const UINT FALLBACK_FRAME_CAP = 60; // Used only when USE_VSYNC == false.
-static const F32 UI_FONT_SIZE = 22.0f;
 static const wchar_t WINDOW_CLASS_NAME[] = L"D3D11_C_API_Window";
 
 // directory of the running executable, always ending in a separator.
@@ -289,7 +288,7 @@ Time_GetMicrosecondsSince(S64 count)
 
 struct D3D11_Font
 {
-    Font data;
+    Font_Atlas data;
     ID3D11ShaderResourceView *srv;
 };
 
@@ -1022,7 +1021,7 @@ D3D11_FontUpload(Arena *arena, D3D11_Font *font)
 
     Arena_Temp temp = Arena_TempBegin(arena);
 
-    USize pixel_count = font->data.atlas_width * font->data.atlas_height;
+    USize pixel_count = font->data.width * font->data.height;
     U8 *rgba = PushArrayZero(arena, U8, pixel_count * 4);
 
     for (USize i = 0; i < pixel_count; ++i)
@@ -1034,8 +1033,8 @@ D3D11_FontUpload(Arena *arena, D3D11_Font *font)
     }
 
     D3D11_TEXTURE2D_DESC desc = {};
-    desc.Width = (UINT)font->data.atlas_width;
-    desc.Height = (UINT)font->data.atlas_height;
+    desc.Width = (UINT)font->data.width;
+    desc.Height = (UINT)font->data.height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1045,7 +1044,7 @@ D3D11_FontUpload(Arena *arena, D3D11_Font *font)
 
     D3D11_SUBRESOURCE_DATA data = {};
     data.pSysMem = rgba;
-    data.SysMemPitch = (UINT)(font->data.atlas_width * 4);
+    data.SysMemPitch = (UINT)(font->data.width * 4);
 
     ID3D11Texture2D *texture = NULL;
     HRESULT hr = ID3D11Device_CreateTexture2D(g_app.device, &desc, &data, &texture);
@@ -1851,7 +1850,7 @@ App_LoadAssets(void)
         Tele_PushScope("Font.Load");
         char font_path[MAX_PATH];
         App_Path(font_path, sizeof(font_path), "..\\assets\\fonts\\JetBrainsMono-2.304\\fonts\\ttf\\JetBrainsMono-Regular.ttf");
-        ok = TT_FontLoad(&g_app.assets, font_path, UI_FONT_SIZE, &g_font.data);
+        ok = TT_FontAtlasLoad(&g_app.assets, font_path, &g_font.data);
         Tele_PopScope();
     }
 
@@ -1873,8 +1872,8 @@ App_LoadAssets(void)
     {
         g_font_texture.srv = g_font.srv;
         g_font_texture.sampler = g_app.blit_sampler;
-        g_font_texture.width = (U32)g_font.data.atlas_width;
-        g_font_texture.height = (U32)g_font.data.atlas_height;
+        g_font_texture.width = (U32)g_font.data.width;
+        g_font_texture.height = (U32)g_font.data.height;
     }
 
     Tele_PopFunc();
@@ -1985,6 +1984,37 @@ App_BuildUI(void)
         }
         UI_Scrollbar(list, Axis2_Y);
     }
+
+    // snippets de texto a varios tamaños
+    {
+        const U32 snippet_sizes[] = {11, 16, 22};
+
+        UI_SetNextFixedPos(V2(720.0f, 48.0f));
+        UI_SetNextPrefSize(Axis2_X, UI_Px(500.0f, 1.0f));
+        UI_SetNextPad(UI_Em(0.5f));
+        UI_SetNextGap(UI_Em(0.35f));
+        UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 0.96f));
+        UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
+        UI_Box *type_panel = UI_BoxMake(UI_BoxFlag_Floating |
+                                        UI_BoxFlag_DrawBackground |
+                                        UI_BoxFlag_DrawBorder,
+                                        S("###type_scale_panel"));
+        UI_Parent(type_panel)
+        {
+            for(U32 i = 0; i < ArrayCount(snippet_sizes); i += 1)
+            {
+                UI_TextSize((F32)snippet_sizes[i])
+                {
+                    UI_Text(Str8_View_PushF(g_ui.frame_arena,
+                                            "%u · The quick brown fox jumps over\n"
+                                            "     the lazy dog. 0123456789\n"
+                                            "!@#$%^&*()_+-=[]{};:'\",.<>/?\\|~`\n"
+                                            "ÁÉÍÓÚ áéíóú ñÑ ¿¡«»©®£¥§¬°±µ¶·",
+                                            snippet_sizes[i]));
+                }
+            }
+        }
+    }
 }
 
 function void
@@ -2066,7 +2096,7 @@ App_RenderFrame(B8 live_resize)
     F32 delta_seconds = (F32)delta;
 
     Tele_PushScope("UI.Begin");
-    UI_Begin(&g_font.data,
+    UI_Begin(&g_font.data, UI_FONT_SIZE_DEFAULT,
              Rng2F32FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
              ui_input,
              Clamp(0.0f, delta_seconds, 0.1f));

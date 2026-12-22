@@ -4,8 +4,8 @@
 // uploading the atlas to the GPU lives in main.cpp.
 //
 // NOTE: Font.info holds pointers into the raw font blob, so the arena that
-// owns that blob must outlive the Font. TT_FontLoad intentionally keeps the
-// temp arena open for that reason.
+// owns that blob must outlive the Font. TT_FontAtlasLoad intentionally keeps
+// the temp arena open for that reason.
 
 #include "base.h"
 
@@ -33,11 +33,9 @@ struct Font
     Font_Glyph *glyphs;
     USize glyph_count;
 
-    U8 *bitmap;
-
     USize atlas_width, atlas_height;
 
-    F32 pixel_height;
+    F32 size;   // em size in pixels (10..26)
     F32 scale;
 
     F32 ascent;
@@ -46,6 +44,27 @@ struct Font
     F32 line_height;
 
     stbtt_fontinfo info;
+};
+
+// Every supported size is rasterized into one shared atlas. The per-size Font
+// records only carry metrics + glyph rectangles; the bitmap is uploaded once.
+#define FONT_SIZE_MIN 10u
+#define FONT_SIZE_MAX 26u
+#define FONT_SIZE_COUNT (FONT_SIZE_MAX - FONT_SIZE_MIN + 1u)
+
+#define FONT_ATLAS_WIDTH  1024u
+#define FONT_ATLAS_HEIGHT 2048u
+
+// Edge contrast on the grayscale AA coverage. Steepens transitions around
+// 0.5 while anchoring black/white coverage so stroke weight is preserved.
+// Same factor for every size: tested at 11, 16 and 22 px on dark/light.
+#define FONT_ALPHA_CONTRAST 1.3f
+
+struct Font_Atlas
+{
+    U8 *bitmap;
+    USize width, height;
+    Font fonts[FONT_SIZE_COUNT];
 };
 
 // rows at the bottom of the atlas that are kept free of glyphs and filled with
@@ -187,161 +206,193 @@ TT_FontGetGlyph(Font *font, Codepoint_Decoded codepoint)
     return null;
 }
 
+function Font *
+TT_FontAtSize(Font_Atlas *atlas, U32 size)
+{
+    if(!atlas || size < FONT_SIZE_MIN || size > FONT_SIZE_MAX)
+    {
+        return null;
+    }
+
+    return &atlas->fonts[size - FONT_SIZE_MIN];
+}
+
 function B8
-TT_FontLoad(Arena *arena, char *filepath, F32 pixel_height, Font *out_font)
+TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 {
     // Tele_PushFunc();
 
-    if(!arena || !filepath || !out_font || pixel_height < 0.0f)
+    if(!arena || !filepath || !out)
     {
         return false;
     }
 
-    *out_font = {};
+    *out = {};
 
-    Arena_Temp temp = Arena_TempBegin(arena);
+    // NOTE: the temp arena that owns the TTF blob is intentionally left open
+    // on success: Font.info points into font_file.content.
+    Arena_Temp blob_temp = Arena_TempBegin(arena);
 
     File font_file = {};
     if(!Platform_FileLoad(arena, filepath, &font_file))
     {
-        Arena_TempEnd(&temp);
+        Arena_TempEnd(&blob_temp);
         return false;
     }
 
-    if(!stbtt_InitFont(&out_font->info, font_file.content, 0))
+    stbtt_fontinfo base_info = {};
+    if(!stbtt_InitFont(&base_info, font_file.content, 0))
     {
-        Arena_TempEnd(&temp);
-        *out_font = {};
+        Arena_TempEnd(&blob_temp);
+        *out = {};
         return false;
     }
 
     USize ascii_count = 95;
     USize unicode_count = ArrayCount(font_codepoints);
     USize glyph_count = ascii_count + unicode_count;
+    USize size_count = FONT_SIZE_COUNT;
 
-    out_font->atlas_width = 1024;
-    out_font->atlas_height = 1024;
-    out_font->pixel_height = pixel_height;
-    out_font->glyph_count = glyph_count;
+    out->width = FONT_ATLAS_WIDTH;
+    out->height = FONT_ATLAS_HEIGHT;
+    out->bitmap = PushArrayZero(arena, U8, out->width * out->height);
 
-    out_font->scale = stbtt_ScaleForPixelHeight(&out_font->info, pixel_height);
-    out_font->bitmap = PushArrayZero(arena, U8, out_font->atlas_width * out_font->atlas_height);
-    out_font->glyphs = PushArrayZero(arena, Font_Glyph, glyph_count);
+    for(USize size_index = 0; size_index < size_count; size_index += 1)
+    {
+        Font *font = &out->fonts[size_index];
+        font->glyphs = PushArrayZero(arena, Font_Glyph, glyph_count);
+        font->glyph_count = glyph_count;
+        font->atlas_width = out->width;
+        font->atlas_height = out->height;
+        font->size = (F32)(FONT_SIZE_MIN + size_index);
+    }
 
-    stbtt_packedchar *ascii_glyphs = PushArrayZero(arena, stbtt_packedchar, ascii_count);
-    stbtt_packedchar *unicode_glyphs = PushArrayZero(arena, stbtt_packedchar, unicode_count);
+    // Rasterize every size in one pass so all glyphs land in the same atlas.
+    // scratch holds only the temporary pack ranges/packedchar lists.
+    Arena_Temp scratch = Arena_TempBegin(arena);
+    stbtt_packedchar *packed = PushArrayZero(arena, stbtt_packedchar, size_count * glyph_count);
+    stbtt_pack_range *ranges = PushArrayZero(arena, stbtt_pack_range, size_count * 2);
+
+    USize range_count = 0;
+    for(USize size_index = 0; size_index < size_count; size_index += 1)
+    {
+        // negative font_size selects ScaleForMappingEmToPixels: the size is the
+        // em height in pixels, matching CSS font-size semantics.
+        F32 font_size = -(F32)(FONT_SIZE_MIN + size_index);
+        stbtt_packedchar *chars = packed + size_index * glyph_count;
+
+        stbtt_pack_range *ascii_range = &ranges[range_count++];
+        ascii_range->font_size = font_size;
+        ascii_range->first_unicode_codepoint_in_range = 32;
+        ascii_range->num_chars = (S32)ascii_count;
+        ascii_range->chardata_for_range = chars;
+
+        stbtt_pack_range *unicode_range = &ranges[range_count++];
+        unicode_range->font_size = font_size;
+        unicode_range->array_of_unicode_codepoints = (S32 *)font_codepoints;
+        unicode_range->num_chars = (S32)unicode_count;
+        unicode_range->chardata_for_range = chars + ascii_count;
+    }
 
     stbtt_pack_context pack = {};
-
-    // keep the bottom rows glyph-free: they become a solid white block used to
-    // draw solid-geometry through the textured pipeline.
-    if(!stbtt_PackBegin(
+    B8 pack_ok = false;
+    if(stbtt_PackBegin(
         &pack,
-        out_font->bitmap,
-        (S32)out_font->atlas_width,
-        (S32)(out_font->atlas_height - FONT_ATLAS_WHITE_ROWS),
+        out->bitmap,
+        (S32)out->width,
+        (S32)(out->height - FONT_ATLAS_WHITE_ROWS),
         0,
         1,
         null))
     {
-        Arena_TempEnd(&temp);
-        *out_font = {};
-        return false;
+        stbtt_PackSetOversampling(&pack, 1, 1);
+        pack_ok = (B8)stbtt_PackFontRanges(&pack, font_file.content, 0, ranges, (S32)range_count);
+        stbtt_PackEnd(&pack);
     }
 
-    stbtt_PackSetOversampling(&pack, 1, 1);
-
-    stbtt_pack_range ascii_range = {};
-    ascii_range.font_size = pixel_height;
-    ascii_range.first_unicode_codepoint_in_range = 32;
-    ascii_range.num_chars = (S32)ascii_count;
-    ascii_range.chardata_for_range = ascii_glyphs;
-
-    B8 ascii_ok = (B8)stbtt_PackFontRanges(
-        &pack,
-        font_file.content,
-        0,
-        &ascii_range,
-        1
-    );
-
-    stbtt_pack_range unicode_range = {};
-    unicode_range.font_size = pixel_height;
-    unicode_range.array_of_unicode_codepoints = (S32 *)font_codepoints;
-    unicode_range.num_chars = (S32)unicode_count;
-    unicode_range.chardata_for_range = unicode_glyphs;
-
-    B8 unicode_ok = (B8)stbtt_PackFontRanges(
-        &pack,
-        font_file.content,
-        0,
-        &unicode_range,
-        1
-    );
-
-    stbtt_PackEnd(&pack);
-
-    if(!ascii_ok || !unicode_ok)
+    if(!pack_ok)
     {
-        Arena_TempEnd(&temp);
-        *out_font = {};
+        Arena_TempEnd(&scratch);
+        Arena_TempEnd(&blob_temp);
+        *out = {};
         return false;
     }
 
-    // the white block
+    // sharpen the AA coverage before upload. The solid white block below is
+    // painted after this, so it stays at 255.
+    {
+        U8 coverage_lut[256];
+        for(U32 i = 0; i < 256; i += 1)
+        {
+            F32 x = (F32)i / 255.0f;
+            x = Clamp(0.0f, 0.5f + (x - 0.5f) * FONT_ALPHA_CONTRAST, 1.0f);
+            coverage_lut[i] = (U8)Floor(x * 255.0f + 0.5f);
+        }
+
+        USize pack_pixels = out->width * (out->height - FONT_ATLAS_WHITE_ROWS);
+        for(USize i = 0; i < pack_pixels; i += 1)
+        {
+            out->bitmap[i] = coverage_lut[out->bitmap[i]];
+        }
+    }
+
+    // the white block at the bottom
     Platform_MemSet(
-        out_font->bitmap + out_font->atlas_width * (out_font->atlas_height - FONT_ATLAS_WHITE_ROWS),
+        out->bitmap + out->width * (out->height - FONT_ATLAS_WHITE_ROWS),
         0xFF,
-        out_font->atlas_width * FONT_ATLAS_WHITE_ROWS);
+        out->width * FONT_ATLAS_WHITE_ROWS);
 
-    // copy packed glyphs
-    for(USize i = 0; i < ascii_count; ++i)
+    // font vertical metrics (in font units) are shared by every size
+    S32 ascent_units, descent_units, line_gap_units;
+    stbtt_GetFontVMetrics(&base_info, &ascent_units, &descent_units, &line_gap_units);
+
+    for(USize size_index = 0; size_index < size_count; size_index += 1)
     {
-        out_font->glyphs[i].codepoint = (Codepoint_Decoded)(32 + i);
-        out_font->glyphs[i].packed = ascii_glyphs[i];
+        Font *font = &out->fonts[size_index];
+        font->info = base_info;
+        font->scale = stbtt_ScaleForMappingEmToPixels(&font->info, font->size);
+
+        // Integer metrics keep baselines and advances on the pixel grid. That
+        // is what makes 1x1 rasterization render crisp at every baked size.
+        font->ascent = Floor((F32)ascent_units * font->scale + 0.5f);
+        font->descent = -Floor((F32)(-descent_units) * font->scale + 0.5f);
+        F32 line_gap_px = (F32)line_gap_units * font->scale;
+        font->line_gap = line_gap_px >= 0.0f ? Floor(line_gap_px + 0.5f) : -Floor(-line_gap_px + 0.5f);
+        font->line_height = font->ascent - font->descent + font->line_gap;
+
+        stbtt_packedchar *chars = packed + size_index * glyph_count;
+
+        for(USize i = 0; i < ascii_count; i += 1)
+        {
+            font->glyphs[i].codepoint = (Codepoint_Decoded)(32 + i);
+            font->glyphs[i].packed = chars[i];
+        }
+
+        for(USize i = 0; i < unicode_count; i += 1)
+        {
+            USize index = ascii_count + i;
+            font->glyphs[index].codepoint = font_codepoints[i];
+            font->glyphs[index].packed = chars[index];
+        }
+
+        for(USize i = 0; i < glyph_count; i += 1)
+        {
+            Font_Glyph *glyph = &font->glyphs[i];
+
+            stbtt_GetCodepointHMetrics(
+                &font->info,
+                (S32)glyph->codepoint,
+                &glyph->advance_width,
+                &glyph->left_side_bearing);
+
+            glyph->advance = Floor((F32)glyph->advance_width * font->scale + 0.5f);
+            glyph->left_bearing = (F32)glyph->left_side_bearing * font->scale;
+        }
     }
 
-    for(USize i = 0; i < unicode_count; ++i)
-    {
-        USize index = ascii_count + i;
+    Arena_TempEnd(&scratch);
 
-        out_font->glyphs[index].codepoint = font_codepoints[i];
-        out_font->glyphs[index].packed = unicode_glyphs[i];
-    }
-
-    // font vertical metrics
-    S32 ascent, descent, line_gap;
-    stbtt_GetFontVMetrics(
-        &out_font->info,
-        &ascent,
-        &descent,
-        &line_gap
-    );
-
-    out_font->ascent = ascent * out_font->scale;
-    out_font->descent = descent * out_font->scale;
-    out_font->line_gap = line_gap * out_font->scale;
-
-    out_font->line_height = out_font->ascent - out_font->descent + out_font->line_gap;
-
-    // individual glyphs metrics
-    for(USize i = 0; i < glyph_count; ++i)
-    {
-        Font_Glyph *glyph = &out_font->glyphs[i];
-
-        stbtt_GetCodepointHMetrics(
-            &out_font->info,
-            (S32)glyph->codepoint,
-            &glyph->advance_width,
-            &glyph->left_side_bearing
-        );
-
-        glyph->advance = glyph->advance_width * out_font->scale;
-        glyph->left_bearing = glyph->left_side_bearing * out_font->scale;
-    }
-
-    // NOTE: the temp arena is intentionally NOT closed. Font.info points into
-    // font_file.content, which lives in this arena.
+    // NOTE: blob_temp is intentionally NOT closed here (see top of function).
 
     // Tele_PopFunc();
     return true;
@@ -361,7 +412,10 @@ TT_FontGetKerning(Font *font, U32 left, U32 right)
         (S32)right
     );
 
-    return kern * font->scale;
+    // keep advances on the pixel grid; JetBrains Mono has no kerning anyway,
+    // and any future proportional face gets rounded pair adjustments.
+    F32 kern_px = (F32)kern * font->scale;
+    return kern_px < 0.0f ? -Floor(-kern_px + 0.5f) : Floor(kern_px + 0.5f);
 }
 
 function F32
