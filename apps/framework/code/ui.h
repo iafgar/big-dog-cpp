@@ -4772,6 +4772,7 @@ typedef struct UI_CanvasState
     UI_Background background;
     UI_CanvasDrawFn *draw;
     void *draw_user;
+    Vec2F32 viewport_size;
 
     // pointer gesture state (click vs pan)
     B8 press_pending;
@@ -4779,7 +4780,20 @@ typedef struct UI_CanvasState
     Vec2F32 press_mouse;
     Vec2F32 press_view_origin;
     F32 press_zoom;
+
+    // scrollbar drag
+    B8 scroll_dragging;
+    Axis2 scroll_drag_axis;
+    F32 scroll_grab;
 } UI_CanvasState;
+
+#define UI_CANVAS_ZOOM_MIN       0.25f
+#define UI_CANVAS_ZOOM_MAX       8.0f
+#define UI_CANVAS_ZOOM_STEP      1.25f
+#define UI_CANVAS_WHEEL_STEP     1.1f
+#define UI_CANVAS_PAN_THRESHOLD  4.0f
+#define UI_CANVAS_SCROLLBAR_SIZE 10.0f
+#define UI_CANVAS_SCROLLBAR_MIN_THUMB 24.0f
 
 typedef struct UI_CanvasOpt
 {
@@ -4797,6 +4811,301 @@ typedef struct UI_CanvasInput
     Vec2F32 mouse_screen;
     Vec2F32 mouse_world;
 } UI_CanvasInput;
+
+function void
+UI_CanvasZoomLimits(Rng2F32 viewport, Rng2F32 world_bounds, F32 *out_min, F32 *out_max)
+{
+    F32 view_w = Rng2F32Width(viewport);
+    F32 view_h = Rng2F32Height(viewport);
+    F32 world_w = Rng2F32Width(world_bounds);
+    F32 world_h = Rng2F32Height(world_bounds);
+
+    F32 fit = 1.0f;
+    if(view_w > 0.0f && view_h > 0.0f && world_w > 0.0f && world_h > 0.0f)
+    {
+        fit = Min(view_w / world_w, view_h / world_h);
+        if(fit <= 0.0001f) fit = 1.0f;
+    }
+
+    // always allow the initial fit even for worlds larger or smaller than the
+    // nominal range.
+    if(out_min) *out_min = Min(UI_CANVAS_ZOOM_MIN, fit);
+    if(out_max) *out_max = Max(UI_CANVAS_ZOOM_MAX, fit);
+}
+
+// clamps zoom and pan: when the scaled content fits on an axis it is centered,
+// otherwise the viewport cannot leave the world bounds.
+function void
+UI_CanvasClampView(UI_CanvasState *state, Rng2F32 viewport)
+{
+    F32 view_w = Rng2F32Width(viewport);
+    F32 view_h = Rng2F32Height(viewport);
+    F32 world_w = Rng2F32Width(state->world_bounds);
+    F32 world_h = Rng2F32Height(state->world_bounds);
+
+    if(view_w <= 0.0f || view_h <= 0.0f || world_w <= 0.0f || world_h <= 0.0f)
+    {
+        return;
+    }
+
+    F32 min_zoom = 1.0f, max_zoom = 1.0f;
+    UI_CanvasZoomLimits(viewport, state->world_bounds, &min_zoom, &max_zoom);
+    state->zoom = Clamp(min_zoom, state->zoom, max_zoom);
+
+    F32 visible_w = view_w / state->zoom;
+    F32 visible_h = view_h / state->zoom;
+
+    if(world_w <= visible_w)
+    {
+        state->view_origin.x = state->world_bounds.p0.x + (world_w - visible_w) * 0.5f;
+    }
+    else
+    {
+        F32 max_x = state->world_bounds.p1.x - visible_w;
+        state->view_origin.x = Clamp(state->world_bounds.p0.x, state->view_origin.x, max_x);
+    }
+
+    if(world_h <= visible_h)
+    {
+        state->view_origin.y = state->world_bounds.p0.y + (world_h - visible_h) * 0.5f;
+    }
+    else
+    {
+        F32 max_y = state->world_bounds.p1.y - visible_h;
+        state->view_origin.y = Clamp(state->world_bounds.p0.y, state->view_origin.y, max_y);
+    }
+}
+
+// zooms keeping the world point under anchor_screen fixed on screen, then
+// clamps. buttons use the viewport center, the wheel uses the mouse position.
+function void
+UI_CanvasZoomAt(UI_CanvasState *state, Rng2F32 viewport, Vec2F32 anchor_screen, F32 factor)
+{
+    if(factor <= 0.0f)
+    {
+        return;
+    }
+
+    F32 min_zoom = 1.0f, max_zoom = 1.0f;
+    UI_CanvasZoomLimits(viewport, state->world_bounds, &min_zoom, &max_zoom);
+    F32 new_zoom = Clamp(min_zoom, state->zoom * factor, max_zoom);
+    if(Abs(new_zoom - state->zoom) < 0.00001f)
+    {
+        return;
+    }
+
+    UI_CanvasView before = UI_CanvasViewMake(viewport, state->world_bounds,
+                                             state->view_origin, state->zoom);
+    Vec2F32 anchor_world = UI_CanvasScreenToWorld(before, anchor_screen);
+
+    state->zoom = new_zoom;
+    state->view_origin = V2(anchor_world.x - (anchor_screen.x - viewport.p0.x) / new_zoom,
+                            anchor_world.y - (anchor_screen.y - viewport.p0.y) / new_zoom);
+
+    UI_CanvasClampView(state, viewport);
+}
+
+typedef struct UI_CanvasScrollInfo
+{
+    B8 needed;
+    Rng2F32 inner;
+    F32 thumb_len;
+    F32 travel;
+    F32 min_origin;
+    F32 max_origin;
+} UI_CanvasScrollInfo;
+
+function UI_CanvasScrollInfo
+UI_CanvasScrollInfoMake(UI_CanvasState *state, Rng2F32 track, Axis2 axis)
+{
+    UI_CanvasScrollInfo info = {};
+
+    F32 view_w = state->viewport_size.x;
+    F32 view_h = state->viewport_size.y;
+    F32 world_w = Rng2F32Width(state->world_bounds);
+    F32 world_h = Rng2F32Height(state->world_bounds);
+    F32 zoom = state->zoom > 0.0001f ? state->zoom : 1.0f;
+
+    F32 content = (axis == Axis2_X ? world_w : world_h) * zoom;
+    F32 view = axis == Axis2_X ? view_w : view_h;
+
+    info.inner = Rng2F32Make(V2(track.p0.x + 1.0f, track.p0.y + 1.0f),
+                             V2(track.p1.x - 1.0f, track.p1.y - 1.0f));
+    if(Rng2F32IsEmpty(info.inner) || content <= view + 0.001f)
+    {
+        return info;
+    }
+
+    info.needed = true;
+
+    F32 track_len = axis == Axis2_X ? Rng2F32Width(info.inner) : Rng2F32Height(info.inner);
+    info.thumb_len = Clamp(UI_CANVAS_SCROLLBAR_MIN_THUMB, track_len * (view / content), track_len);
+    info.travel = Max(0.0f, track_len - info.thumb_len);
+
+    info.min_origin = axis == Axis2_X ? state->world_bounds.p0.x : state->world_bounds.p0.y;
+    info.max_origin = (axis == Axis2_X ? state->world_bounds.p1.x : state->world_bounds.p1.y) - view / zoom;
+    return info;
+}
+
+function Rng2F32
+UI_CanvasScrollThumbRect(UI_CanvasState *state, Rng2F32 track, Axis2 axis, B8 *out_needed)
+{
+    UI_CanvasScrollInfo info = UI_CanvasScrollInfoMake(state, track, axis);
+    if(out_needed) *out_needed = info.needed;
+    if(!info.needed)
+    {
+        return Rng2F32Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
+    }
+
+    F32 origin = axis == Axis2_X ? state->view_origin.x : state->view_origin.y;
+    F32 range = info.max_origin - info.min_origin;
+    F32 t = range > 0.0001f ? (origin - info.min_origin) / range : 0.0f;
+    t = Clamp(0.0f, t, 1.0f);
+
+    if(axis == Axis2_X)
+    {
+        F32 start = info.inner.p0.x + t * info.travel;
+        return Rng2F32FromXYWH(start, info.inner.p0.y, info.thumb_len, Rng2F32Height(info.inner));
+    }
+
+    F32 start = info.inner.p0.y + t * info.travel;
+    return Rng2F32FromXYWH(info.inner.p0.x, start, Rng2F32Width(info.inner), info.thumb_len);
+}
+
+function void
+UI_CanvasScrollSetFromMouse(UI_CanvasState *state, Rng2F32 viewport, Rng2F32 track,
+                            Axis2 axis, F32 mouse_axis, F32 grab)
+{
+    UI_CanvasScrollInfo info = UI_CanvasScrollInfoMake(state, track, axis);
+    if(!info.needed)
+    {
+        return;
+    }
+
+    F32 start_min = axis == Axis2_X ? info.inner.p0.x : info.inner.p0.y;
+    F32 start = Clamp(start_min, mouse_axis - grab, start_min + info.travel);
+    F32 t = info.travel > 0.0001f ? (start - start_min) / info.travel : 0.0f;
+    F32 origin = info.min_origin + t * (info.max_origin - info.min_origin);
+
+    if(axis == Axis2_X)
+    {
+        state->view_origin.x = origin;
+    }
+    else
+    {
+        state->view_origin.y = origin;
+    }
+
+    UI_CanvasClampView(state, viewport);
+}
+
+function void
+UI_CanvasDrawScroll(R_DrawList *dl, Rng2F32 rect, UI_CanvasState *state, Axis2 axis)
+{
+    R_PushRect(dl, rect, V4(0.02f, 0.025f, 0.035f, 0.60f));
+
+    B8 needed = false;
+    Rng2F32 thumb = UI_CanvasScrollThumbRect(state, rect, axis, &needed);
+    if(needed)
+    {
+        R_PushRect(dl, thumb, V4(0.55f, 0.60f, 0.70f, 0.95f));
+    }
+}
+
+function void
+UI_CanvasDrawScrollX(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+    UI_CanvasDrawScroll(dl, rect, (UI_CanvasState *)user, Axis2_X);
+}
+
+function void
+UI_CanvasDrawScrollY(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *user)
+{
+    (void)box;
+    (void)clip;
+    UI_CanvasDrawScroll(dl, rect, (UI_CanvasState *)user, Axis2_Y);
+}
+
+function void
+UI_CanvasScrollbar(UI_Key key, UI_CanvasState *state, Axis2 axis,
+                   Rng2F32 viewport, F32 view_w, F32 view_h)
+{
+    F32 thickness = UI_CANVAS_SCROLLBAR_SIZE;
+
+    UI_Attach attach = {};
+    attach.self = axis == Axis2_X ? UI_Anchor_BottomLeft : UI_Anchor_TopRight;
+    attach.parent = axis == Axis2_X ? UI_Anchor_BottomLeft : UI_Anchor_TopRight;
+    attach.offset = V2(0.0f, 0.0f);
+    attach.to_viewport = false;
+
+    UI_SetNextFlags(UI_BoxFlag_Floating | UI_BoxFlag_Clip);
+    UI_SetNextAttach(attach);
+    UI_SetNextPad(0.0f);
+
+    if(axis == Axis2_X)
+    {
+        UI_SetNextPrefSize(Axis2_X, UI_Px(Max(1.0f, view_w - thickness), 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px(thickness, 1.0f));
+    }
+    else
+    {
+        UI_SetNextPrefSize(Axis2_X, UI_Px(thickness, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Px(Max(1.0f, view_h - thickness), 1.0f));
+    }
+
+    UI_Box *bar = UI_BoxMakeFromKey(UI_BoxFlag_Clickable | UI_BoxFlag_Clip, key);
+    bar->custom_draw = axis == Axis2_X ? UI_CanvasDrawScrollX : UI_CanvasDrawScrollY;
+    bar->custom_draw_user = state;
+
+    UI_Signal sig = UI_SignalFromBox(bar);
+    B32 press_now = ui_pressed(sig) && g_ui.input.left_pressed && bar->hovered;
+
+    UI_CanvasScrollInfo info = UI_CanvasScrollInfoMake(state, bar->rect, axis);
+    if(!info.needed)
+    {
+        if(state->scroll_dragging && state->scroll_drag_axis == axis)
+        {
+            state->scroll_dragging = false;
+        }
+        return;
+    }
+
+    F32 mouse_axis = axis == Axis2_X ? g_ui.input.mouse.x : g_ui.input.mouse.y;
+
+    if(press_now)
+    {
+        Rng2F32 thumb = UI_CanvasScrollThumbRect(state, bar->rect, axis, null);
+        F32 thumb_start = axis == Axis2_X ? thumb.p0.x : thumb.p0.y;
+        F32 thumb_end = axis == Axis2_X ? thumb.p1.x : thumb.p1.y;
+
+        if(mouse_axis >= thumb_start && mouse_axis < thumb_end)
+        {
+            state->scroll_grab = mouse_axis - thumb_start;
+        }
+        else
+        {
+            state->scroll_grab = info.thumb_len * 0.5f;
+        }
+
+        state->scroll_dragging = true;
+        state->scroll_drag_axis = axis;
+    }
+
+    if(state->scroll_dragging && state->scroll_drag_axis == axis &&
+       (ui_active(sig) || press_now) && g_ui.input.left_down)
+    {
+        UI_CanvasScrollSetFromMouse(state, viewport, bar->rect, axis,
+                                    mouse_axis, state->scroll_grab);
+    }
+
+    if((g_ui.input.left_released || !g_ui.input.left_down) &&
+       state->scroll_dragging && state->scroll_drag_axis == axis)
+    {
+        state->scroll_dragging = false;
+    }
+}
 
 // internal custom draw: paints the canvas background in world space, then
 // delegates content to user code.
@@ -4860,7 +5169,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
     UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
     UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
     UI_SetNextPad(0.0f);
-    UI_Box *root = UI_BoxMakeFromKey(0, key);
+    UI_Box *root = UI_BoxMakeFromKey(UI_BoxFlag_Clip, key);
     UI_PushParent(root);
     {
         UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
@@ -4873,38 +5182,39 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         viewport->custom_draw = UI_CanvasDrawInternal;
         viewport->custom_draw_user = state;
 
+        F32 view_w = Rng2F32Width(viewport->rect);
+        F32 view_h = Rng2F32Height(viewport->rect);
+        F32 world_w = Rng2F32Width(opt.world_bounds);
+        F32 world_h = Rng2F32Height(opt.world_bounds);
+
         // fit once the previous layout gives us a real viewport rect.
-        if(!state->inited)
+        if(!state->inited && view_w > 0.0f && view_h > 0.0f &&
+           world_w > 0.0f && world_h > 0.0f)
         {
-            F32 view_w = Rng2F32Width(viewport->rect);
-            F32 view_h = Rng2F32Height(viewport->rect);
-            F32 world_w = Rng2F32Width(opt.world_bounds);
-            F32 world_h = Rng2F32Height(opt.world_bounds);
-
-            if(view_w > 0.0f && view_h > 0.0f && world_w > 0.0f && world_h > 0.0f)
+            if(opt.fit_on_init)
             {
-                if(opt.fit_on_init)
-                {
-                    F32 fit = Min(view_w / world_w, view_h / world_h);
-                    state->zoom = fit > 0.0001f ? fit : 1.0f;
+                F32 fit = Min(view_w / world_w, view_h / world_h);
+                state->zoom = fit > 0.0001f ? fit : 1.0f;
 
-                    Vec2F32 world_center = Rng2F32Center(opt.world_bounds);
-                    state->view_origin = V2(world_center.x - (view_w * 0.5f) / state->zoom,
-                                            world_center.y - (view_h * 0.5f) / state->zoom);
-                }
-                else
-                {
-                    state->zoom = 1.0f;
-                    state->view_origin = opt.world_bounds.p0;
-                }
-                state->inited = true;
+                Vec2F32 world_center = Rng2F32Center(opt.world_bounds);
+                state->view_origin = V2(world_center.x - (view_w * 0.5f) / state->zoom,
+                                        world_center.y - (view_h * 0.5f) / state->zoom);
             }
+            else
+            {
+                state->zoom = 1.0f;
+                state->view_origin = opt.world_bounds.p0;
+            }
+            state->inited = true;
+        }
+
+        state->viewport_size = V2(view_w, view_h);
+        if(state->inited)
+        {
+            UI_CanvasClampView(state, viewport->rect);
         }
 
         UI_Signal sig = UI_SignalFromBox(viewport);
-        UI_CanvasView view = UI_CanvasViewMake(viewport->rect, opt.world_bounds,
-                                               state->view_origin, state->zoom);
-
         B32 press_now = ui_pressed(sig) && g_ui.input.left_pressed && viewport->hovered;
         B32 clicked = false;
 
@@ -4912,6 +5222,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         {
             state->press_pending = false;
             state->panning = false;
+            state->scroll_dragging = false;
         }
 
         if(press_now)
@@ -4926,7 +5237,8 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         if(state->press_pending && g_ui.input.left_down && !press_now)
         {
             Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
-            if(Abs(delta.x) > 4.0f || Abs(delta.y) > 4.0f)
+            if(Abs(delta.x) > UI_CANVAS_PAN_THRESHOLD ||
+               Abs(delta.y) > UI_CANVAS_PAN_THRESHOLD)
             {
                 state->press_pending = false;
                 state->panning = true;
@@ -4939,6 +5251,10 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
             Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
             state->view_origin = V2(state->press_view_origin.x - delta.x / zoom,
                                     state->press_view_origin.y - delta.y / zoom);
+            if(state->inited)
+            {
+                UI_CanvasClampView(state, viewport->rect);
+            }
         }
 
         if(g_ui.input.left_released)
@@ -4957,8 +5273,117 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
             state->panning = false;
         }
 
-        view = UI_CanvasViewMake(viewport->rect, opt.world_bounds,
-                                 state->view_origin, state->zoom);
+        //- wheel zoom around the cursor
+        if(state->inited && viewport->hovered && !state->panning && g_ui.input.wheel != 0)
+        {
+            S32 wheel = g_ui.input.wheel;
+            if(wheel > 12) wheel = 12;
+            if(wheel < -12) wheel = -12;
+
+            F32 factor = 1.0f;
+            if(wheel > 0)
+            {
+                for(S32 i = 0; i < wheel; i += 1) factor *= UI_CANVAS_WHEEL_STEP;
+            }
+            else
+            {
+                for(S32 i = 0; i < -wheel; i += 1) factor /= UI_CANVAS_WHEEL_STEP;
+            }
+
+            UI_CanvasZoomAt(state, viewport->rect, g_ui.input.mouse, factor);
+        }
+
+        //- zoom overlay: - / + around the viewport center
+        if(state->inited && view_w > 0.0f && view_h > 0.0f)
+        {
+            UI_Attach attach = {};
+            attach.self = UI_Anchor_TopRight;
+            attach.parent = UI_Anchor_TopRight;
+            attach.offset = V2(-UI_Em(0.6f), UI_Em(0.6f));
+            attach.to_viewport = false;
+
+            UI_SetNextFlags(UI_BoxFlag_Floating |
+                            UI_BoxFlag_DrawBackground |
+                            UI_BoxFlag_DrawBorder);
+            UI_SetNextAttach(attach);
+            UI_SetNextPad(UI_Em(0.25f));
+            UI_SetNextGap(UI_Em(0.25f));
+            UI_SetNextBg(V4(0.045f, 0.055f, 0.075f, 0.88f));
+            UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 0.90f));
+
+            UI_Box *controls = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###zoom_controls"));
+            UI_PushParent(controls);
+            {
+                UI_Signal minus_sig = UI_Button(S("-"));
+                UI_Signal plus_sig = UI_Button(S("+"));
+
+                B8 zoomed = false;
+                Vec2F32 view_center = Rng2F32Center(viewport->rect);
+                if(ui_clicked(minus_sig))
+                {
+                    UI_CanvasZoomAt(state, viewport->rect, view_center,
+                                    1.0f / UI_CANVAS_ZOOM_STEP);
+                    zoomed = true;
+                }
+                if(ui_clicked(plus_sig))
+                {
+                    UI_CanvasZoomAt(state, viewport->rect, view_center,
+                                    UI_CANVAS_ZOOM_STEP);
+                    zoomed = true;
+                }
+
+                // zoom buttons must not steal keyboard focus from the canvas
+                if(zoomed)
+                {
+                    g_ui.focus_key = viewport->key;
+                }
+
+                UI_SetNextPrefSize(Axis2_X, UI_EmSize(4.0f, 0.0f));
+                UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 0.0f));
+                UI_SetNextPad(0.0f);
+                UI_BoxMake(UI_BoxFlag_DrawText | UI_BoxFlag_TextCenter,
+                           Str8_View_PushF(g_ui.frame_arena, "%d%%",
+                                           (S32)(state->zoom * 100.0f + 0.5f)));
+            }
+            UI_PopParent();
+        }
+
+        //- overlay scrollbars (only for axes whose scaled content overflows)
+        if(state->inited && view_w > 0.0f && view_h > 0.0f)
+        {
+            F32 content_w = world_w * state->zoom;
+            F32 content_h = world_h * state->zoom;
+            B8 need_x = content_w > view_w + 0.001f;
+            B8 need_y = content_h > view_h + 0.001f;
+
+            if(need_x)
+            {
+                UI_CanvasScrollbar(UI_KeyFromString(root->key, S("###scroll_x")),
+                                   state, Axis2_X, viewport->rect, view_w, view_h);
+            }
+            else if(state->scroll_dragging && state->scroll_drag_axis == Axis2_X)
+            {
+                state->scroll_dragging = false;
+            }
+
+            if(need_y)
+            {
+                UI_CanvasScrollbar(UI_KeyFromString(root->key, S("###scroll_y")),
+                                   state, Axis2_Y, viewport->rect, view_w, view_h);
+            }
+            else if(state->scroll_dragging && state->scroll_drag_axis == Axis2_Y)
+            {
+                state->scroll_dragging = false;
+            }
+        }
+
+        if(state->inited)
+        {
+            UI_CanvasClampView(state, viewport->rect);
+        }
+
+        UI_CanvasView view = UI_CanvasViewMake(viewport->rect, opt.world_bounds,
+                                               state->view_origin, state->zoom);
 
         result.hovered = (B8)viewport->hovered;
         result.focused = (B8)UI_KeyMatch(viewport->key, g_ui.focus_key);

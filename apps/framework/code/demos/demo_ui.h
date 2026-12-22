@@ -197,6 +197,7 @@ DemoUI_Build(void)
 
             UI_Checkbox(&g_demo_show_legacy, S("Panel de widgets"));
             UI_Text(S("Arrastra: mover el canvas."));
+            UI_Text(S("Rueda o botones: zoom."));
             UI_Text(S("Clic: marcar un punto."));
 
             if(g_demo_canvas_has_click)
