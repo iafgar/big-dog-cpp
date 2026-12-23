@@ -139,6 +139,7 @@ typedef U64 USize;
 typedef U64 UIntPtr;
 
 typedef U32 Codepoint;
+typedef Codepoint UTF8Decoded;
 
 static_assert(sizeof(S8) == 1, "S8 size must be 1.");
 static_assert(sizeof(S16) == 2, "S16 size must be 2.");
@@ -3064,4 +3065,3 @@ BumpArray_Demo()
     Arena_Release(&arena);
 }
 #endif
-
