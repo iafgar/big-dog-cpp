@@ -62,11 +62,11 @@ respuesta.
 
 ```
 app / game
-    ui
-    render2d
+    ui          -> apps/big-dog/docs/UI.md
+    render2d    -> apps/big-dog/docs/RENDERER.md
 gfx        (backend gráfico)
 platform   (os, ventana, input, tiempo, archivos, clipboard)
-base       (tipos, math, arena, strings, arrays)
+base       (tipos, math, arena, strings, arrays) -> apps/big-dog/docs/BASE.md
 ```
 
 Reglas:
@@ -132,6 +132,8 @@ El framework debe poder ejecutarse y verificarse sin un humano delante:
   - Device lost/reset se clasifica aparte de un fallo de creación.
 - Assertions con comportamiento definido por modo: diálogo, consola o log.
 - Telemetría por scopes (inclusivo/auto, QPC + TSC, EMA, percentiles).
+  **Nota:** `telemetry.h` es una implementación temporal (scopes `Tele_*`, métricas de
+  frame, captura CSV) y en breve se va a reemplazar; no es una API estable.
 - Log a archivo cuando no hay consola; salida UTF-8 y diálogo wide en el borde.
 - Un fallo de recurso (HRESULT, Map, CreateTexture) se propaga o se registra; nunca
   se ignora en silencio.
@@ -219,3 +221,16 @@ El framework debe poder ejecutarse y verificarse sin un humano delante:
 - En D3D11, los setups con varios HRESULT (swap chain, targets, pipelines de
   shaders, render states) se benefician de este patrón; los sub-pipelines pueden
   extraerse a helpers cohesivos con su propio cleanup.
+
+## 18. Documentación
+
+Documentación detallada de los módulos del framework (en `apps/big-dog/docs/`):
+
+- [`apps/big-dog/docs/UI.md`](apps/big-dog/docs/UI.md) — sistema de UI immediate-mode:
+  ciclo de frame, cache por key, layout, interacción, scroll, dibujo y widgets.
+- [`apps/big-dog/docs/BASE.md`](apps/big-dog/docs/BASE.md) — capa base: tipos,
+  matemáticas, hashing, memoria/arenas, strings, errores/logging, archivos y arrays.
+- [`apps/big-dog/docs/RENDERER.md`](apps/big-dog/docs/RENDERER.md) — renderer 2D batched
+  (`R_DrawList`), primitivas, fuentes/atlas y backend D3D11.
+
+`telemetry.h` es temporal y se reemplazará en breve (ver §10).
