@@ -32,20 +32,20 @@
 #define APP_AUTO_SCREENSHOT_SECONDS 3.0
 #endif
 
-#include "base.h"
-#include "telemetry.h"
+#include "big-dog-fw\base.h"
+#include "big-dog-fw\telemetry.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
-#include "deps\\stb\\stb_truetype.h"
+#include "big-dog-fw\\deps\\stb\\stb_truetype.h"
 #define STB_IMAGE_IMPLEMENTATION
-#include "deps\\stb\\stb_image.h"
+#include "big-dog-fw\\deps\\stb\\stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "deps\\stb\\stb_image_write.h"
+#include "big-dog-fw\\deps\\stb\\stb_image_write.h"
 
-#include "font.h"
-#include "render2d.h"
-#include "ui.h"
-#include "icons.h"
+#include "big-dog-fw\font.h"
+#include "big-dog-fw\render2d.h"
+#include "big-dog-fw\ui.h"
+#include "big-dog-fw\icons.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -1678,7 +1678,7 @@ Icon_Init(Arena *arena, ErrorStatus *err)
     return ok;
 }
 
-#include "demos\\demo_ui.h"
+#include "big-dog-fw\\demos\\demo_ui.h"
 
 //
 // UI DRAWING
