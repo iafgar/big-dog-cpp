@@ -19,11 +19,18 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 
 // development scaffolding
+#ifndef APP_CONSOLE
 #define APP_CONSOLE 1
+#endif
+#ifndef APP_AUTO_SCREENSHOT
 #define APP_AUTO_SCREENSHOT 0
+#endif
+#ifndef APP_AUTO_SCREENSHOT_SECONDS
 #define APP_AUTO_SCREENSHOT_SECONDS 3.0
+#endif
 
 #include "base.h"
 #include "telemetry.h"
@@ -64,18 +71,36 @@ global_var char g_exe_dir[MAX_PATH];
 function void
 App_ResolveExeDir(void)
 {
-    DWORD len = GetModuleFileNameA(NULL, g_exe_dir, (DWORD)sizeof(g_exe_dir));
-    if(len == 0 || len >= sizeof(g_exe_dir))
+    WCHAR wide_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, wide_path, (DWORD)ArrayCount(wide_path));
+    if(len == 0 || len >= ArrayCount(wide_path))
     {
         g_exe_dir[0] = '\0';
         return;
     }
 
-    while(len > 0 && g_exe_dir[len - 1] != '\\' && g_exe_dir[len - 1] != '/')
+    g_exe_dir[0] = '\0';
+
+    Arena temp = Arena_Alloc(Kibibyte(64), 8);
+    String16 src = {(U16 *)wide_path, (USize)len};
+    String8 utf8 = {};
+    if(String8_FromUTF16(&temp, src, &utf8))
     {
-        len -= 1;
+        USize copy_len = utf8.len;
+        if(copy_len > sizeof(g_exe_dir) - 1)
+        {
+            copy_len = sizeof(g_exe_dir) - 1;
+        }
+        Platform_MemCopy(g_exe_dir, utf8.data, copy_len);
+        g_exe_dir[copy_len] = '\0';
+
+        while(copy_len > 0 && g_exe_dir[copy_len - 1] != '\\' && g_exe_dir[copy_len - 1] != '/')
+        {
+            copy_len -= 1;
+        }
+        g_exe_dir[copy_len] = '\0';
     }
-    g_exe_dir[len] = '\0';
+    Arena_Release(&temp);
 }
 
 // joins the executable directory with a relative path. Keeps resources
@@ -83,7 +108,14 @@ App_ResolveExeDir(void)
 function char *
 App_Path(char *buffer, USize cap, const char *relative)
 {
-    snprintf(buffer, cap, "%s%s", g_exe_dir, relative);
+    if(!buffer || cap == 0)
+    {
+        return buffer;
+    }
+
+    String8Buffer result = String8Buffer_Fixed(buffer, cap - 1);
+    String8Buffer_PushCString(null, &result, g_exe_dir);
+    String8Buffer_PushCString(null, &result, relative);
     return buffer;
 }
 
@@ -175,6 +207,69 @@ struct App
 };
 
 static App g_app = {};
+
+//
+// LOGGING / DIALOGS (platform boundary, UTF-8 in, UTF-16 at Win32)
+//
+
+function void
+Platform_LogWrite(LogLevel level, String8 message)
+{
+    const char *level_name = "info";
+    if(level == LogLevel_Warn) level_name = "warn";
+    else if(level == LogLevel_Error) level_name = "error";
+
+    printf("[%s] %.*s\n", level_name, (int)message.len, (char *)message.data);
+    fflush(stdout);
+
+    if(g_app.scratch.base)
+    {
+        ArenaTemp temp = ArenaTemp_Begin(&g_app.scratch);
+        String8 line = String8_Format(&g_app.scratch, "[%s] %.*s\n",
+                                      level_name, (int)message.len, (char *)message.data);
+        String16 wide = {};
+        if(String16_FromUTF8(&g_app.scratch, line, &wide))
+        {
+            U16 *wide_z = PushArray(&g_app.scratch, U16, wide.len + 1);
+            if(wide.len)
+            {
+                Platform_MemCopy(wide_z, wide.data, wide.len * sizeof(U16));
+            }
+            wide_z[wide.len] = 0;
+            OutputDebugStringW((LPCWSTR)wide_z);
+        }
+        ArenaTemp_End(&temp);
+    }
+}
+
+function void
+Platform_ErrorDialog(String8 title, String8 message)
+{
+    if(!g_app.scratch.base)
+    {
+        return;
+    }
+
+    ArenaTemp temp = ArenaTemp_Begin(&g_app.scratch);
+    String16 wide_title = {};
+    String16 wide_message = {};
+
+    if(String16_FromUTF8(&g_app.scratch, title, &wide_title) &&
+       String16_FromUTF8(&g_app.scratch, message, &wide_message))
+    {
+        U16 *title_z = PushArray(&g_app.scratch, U16, wide_title.len + 1);
+        U16 *message_z = PushArray(&g_app.scratch, U16, wide_message.len + 1);
+        if(wide_title.len) Platform_MemCopy(title_z, wide_title.data, wide_title.len * sizeof(U16));
+        if(wide_message.len) Platform_MemCopy(message_z, wide_message.data, wide_message.len * sizeof(U16));
+        title_z[wide_title.len] = 0;
+        message_z[wide_message.len] = 0;
+
+        MessageBoxW(g_app.hwnd, (LPCWSTR)message_z, (LPCWSTR)title_z,
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+
+    ArenaTemp_End(&temp);
+}
 
 //
 // DISPLAY MODE
@@ -331,14 +426,9 @@ float4 PSMain(VSOut input) : SV_TARGET {
 }
 )HLSL";
 
-function void
-D3D11_SetError(const wchar_t *title, const wchar_t *message)
-{
-    MessageBoxW(g_app.hwnd, message, title, MB_OK | MB_ICONERROR);
-}
-
 function B8
-D3D11_CompileShader(const char *source, const char *entry, const char *target, ID3DBlob **bytecode)
+D3D11_CompileShader(const char *source, const char *debug_name, const char *entry, const char *target,
+                    ID3DBlob **bytecode, ErrorStatus *err)
 {
     Tele_PushFunc();
 
@@ -349,11 +439,41 @@ D3D11_CompileShader(const char *source, const char *entry, const char *target, I
                             D3DCOMPILE_ENABLE_STRICTNESS, 0, bytecode, &errors);
     B8 compiled_src = SUCCEEDED(hr);
 
-    if (errors)
+    if(errors)
     {
-        printf("%s", (const char *)ID3D10Blob_GetBufferPointer(errors));
-        OutputDebugStringA((const char *)ID3D10Blob_GetBufferPointer(errors));
+        const char *text = (const char *)ID3D10Blob_GetBufferPointer(errors);
+        USize text_len = (USize)ID3D10Blob_GetBufferSize(errors);
+        String8 details = {(U8 *)text, text_len};
+        while(details.len > 0 && (details.data[details.len - 1] == '\n' ||
+                                  details.data[details.len - 1] == '\r'))
+        {
+            details.len -= 1;
+        }
+
+        if(!compiled_src)
+        {
+            ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CompileShader, hr,
+                                   "D3DCompile failed for %s %s (%s)",
+                                   debug_name, entry, target);
+            if(details.len > 0)
+            {
+                USize detail_len = details.len > 700 ? 700 : details.len;
+                ErrorStatus_AddContext(err, "%.*s", (int)detail_len, (char *)details.data);
+                Log_Write(LogLevel_Error, details);
+            }
+        }
+        else if(details.len > 0)
+        {
+            Log_Write(LogLevel_Warn, details);
+        }
+
         ID3D10Blob_Release(errors);
+    }
+    else if(!compiled_src)
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CompileShader, hr,
+                               "D3DCompile failed for %s %s (%s)",
+                               debug_name, entry, target);
     }
 
     Tele_PopFunc();
@@ -375,13 +495,14 @@ D3D11_ReleaseDisplayTarget()
 }
 
 function B8
-D3D11_CreateDisplayTarget()
+D3D11_CreateDisplayTarget(ErrorStatus *err)
 {
     Tele_PushFunc();
 
     D3D11_ReleaseDisplayTarget();
 
     ID3D11Texture2D *back_buffer = NULL;
+    B8 ok = false;
 
     // IDXGISwapChain::GetBuffer is slot 9 in the COM vtable:
     // IUnknown (3) + IDXGIObject (4) + IDXGIDeviceSubObject (1) + Present (1).
@@ -392,16 +513,27 @@ D3D11_CreateDisplayTarget()
     SwapChainGetBufferFn get_buffer = (SwapChainGetBufferFn)swap_chain_vtable[9];
 
     HRESULT hr = get_buffer(g_app.swap_chain, 0, &IID_ID3D11Texture2D, (void **)&back_buffer);
-    B8 got_buffer = SUCCEEDED(hr);
-
-    if (got_buffer)
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateRenderTargetView(g_app.device, (ID3D11Resource *)back_buffer, NULL, &g_app.display_rtv);
-        ID3D11Texture2D_Release(back_buffer);
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateDisplayTarget, hr,
+                               "IDXGISwapChain::GetBuffer failed");
+        goto cleanup;
     }
 
+    hr = ID3D11Device_CreateRenderTargetView(g_app.device, (ID3D11Resource *)back_buffer, NULL, &g_app.display_rtv);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateDisplayTarget, hr,
+                               "CreateRenderTargetView(display back buffer) failed");
+        goto cleanup;
+    }
+
+    ok = true;
+
+cleanup:
+    if(back_buffer) ID3D11Texture2D_Release(back_buffer);
     Tele_PopFunc();
-    return SUCCEEDED(hr);
+    return ok;
 }
 
 // Applies a size recorded by WM_SIZE. Runs before a frame, either at the top of
@@ -409,7 +541,7 @@ D3D11_CreateDisplayTarget()
 // the render target first: ResizeBuffers refuses to run while anything still
 // references the back buffer (the context keeps the last RTV bound after
 // Present).
-function B8 D3D11_CreateInternalTarget(void);
+function B8 D3D11_CreateInternalTarget(ErrorStatus *err);
 
 function void
 D3D11_ApplyPendingResize(void)
@@ -449,17 +581,21 @@ D3D11_ApplyPendingResize(void)
         g_app.display_width = width;
         g_app.display_height = height;
 
-        if(!D3D11_CreateDisplayTarget())
+        ErrorStatus display_err = {};
+        if(!D3D11_CreateDisplayTarget(&display_err))
         {
-            printf("[window] could not recreate the display target after resize\n");
+            ErrorStatus_AddContext(&display_err, "D3D11_ApplyPendingResize");
+            ErrorStatus_Report(&display_err);
         }
 
 #if APP_DISPLAY_NATIVE
         // Native mode: the internal target follows the window.
         App_UpdateRenderSize();
-        if(!D3D11_CreateInternalTarget())
+        ErrorStatus internal_err = {};
+        if(!D3D11_CreateInternalTarget(&internal_err))
         {
-            printf("[window] could not recreate the internal target after resize\n");
+            ErrorStatus_AddContext(&internal_err, "D3D11_ApplyPendingResize");
+            ErrorStatus_Report(&internal_err);
         }
 #endif
     }
@@ -467,10 +603,23 @@ D3D11_ApplyPendingResize(void)
     {
         // keep the requested size so the next frame retries; log once.
         g_app.has_pending_resize = true;
-        if(!failure_logged)
+
+        if(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+        {
+            ErrorStatus err = {};
+            ErrorStatus_SetHRESULT(&err, ErrorCode_D3D11_DeviceLost, hr,
+                                   "ResizeBuffers failed: device removed/reset");
+            ErrorStatus_Report(&err);
+            g_app.device_lost = true;
+        }
+        else if(!failure_logged)
         {
             failure_logged = true;
-            printf("[window] ResizeBuffers failed (hr=0x%08X); retrying\n", (unsigned)hr);
+            ErrorStatus err = {};
+            ErrorStatus_SetHRESULT(&err, ErrorCode_D3D11_Resize, hr,
+                                   "ResizeBuffers %ux%u failed; retrying",
+                                   (unsigned)width, (unsigned)height);
+            ErrorStatus_Report(&err);
         }
     }
 
@@ -520,7 +669,7 @@ D3D11_ReleaseInternalTarget(void)
 }
 
 function B8
-D3D11_CreateInternalTarget(void)
+D3D11_CreateInternalTarget(ErrorStatus *err)
 {
     Tele_PushFunc();
 
@@ -540,21 +689,30 @@ D3D11_CreateInternalTarget(void)
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
     HRESULT hr = ID3D11Device_CreateTexture2D(g_app.device, &desc, NULL, &g_app.internal_texture);
-    B8 ok = SUCCEEDED(hr);
-
-    if(ok)
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateRenderTargetView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_rtv);
-        ok = SUCCEEDED(hr);
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                               "CreateTexture2D(internal target %ux%u) failed",
+                               (unsigned)g_app.render_width, (unsigned)g_app.render_height);
+        goto fail;
     }
 
-    if(ok)
+    hr = ID3D11Device_CreateRenderTargetView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_rtv);
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_srv);
-        ok = SUCCEEDED(hr);
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                               "CreateRenderTargetView(internal target) failed");
+        goto fail;
     }
 
-    if(ok)
+    hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)g_app.internal_texture, NULL, &g_app.internal_srv);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                               "CreateShaderResourceView(internal target) failed");
+        goto fail;
+    }
+
     {
         D3D11_TEXTURE2D_DESC depth_desc = {};
         depth_desc.Width = g_app.render_width;
@@ -567,22 +725,29 @@ D3D11_CreateInternalTarget(void)
         depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 
         hr = ID3D11Device_CreateTexture2D(g_app.device, &depth_desc, NULL, &g_app.depth_texture);
-        ok = SUCCEEDED(hr);
+        if(FAILED(hr))
+        {
+            ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                                   "CreateTexture2D(depth target) failed");
+            goto fail;
+        }
     }
 
-    if(ok)
+    hr = ID3D11Device_CreateDepthStencilView(g_app.device, (ID3D11Resource *)g_app.depth_texture, NULL, &g_app.depth_dsv);
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateDepthStencilView(g_app.device, (ID3D11Resource *)g_app.depth_texture, NULL, &g_app.depth_dsv);
-        ok = SUCCEEDED(hr);
-    }
-
-    if(!ok)
-    {
-        D3D11_ReleaseInternalTarget();
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                               "CreateDepthStencilView(depth target) failed");
+        goto fail;
     }
 
     Tele_PopFunc();
-    return ok;
+    return true;
+
+fail:
+    D3D11_ReleaseInternalTarget();
+    Tele_PopFunc();
+    return false;
 }
 
 // Runtime configuration of the Stretch virtual resolution. In Native mode the
@@ -598,17 +763,42 @@ App_SetVirtualResolution(F32 aspect_ratio, U32 reference_height)
 
     if(g_app.internal_texture)
     {
-        if(!D3D11_CreateInternalTarget())
+        ErrorStatus err = {};
+        if(!D3D11_CreateInternalTarget(&err))
         {
-            printf("[display] could not recreate the internal target for %ux%u\n",
-                   (unsigned)g_app.render_width, (unsigned)g_app.render_height);
+            ErrorStatus_AddContext(&err, "App_SetVirtualResolution");
+            ErrorStatus_Report(&err);
         }
     }
 #endif
 }
 
+function void
+D3D11_ReleasePipelineResources(void)
+{
+#define ReleasePipelineField(field, Type) \
+    do { \
+        if(g_app.field) { Type##_Release(g_app.field); g_app.field = NULL; } \
+    } while(0)
+
+    ReleasePipelineField(ui_ds_state, ID3D11DepthStencilState);
+    ReleasePipelineField(scissor_rs, ID3D11RasterizerState);
+    ReleasePipelineField(alpha_blend, ID3D11BlendState);
+    ReleasePipelineField(texture_vb, ID3D11Buffer);
+    ReleasePipelineField(texture_layout, ID3D11InputLayout);
+    ReleasePipelineField(texture_ps, ID3D11PixelShader);
+    ReleasePipelineField(texture_vs, ID3D11VertexShader);
+    ReleasePipelineField(blit_sampler, ID3D11SamplerState);
+    ReleasePipelineField(blit_ps, ID3D11PixelShader);
+    ReleasePipelineField(blit_vs, ID3D11VertexShader);
+    g_app.texture_vb_cap = 0;
+
+#undef ReleasePipelineField
+}
+
 function B8
-D3D11_CreateBuffer(UINT byte_width, UINT bind_flags, D3D11_USAGE usage, UINT cpu_access, const void *initial_data, ID3D11Buffer **out_buffer)
+D3D11_CreateBuffer(UINT byte_width, UINT bind_flags, D3D11_USAGE usage, UINT cpu_access,
+                   const void *initial_data, ID3D11Buffer **out_buffer, ErrorStatus *err)
 {
     Tele_PushFunc();
 
@@ -624,171 +814,307 @@ D3D11_CreateBuffer(UINT byte_width, UINT bind_flags, D3D11_USAGE usage, UINT cpu
     D3D11_SUBRESOURCE_DATA *data_ptr = initial_data ? &data : NULL;
 
     HRESULT hr = ID3D11Device_CreateBuffer(g_app.device, &desc, data_ptr, out_buffer);
-    B8 created_buffer = SUCCEEDED(hr);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateBuffer(%u bytes, bind 0x%X) failed",
+                               (unsigned)byte_width, (unsigned)bind_flags);
+    }
 
     Tele_PopFunc();
-    return created_buffer;
+    return SUCCEEDED(hr);
 }
 
 function B8
-D3D11_CreateShadersAndGeometry()
+D3D11_CreateBlitPipeline(ErrorStatus *err)
+{
+    ID3DBlob *vs_blob = NULL;
+    ID3DBlob *ps_blob = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    B8 ok = false;
+
+    Tele_PushFunc();
+
+    Tele_PushScope("Compile.BlitVS");
+    if(!D3D11_CompileShader(BLIT_SHADER, "Blit", "VSMain", "vs_4_0", &vs_blob, err))
+    {
+        Tele_PopScope();
+        goto cleanup;
+    }
+    Tele_PopScope();
+
+    HRESULT hr = ID3D11Device_CreateVertexShader(g_app.device,
+                                                 ID3D10Blob_GetBufferPointer(vs_blob),
+                                                 ID3D10Blob_GetBufferSize(vs_blob),
+                                                 NULL, &vs);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateVertexShader(blit VS) failed");
+        goto cleanup;
+    }
+
+    Tele_PushScope("Compile.BlitPS");
+    if(!D3D11_CompileShader(BLIT_SHADER, "Blit", "PSMain", "ps_4_0", &ps_blob, err))
+    {
+        Tele_PopScope();
+        goto cleanup;
+    }
+    Tele_PopScope();
+
+    hr = ID3D11Device_CreatePixelShader(g_app.device,
+                                        ID3D10Blob_GetBufferPointer(ps_blob),
+                                        ID3D10Blob_GetBufferSize(ps_blob),
+                                        NULL, &ps);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreatePixelShader(blit PS) failed");
+        goto cleanup;
+    }
+
+    g_app.blit_vs = vs;
+    g_app.blit_ps = ps;
+    vs = NULL;
+    ps = NULL;
+    ok = true;
+
+cleanup:
+    if(vs_blob) ID3D10Blob_Release(vs_blob);
+    if(ps_blob) ID3D10Blob_Release(ps_blob);
+    if(vs) ID3D11VertexShader_Release(vs);
+    if(ps) ID3D11PixelShader_Release(ps);
+    if(!ok) ErrorStatus_AddContext(err, "D3D11_CreateBlitPipeline");
+    Tele_PopFunc();
+    return ok;
+}
+
+function B8
+D3D11_CreateTexturePipeline(ErrorStatus *err)
+{
+    ID3DBlob *vs_blob = NULL;
+    ID3DBlob *ps_blob = NULL;
+    ID3D11InputLayout *layout = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    B8 ok = false;
+
+    Tele_PushFunc();
+
+    Tele_PushScope("Compile.TextureVS");
+    if(!D3D11_CompileShader(TEXTURE_SHADER, "Texture", "VSMain", "vs_4_0", &vs_blob, err))
+    {
+        Tele_PopScope();
+        goto cleanup;
+    }
+    Tele_PopScope();
+
+    D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,        0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    HRESULT hr = ID3D11Device_CreateInputLayout(g_app.device, elements, 4,
+                                                ID3D10Blob_GetBufferPointer(vs_blob),
+                                                ID3D10Blob_GetBufferSize(vs_blob), &layout);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateInputLayout(texture pipeline) failed");
+        goto cleanup;
+    }
+
+    hr = ID3D11Device_CreateVertexShader(g_app.device,
+                                         ID3D10Blob_GetBufferPointer(vs_blob),
+                                         ID3D10Blob_GetBufferSize(vs_blob),
+                                         NULL, &vs);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateVertexShader(texture VS) failed");
+        goto cleanup;
+    }
+
+    Tele_PushScope("Compile.TexturePS");
+    if(!D3D11_CompileShader(TEXTURE_SHADER, "Texture", "PSMain", "ps_4_0", &ps_blob, err))
+    {
+        Tele_PopScope();
+        goto cleanup;
+    }
+    Tele_PopScope();
+
+    hr = ID3D11Device_CreatePixelShader(g_app.device,
+                                        ID3D10Blob_GetBufferPointer(ps_blob),
+                                        ID3D10Blob_GetBufferSize(ps_blob),
+                                        NULL, &ps);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreatePixelShader(texture PS) failed");
+        goto cleanup;
+    }
+
+    g_app.texture_layout = layout;
+    g_app.texture_vs = vs;
+    g_app.texture_ps = ps;
+    layout = NULL;
+    vs = NULL;
+    ps = NULL;
+    ok = true;
+
+cleanup:
+    if(vs_blob) ID3D10Blob_Release(vs_blob);
+    if(ps_blob) ID3D10Blob_Release(ps_blob);
+    if(layout) ID3D11InputLayout_Release(layout);
+    if(vs) ID3D11VertexShader_Release(vs);
+    if(ps) ID3D11PixelShader_Release(ps);
+    if(!ok) ErrorStatus_AddContext(err, "D3D11_CreateTexturePipeline");
+    Tele_PopFunc();
+    return ok;
+}
+
+function B8
+D3D11_CreateRenderStates(ErrorStatus *err)
+{
+    ID3D11BlendState *alpha_blend = NULL;
+    ID3D11RasterizerState *scissor_rs = NULL;
+    ID3D11DepthStencilState *ui_ds_state = NULL;
+    ID3D11Buffer *texture_vb = NULL;
+    ID3D11SamplerState *blit_sampler = NULL;
+    D3D11_BLEND_DESC blend_desc = {};
+    D3D11_RASTERIZER_DESC rasterizer_desc = {};
+    D3D11_DEPTH_STENCIL_DESC ui_depth_desc = {};
+    D3D11_SAMPLER_DESC sampler = {};
+    USize vb_cap = 6;
+    B8 ok = false;
+
+    Tele_PushFunc();
+
+    blend_desc.RenderTarget[0].BlendEnable = TRUE;
+    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+
+    HRESULT hr = ID3D11Device_CreateBlendState(g_app.device, &blend_desc, &alpha_blend);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateBlendState failed");
+        goto cleanup;
+    }
+
+    // scissor-enabled rasterizer state for UI clipping (the default state has
+    // scissoring disabled, which makes RSSetScissorRects a no-op).
+    rasterizer_desc.FillMode = D3D11_FILL_SOLID;
+    rasterizer_desc.CullMode = D3D11_CULL_NONE;
+    rasterizer_desc.FrontCounterClockwise = FALSE;
+    rasterizer_desc.DepthClipEnable = TRUE;
+    rasterizer_desc.ScissorEnable = TRUE;
+
+    hr = ID3D11Device_CreateRasterizerState(g_app.device, &rasterizer_desc, &scissor_rs);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateRasterizerState failed");
+        goto cleanup;
+    }
+
+    // the UI is flat 2D geometry: no depth test, no depth writes.
+    ui_depth_desc.DepthEnable = FALSE;
+    ui_depth_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    ui_depth_desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ui_depth_desc.StencilEnable = FALSE;
+
+    hr = ID3D11Device_CreateDepthStencilState(g_app.device, &ui_depth_desc, &ui_ds_state);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateDepthStencilState failed");
+        goto cleanup;
+    }
+
+    if(!D3D11_CreateBuffer((UINT)(sizeof(R_Vertex) * vb_cap), D3D11_BIND_VERTEX_BUFFER,
+                           D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, &texture_vb, err))
+    {
+        goto cleanup;
+    }
+
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+
+    hr = ID3D11Device_CreateSamplerState(g_app.device, &sampler, &blit_sampler);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreatePipeline, hr,
+                               "CreateSamplerState failed");
+        goto cleanup;
+    }
+
+    g_app.alpha_blend = alpha_blend;
+    g_app.scissor_rs = scissor_rs;
+    g_app.ui_ds_state = ui_ds_state;
+    g_app.texture_vb = texture_vb;
+    g_app.texture_vb_cap = vb_cap;
+    g_app.blit_sampler = blit_sampler;
+    alpha_blend = NULL;
+    scissor_rs = NULL;
+    ui_ds_state = NULL;
+    texture_vb = NULL;
+    blit_sampler = NULL;
+    ok = true;
+
+cleanup:
+    if(alpha_blend) ID3D11BlendState_Release(alpha_blend);
+    if(scissor_rs) ID3D11RasterizerState_Release(scissor_rs);
+    if(ui_ds_state) ID3D11DepthStencilState_Release(ui_ds_state);
+    if(texture_vb) ID3D11Buffer_Release(texture_vb);
+    if(blit_sampler) ID3D11SamplerState_Release(blit_sampler);
+    if(!ok) ErrorStatus_AddContext(err, "D3D11_CreateRenderStates");
+    Tele_PopFunc();
+    return ok;
+}
+
+function B8
+D3D11_CreateShadersAndGeometry(ErrorStatus *err)
 {
     Tele_PushFunc();
 
-#define Blob_Release(blob) \
-    do { \
-        if (blob) { \
-            ID3D10Blob_Release(blob); \
-            blob = NULL; \
-        } \
-    } while(false)
+    B8 ok = false;
 
-    HRESULT hr;
-    B8 CONTINUE = true;
-
-    ID3DBlob *vs_blob = NULL, *ps_blob = NULL;
-
-    // texture blit shader
-    if (CONTINUE)
+    if(!D3D11_CreateBlitPipeline(err))
     {
-        Tele_PushScope("Compile.BlitVS");
-        CONTINUE = D3D11_CompileShader(BLIT_SHADER, "VSMain", "vs_4_0", &vs_blob);
-        Tele_PopScope();
+        ErrorStatus_AddContext(err, "D3D11_CreateShadersAndGeometry");
+        goto cleanup;
     }
 
-    if (CONTINUE)
+    if(!D3D11_CreateTexturePipeline(err))
     {
-        hr = ID3D11Device_CreateVertexShader(g_app.device, ID3D10Blob_GetBufferPointer(vs_blob), ID3D10Blob_GetBufferSize(vs_blob), NULL, &g_app.blit_vs);
-        CONTINUE = SUCCEEDED(hr);
+        ErrorStatus_AddContext(err, "D3D11_CreateShadersAndGeometry");
+        D3D11_ReleasePipelineResources();
+        goto cleanup;
     }
 
-    Blob_Release(vs_blob);
-
-    if (CONTINUE)
+    if(!D3D11_CreateRenderStates(err))
     {
-        Tele_PushScope("Compile.BlitPS");
-        CONTINUE = D3D11_CompileShader(BLIT_SHADER, "PSMain", "ps_4_0", &ps_blob);
-        Tele_PopScope();
+        ErrorStatus_AddContext(err, "D3D11_CreateShadersAndGeometry");
+        D3D11_ReleasePipelineResources();
+        goto cleanup;
     }
 
-    if(CONTINUE)
-    {
-        hr = ID3D11Device_CreatePixelShader(g_app.device, ID3D10Blob_GetBufferPointer(ps_blob), ID3D10Blob_GetBufferSize(ps_blob), NULL, &g_app.blit_ps);
-        CONTINUE = SUCCEEDED(hr);
-    }
+    ok = true;
 
-    Blob_Release(ps_blob);
-
-    // Textured 2D pipeline: one dynamic vertex buffer for the whole UI batch.
-    if (CONTINUE)
-    {
-        Tele_PushScope("Compile.TextureVS");
-        CONTINUE = D3D11_CompileShader(TEXTURE_SHADER, "VSMain", "vs_4_0", &vs_blob);
-        Tele_PopScope();
-    }
-    if (CONTINUE)
-    {
-        D3D11_INPUT_ELEMENT_DESC elements[] = {
-            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,        0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        };
-
-        hr = ID3D11Device_CreateInputLayout(g_app.device, elements, 4, ID3D10Blob_GetBufferPointer(vs_blob), ID3D10Blob_GetBufferSize(vs_blob), &g_app.texture_layout);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    if(CONTINUE)
-    {
-        hr = ID3D11Device_CreateVertexShader(g_app.device, ID3D10Blob_GetBufferPointer(vs_blob), ID3D10Blob_GetBufferSize(vs_blob), NULL, &g_app.texture_vs);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    Blob_Release(vs_blob);
-
-    if (CONTINUE)
-    {
-        Tele_PushScope("Compile.TexturePS");
-        CONTINUE = D3D11_CompileShader(TEXTURE_SHADER, "PSMain", "ps_4_0", &ps_blob);
-        Tele_PopScope();
-    }
-
-    if(CONTINUE)
-    {
-        hr = ID3D11Device_CreatePixelShader(g_app.device, ID3D10Blob_GetBufferPointer(ps_blob), ID3D10Blob_GetBufferSize(ps_blob), NULL, &g_app.texture_ps);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    Blob_Release(ps_blob);
-
-    if (CONTINUE)
-    {
-        D3D11_BLEND_DESC blend_desc = {};
-        blend_desc.RenderTarget[0].BlendEnable = TRUE;
-        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-
-        hr = ID3D11Device_CreateBlendState(g_app.device, &blend_desc, &g_app.alpha_blend);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    if (CONTINUE)
-    {
-        // scissor-enabled rasterizer state for UI clipping (the default state has
-        // scissoring disabled, which makes RSSetScissorRects a no-op).
-        D3D11_RASTERIZER_DESC rasterizer_desc = {};
-        rasterizer_desc.FillMode = D3D11_FILL_SOLID;
-        rasterizer_desc.CullMode = D3D11_CULL_NONE;
-        rasterizer_desc.FrontCounterClockwise = FALSE;
-        rasterizer_desc.DepthClipEnable = TRUE;
-        rasterizer_desc.ScissorEnable = TRUE;
-
-        hr = ID3D11Device_CreateRasterizerState(g_app.device, &rasterizer_desc, &g_app.scissor_rs);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    if (CONTINUE)
-    {
-        // the UI is flat 2D geometry: no depth test, no depth writes.
-        D3D11_DEPTH_STENCIL_DESC ui_depth_desc = {};
-        ui_depth_desc.DepthEnable = FALSE;
-        ui_depth_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        ui_depth_desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
-        ui_depth_desc.StencilEnable = FALSE;
-
-        hr = ID3D11Device_CreateDepthStencilState(g_app.device, &ui_depth_desc, &g_app.ui_ds_state);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-    if (CONTINUE)
-    {
-        g_app.texture_vb_cap = 6;
-        CONTINUE = D3D11_CreateBuffer((UINT)(sizeof(R_Vertex) * g_app.texture_vb_cap), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, &g_app.texture_vb);
-    }
-
-    if (CONTINUE)
-    {
-        D3D11_SAMPLER_DESC sampler = {};
-        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.MaxLOD = D3D11_FLOAT32_MAX;
-
-        hr = ID3D11Device_CreateSamplerState(g_app.device, &sampler, &g_app.blit_sampler);
-        CONTINUE = SUCCEEDED(hr);
-    }
-
-#undef Blob_Release
-
+cleanup:
     Tele_PopFunc();
-    return CONTINUE;
+    return ok;
 }
 
 // Flip-model swap chain. D3D11CreateDeviceAndSwapChain only reliably gives the
@@ -796,9 +1122,17 @@ D3D11_CreateShadersAndGeometry()
 // FLIP_DISCARD lets the DWM present and compose without the extra legacy copy,
 // and the waitable object stops the CPU from rendering frames ahead.
 function B8
-D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap_chain)
+D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap_chain, ErrorStatus *err)
 {
     Tele_PushFunc();
+
+    IDXGIDevice *dxgi_device = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IDXGIFactory2 *factory = NULL;
+    IDXGISwapChain1 *swap_chain1 = NULL;
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    DXGI_RGBA background = {};
+    B8 ok = false;
 
     // This SDK exposes the IID-taking helpers with C++ reference signatures in
     // this configuration, so call them through the COM vtable (same workaround
@@ -809,36 +1143,37 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
     void **device_vtable = *(void ***)device;
     QueryInterfaceFn query_interface = (QueryInterfaceFn)device_vtable[0];
 
-    IDXGIDevice *dxgi_device = NULL;
     HRESULT hr = query_interface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
-    if (FAILED(hr))
+    if(FAILED(hr))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateSwapChain, hr,
+                               "QueryInterface(IDXGIDevice) failed");
+        goto cleanup;
     }
 
-    IDXGIAdapter *adapter = NULL;
     hr = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
     IDXGIDevice_Release(dxgi_device);
-    if (FAILED(hr))
+    dxgi_device = NULL;
+    if(FAILED(hr))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateSwapChain, hr,
+                               "IDXGIDevice::GetAdapter failed");
+        goto cleanup;
     }
 
     void **adapter_vtable = *(void ***)adapter;
     GetParentFn adapter_get_parent = (GetParentFn)adapter_vtable[6];
 
-    IDXGIFactory2 *factory = NULL;
     hr = adapter_get_parent(adapter, &IID_IDXGIFactory2, (void **)&factory);
     IDXGIAdapter_Release(adapter);
-    if (FAILED(hr))
+    adapter = NULL;
+    if(FAILED(hr))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateSwapChain, hr,
+                               "IDXGIAdapter::GetParent(IDXGIFactory2) failed");
+        goto cleanup;
     }
 
-    DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = g_app.display_width;
     desc.Height = g_app.display_height;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -850,19 +1185,17 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
     desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
     desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
-    IDXGISwapChain1 *swap_chain1 = NULL;
     hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)device, hwnd,
                                              &desc, NULL, NULL, &swap_chain1);
-    IDXGIFactory2_Release(factory);
-    if (FAILED(hr))
+    if(FAILED(hr))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateSwapChain, hr,
+                               "IDXGIFactory2::CreateSwapChainForHwnd failed");
+        goto cleanup;
     }
 
     // DXGI_SCALING_NONE fills any area outside a mismatched back buffer with
     // this color while the resize is in flight; match the frame clear color.
-    DXGI_RGBA background = {};
     background.r = 34.0f / 255.0f;
     background.g = 35.0f / 255.0f;
     background.b = 35.0f / 255.0f;
@@ -872,10 +1205,17 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
     // one frame in flight: the lowest input latency. Raise to 2 if a given
     // machine shows more stutter than latency.
     IDXGIDevice1 *dxgi_device1 = NULL;
-    if (SUCCEEDED(query_interface(device, &IID_IDXGIDevice1, (void **)&dxgi_device1)))
+    hr = query_interface(device, &IID_IDXGIDevice1, (void **)&dxgi_device1);
+    if(SUCCEEDED(hr))
     {
         IDXGIDevice1_SetMaximumFrameLatency(dxgi_device1, 1);
         IDXGIDevice1_Release(dxgi_device1);
+    }
+    else
+    {
+        Log_WriteF(LogLevel_Warn,
+                   "IDXGIDevice1 unavailable (hr=0x%08X); using default frame latency",
+                   (U32)hr);
     }
 
     IDXGISwapChain2 *swap_chain2 = NULL;
@@ -883,28 +1223,45 @@ D3D11_CreateSwapChain(HWND hwnd, ID3D11Device *device, IDXGISwapChain **out_swap
     // from the swap chain's vtable instead of reusing the device's.
     void **swap_chain_vtable = *(void ***)swap_chain1;
     QueryInterfaceFn swap_chain_query_interface = (QueryInterfaceFn)swap_chain_vtable[0];
-    if (SUCCEEDED(swap_chain_query_interface(swap_chain1, &IID_IDXGISwapChain2, (void **)&swap_chain2)))
+    hr = swap_chain_query_interface(swap_chain1, &IID_IDXGISwapChain2, (void **)&swap_chain2);
+    if(SUCCEEDED(hr))
     {
         IDXGISwapChain2_SetMaximumFrameLatency(swap_chain2, 1);
         g_app.frame_latency_waitable = IDXGISwapChain2_GetFrameLatencyWaitableObject(swap_chain2);
         IDXGISwapChain2_Release(swap_chain2);
     }
+    else
+    {
+        Log_WriteF(LogLevel_Warn,
+                   "IDXGISwapChain2 unavailable (hr=0x%08X); using plain Present",
+                   (U32)hr);
+    }
 
     if(!g_app.frame_latency_waitable)
     {
-        printf("warning: frame latency waitable object unavailable; using plain Present\n");
+        Log_WriteF(LogLevel_Warn, "frame latency waitable object unavailable; using plain Present");
     }
 
     *out_swap_chain = (IDXGISwapChain *)swap_chain1;
+    swap_chain1 = NULL;
+    ok = true;
 
+cleanup:
+    if(swap_chain1) IDXGISwapChain1_Release(swap_chain1);
+    if(factory) IDXGIFactory2_Release(factory);
+    if(adapter) IDXGIAdapter_Release(adapter);
+    if(dxgi_device) IDXGIDevice_Release(dxgi_device);
+    if(!ok) ErrorStatus_AddContext(err, "D3D11_CreateSwapChain");
     Tele_PopFunc();
-    return true;
+    return ok;
 }
 
-function bool
-D3D11_Init(HWND hwnd)
+function B8
+D3D11_Init(HWND hwnd, ErrorStatus *err)
 {
     Tele_PushFunc();
+
+    B8 ok = false;
 
     RECT client = {};
     GetClientRect(hwnd, &client);
@@ -915,80 +1272,101 @@ D3D11_Init(HWND hwnd)
 
     Tele_PushScope("D3D11.CreateDevice");
     B8 used_warp = false;
-    D3D_FEATURE_LEVEL feature_level;
+    D3D_FEATURE_LEVEL feature_level = {};
     HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
                                    0, NULL, 0, D3D11_SDK_VERSION,
                                    &g_app.device, &feature_level, &g_app.context);
-    if (FAILED(hr))
+    if(FAILED(hr))
     {
         // Retry WARP for machines without a usable hardware D3D11 device.
         used_warp = true;
+        HRESULT hr_hardware = hr;
         hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL,
                                0, NULL, 0, D3D11_SDK_VERSION,
                                &g_app.device, &feature_level, &g_app.context);
+        if(FAILED(hr))
+        {
+            Tele_PopScope();
+            ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateDevice, hr,
+                                   "D3D11CreateDevice failed (hardware hr=0x%08X, WARP hr=0x%08X)",
+                                   (U32)hr_hardware, (U32)hr);
+            goto cleanup;
+        }
     }
     Tele_PopScope();
 
-    if (FAILED(hr))
+    Log_WriteF(LogLevel_Info, "[startup] d3d driver=%s feature_level=0x%X",
+               used_warp ? "WARP" : "HARDWARE", (unsigned)feature_level);
+
+    if(!D3D11_CreateSwapChain(hwnd, g_app.device, &g_app.swap_chain, err))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_AddContext(err, "D3D11_Init");
+        goto cleanup;
     }
 
-    printf("[startup] d3d driver=%s feature_level=0x%X\n",
-           used_warp ? "WARP" : "HARDWARE", (unsigned)feature_level);
-
-    if (!D3D11_CreateSwapChain(hwnd, g_app.device, &g_app.swap_chain))
+    if(!D3D11_CreateDisplayTarget(err))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_AddContext(err, "D3D11_Init");
+        goto cleanup;
     }
 
-    if (!D3D11_CreateDisplayTarget() || !D3D11_CreateInternalTarget() || !D3D11_CreateShadersAndGeometry())
+    if(!D3D11_CreateInternalTarget(err))
     {
-        Tele_PopFunc();
-        return false;
+        ErrorStatus_AddContext(err, "D3D11_Init");
+        goto cleanup;
     }
 
+    if(!D3D11_CreateShadersAndGeometry(err))
+    {
+        ErrorStatus_AddContext(err, "D3D11_Init");
+        goto cleanup;
+    }
+
+    ok = true;
+
+cleanup:
     Tele_PopFunc();
-    return true;
+    return ok;
 }
 
 function B8
-D3D11_TextureVBEnsureCap(USize required_vertices)
+D3D11_TextureVBEnsureCap(USize required_vertices, ErrorStatus *err)
 {
-
     if(required_vertices <= g_app.texture_vb_cap)
     {
         return true;
     }
 
     USize limit = 0xFFFFFFFFu;
-    USize new_cap = g_app.texture_vb_cap;
+    USize new_cap = g_app.texture_vb_cap ? g_app.texture_vb_cap : 6;
 
     while(new_cap < required_vertices)
     {
-        if(new_cap > limit /2)
+        if(new_cap > limit / 2)
         {
+            ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                            "Texture vertex buffer capacity overflow (%llu vertices)",
+                            (unsigned long long)required_vertices);
             return false;
         }
-
         new_cap *= 2;
     }
 
     if(new_cap > limit / sizeof(R_Vertex))
     {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                        "Texture vertex buffer byte size overflow (%llu vertices)",
+                        (unsigned long long)new_cap);
         return false;
     }
 
     D3D11_BUFFER_DESC desc = {};
-    desc.ByteWidth = (UINT)(new_cap * sizeof(R_Vertex));
+    desc.ByteWidth = (UINT)(sizeof(R_Vertex) * new_cap);
     desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
-    ID3D11Buffer *new_buff = null;
-
+    ID3D11Buffer *new_buff = NULL;
     HRESULT hr = ID3D11Device_CreateBuffer(
         g_app.device,
         &desc,
@@ -998,6 +1376,9 @@ D3D11_TextureVBEnsureCap(USize required_vertices)
 
     if(FAILED(hr))
     {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateBuffer(texture VB, %llu vertices) failed",
+                               (unsigned long long)new_cap);
         return false;
     }
 
@@ -1008,18 +1389,17 @@ D3D11_TextureVBEnsureCap(USize required_vertices)
 
     g_app.texture_vb = new_buff;
     g_app.texture_vb_cap = new_cap;
-
     return true;
 }
 
 function B8
-D3D11_FontUpload(Arena *arena, D3D11_Font *font)
+D3D11_FontUpload(Arena *arena, D3D11_Font *font, ErrorStatus *err)
 {
     Assertion(arena && font && font->data.bitmap);
 
     Tele_PushFunc();
 
-    Arena_Temp temp = Arena_TempBegin(arena);
+    ArenaTemp temp = ArenaTemp_Begin(arena);
 
     USize pixel_count = font->data.width * font->data.height;
     U8 *rgba = PushArrayZero(arena, U8, pixel_count * 4);
@@ -1047,20 +1427,37 @@ D3D11_FontUpload(Arena *arena, D3D11_Font *font)
     data.SysMemPitch = (UINT)(font->data.width * 4);
 
     ID3D11Texture2D *texture = NULL;
+    B8 ok = false;
+
     HRESULT hr = ID3D11Device_CreateTexture2D(g_app.device, &desc, &data, &texture);
-    B8 created_texture = SUCCEEDED(hr);
-    B8 created_srv = false;
-    if (created_texture)
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)texture, NULL, &font->srv);
-        created_srv = SUCCEEDED(hr);
-        ID3D11Texture2D_Release(texture);
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateTexture2D(font atlas %ux%u) failed",
+                               (unsigned)font->data.width, (unsigned)font->data.height);
+        goto cleanup;
     }
 
-    Arena_TempEnd(&temp);
+    hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)texture, NULL, &font->srv);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateShaderResourceView(font atlas) failed");
+        goto cleanup;
+    }
 
+    ok = true;
+
+cleanup:
+    if(texture) ID3D11Texture2D_Release(texture);
+    if(!ok && font->srv)
+    {
+        ID3D11ShaderResourceView_Release(font->srv);
+        font->srv = NULL;
+    }
+    ArenaTemp_End(&temp);
     Tele_PopFunc();
-    return created_srv;
+    return ok;
 }
 
 function void
@@ -1090,10 +1487,22 @@ D3D11_TextureRelease(R_Texture *texture)
 // Crea textura + SRV + sampler a partir de píxeles RGBA8. El sampler se crea
 // por textura para que distintas imágenes convivan en una misma draw list.
 function B8
-D3D11_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R_Texture *out)
+D3D11_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R_Texture *out, ErrorStatus *err)
 {
-    Assertion(out != null && pixels != null && width > 0 && height > 0);
-    Platform_MemZero(out, sizeof(*out));
+    Assertion(out != null);
+
+    if(!pixels || width == 0 || height == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                        "D3D11_TextureFromPixels: invalid image %ux%u", (unsigned)width, (unsigned)height);
+        return false;
+    }
+
+    ID3D11Texture2D *texture = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11SamplerState *sampler = NULL;
+    D3D11_SAMPLER_DESC sampler_desc = {};
+    B8 ok = false;
 
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = width;
@@ -1109,19 +1518,24 @@ D3D11_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R
     data.pSysMem = pixels;
     data.SysMemPitch = width * 4;
 
-    ID3D11Texture2D *texture = NULL;
     HRESULT hr = ID3D11Device_CreateTexture2D(g_app.device, &desc, &data, &texture);
-    B8 ok = SUCCEEDED(hr);
-
-    ID3D11ShaderResourceView *srv = NULL;
-    if(ok)
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)texture, NULL, &srv);
-        ok = SUCCEEDED(hr);
-        ID3D11Texture2D_Release(texture);
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateTexture2D(texture %ux%u) failed",
+                               (unsigned)width, (unsigned)height);
+        goto cleanup;
     }
 
-    D3D11_SAMPLER_DESC sampler_desc = {};
+    hr = ID3D11Device_CreateShaderResourceView(g_app.device, (ID3D11Resource *)texture, NULL, &srv);
+    if(FAILED(hr))
+    {
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateShaderResourceView(texture %ux%u) failed",
+                               (unsigned)width, (unsigned)height);
+        goto cleanup;
+    }
+
     sampler_desc.Filter = nearest ? D3D11_FILTER_MIN_MAG_MIP_POINT
                                   : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1129,45 +1543,89 @@ D3D11_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R
     sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
 
-    ID3D11SamplerState *sampler = NULL;
-    if(ok)
+    hr = ID3D11Device_CreateSamplerState(g_app.device, &sampler_desc, &sampler);
+    if(FAILED(hr))
     {
-        hr = ID3D11Device_CreateSamplerState(g_app.device, &sampler_desc, &sampler);
-        ok = SUCCEEDED(hr);
-    }
-
-    if(!ok)
-    {
-        if(srv) ID3D11ShaderResourceView_Release(srv);
-        if(sampler) ID3D11SamplerState_Release(sampler);
-        return false;
+        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateResource, hr,
+                               "CreateSamplerState(texture) failed");
+        goto cleanup;
     }
 
     out->srv = srv;
     out->sampler = sampler;
     out->width = width;
     out->height = height;
-    return true;
+    srv = NULL;
+    sampler = NULL;
+    ok = true;
+
+cleanup:
+    if(texture) ID3D11Texture2D_Release(texture);
+    if(srv) ID3D11ShaderResourceView_Release(srv);
+    if(sampler) ID3D11SamplerState_Release(sampler);
+    return ok;
 }
 
 function B8
-D3D11_TextureLoadImage(char *path, B8 nearest, R_Texture *out)
+D3D11_TextureLoadImage(String8 path, B8 nearest, R_Texture *out, ErrorStatus *err)
 {
     Assertion(out != null);
+
+    if(!path.data || path.len == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "D3D11_TextureLoadImage: empty path");
+        return false;
+    }
+
+    ArenaTemp temp = ArenaTemp_Begin(&g_app.assets);
+
+    String16 wide_path = {};
+    if(!String16_FromUTF8(&g_app.assets, path, &wide_path))
+    {
+        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
+                        "Image path is not valid UTF-8");
+        ArenaTemp_End(&temp);
+        return false;
+    }
+
+    U16 *wide_z = PushArray(&g_app.assets, U16, wide_path.len + 1);
+    if(wide_path.len)
+    {
+        Platform_MemCopy(wide_z, wide_path.data, wide_path.len * sizeof(U16));
+    }
+    wide_z[wide_path.len] = 0;
+
+    FILE *file = _wfopen((const wchar_t *)wide_z, L"rb");
+    if(!file)
+    {
+        ErrorStatus_Set(err, ErrorCode_Platform_AssetLoad,
+                        "Could not open image '%.*s' (errno %d)",
+                        (int)path.len, (char *)path.data, errno);
+        ArenaTemp_End(&temp);
+        return false;
+    }
 
     S32 width = 0;
     S32 height = 0;
     S32 channels = 0;
-    U8 *pixels = stbi_load(path, &width, &height, &channels, 4);
+    U8 *pixels = stbi_load_from_file(file, &width, &height, &channels, 4);
+    fclose(file);
+
+    B8 ok = false;
     if(!pixels || width <= 0 || height <= 0)
     {
-        printf("D3D11: could not load texture '%s'\n", path);
+        ErrorStatus_Set(err, ErrorCode_Platform_AssetDecode,
+                        "Could not decode image '%.*s'",
+                        (int)path.len, (char *)path.data);
         if(pixels) stbi_image_free(pixels);
-        return false;
+    }
+    else
+    {
+        ok = D3D11_TextureFromPixels(pixels, (U32)width, (U32)height, nearest, out, err);
+        stbi_image_free(pixels);
     }
 
-    B8 ok = D3D11_TextureFromPixels(pixels, (U32)width, (U32)height, nearest, out);
-    stbi_image_free(pixels);
+    ArenaTemp_End(&temp);
     return ok;
 }
 
@@ -1181,26 +1639,26 @@ function Rng2F32
 Icon_UV(Icon_Kind kind)
 {
     F32 atlas_w = (F32)((U32)Icon_Count * ICON_W);
-    return Rng2F32FromXYWH((F32)((U32)kind * ICON_W) / atlas_w, 0.0f,
+    return Rng2F32_FromXYWH((F32)((U32)kind * ICON_W) / atlas_w, 0.0f,
                            (F32)ICON_W / atlas_w, 1.0f);
 }
 
 // Expande los bitmaps de texto a un atlas RGBA horizontal y lo sube a la GPU.
 function B8
-Icons_Init(Arena *arena)
+Icon_Init(Arena *arena, ErrorStatus *err)
 {
     U32 atlas_w = (U32)Icon_Count * ICON_W;
     U32 atlas_h = ICON_H;
 
-    Arena_Temp temp = Arena_TempBegin(arena);
+    ArenaTemp temp = ArenaTemp_Begin(arena);
     U8 *rgba = PushArrayZero(arena, U8, (USize)atlas_w * atlas_h * 4);
 
     for(U32 icon = 0; icon < Icon_Count; icon += 1)
     {
         for(U32 row = 0; row < ICON_H; row += 1)
         {
-            const char *line = icon_rows[icon][row];
-            Assertion(CString_Length((char *)line) == ICON_W);
+            const char *line = g_icon_rows[icon][row];
+            Assertion(String8_FromCString(line).len == ICON_W);
 
             for(U32 col = 0; col < ICON_W; col += 1)
             {
@@ -1215,9 +1673,8 @@ Icons_Init(Arena *arena)
         }
     }
 
-    B8 ok = D3D11_TextureFromPixels(rgba, atlas_w, atlas_h, true, &g_icon_texture);
-
-    Arena_TempEnd(&temp);
+    B8 ok = D3D11_TextureFromPixels(rgba, atlas_w, atlas_h, true, &g_icon_texture, err);
+    ArenaTemp_End(&temp);
     return ok;
 }
 
@@ -1240,9 +1697,10 @@ D3D11_DrawDrawList(R_DrawList *dl)
     B8 early_return = dl->vertex_count == 0 || dl->cmd_count == 0;
     B8 _continue = !early_return;
 
+    ErrorStatus draw_err = {};
     if(_continue)
     {
-        _continue = D3D11_TextureVBEnsureCap((USize)dl->vertex_count);
+        _continue = D3D11_TextureVBEnsureCap((USize)dl->vertex_count, &draw_err);
     }
 
 
@@ -1250,13 +1708,33 @@ D3D11_DrawDrawList(R_DrawList *dl)
     {
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         HRESULT hr = ID3D11DeviceContext_Map(g_app.context, (ID3D11Resource *)g_app.texture_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        _continue = SUCCEEDED(hr);
+        if(FAILED(hr))
+        {
+            if(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+            {
+                ErrorStatus_SetHRESULT(&draw_err, ErrorCode_D3D11_DeviceLost, hr,
+                                       "Map(texture VB) failed: device removed/reset");
+                g_app.device_lost = true;
+            }
+            else
+            {
+                ErrorStatus_SetHRESULT(&draw_err, ErrorCode_D3D11_Map, hr,
+                                       "Map(texture VB) failed");
+            }
+            _continue = false;
+        }
 
         if(_continue)
         {
             Platform_MemCopy(mapped.pData, dl->v, dl->vertex_count * sizeof(R_Vertex));
             ID3D11DeviceContext_Unmap(g_app.context, (ID3D11Resource *)g_app.texture_vb, 0);
         }
+    }
+
+    if(!ErrorStatus_IsNone(&draw_err))
+    {
+        ErrorStatus_AddContext(&draw_err, "D3D11_DrawDrawList");
+        ErrorStatus_Report(&draw_err);
     }
 
     if(_continue)
@@ -1377,7 +1855,7 @@ D3D11_SaveScreenshot(char *path)
 }
 
 function void
-DrawFrame(F64 elapsed_seconds, B8 live_resize)
+App_DrawFrame(F64 elapsed_seconds, B8 live_resize)
 {
     Tele_PushFunc();
     (void)elapsed_seconds;
@@ -1447,9 +1925,22 @@ DrawFrame(F64 elapsed_seconds, B8 live_resize)
     HRESULT present_hr = IDXGISwapChain_Present(g_app.swap_chain, sync_interval, 0);
     Tele_PopScope();
 
-    if(present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET)
+    if(FAILED(present_hr))
     {
-        g_app.device_lost = true;
+        ErrorStatus present_err = {};
+        if(present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET)
+        {
+            ErrorStatus_SetHRESULT(&present_err, ErrorCode_D3D11_DeviceLost, present_hr,
+                                   "Present failed: device removed/reset");
+            g_app.device_lost = true;
+        }
+        else
+        {
+            ErrorStatus_SetHRESULT(&present_err, ErrorCode_D3D11_Present, present_hr,
+                                   "Present failed");
+        }
+        ErrorStatus_AddContext(&present_err, "App_DrawFrame");
+        ErrorStatus_Report(&present_err);
     }
 
     if(g_app.input.pressed[VK_F12])
@@ -1476,7 +1967,7 @@ DrawFrame(F64 elapsed_seconds, B8 live_resize)
 }
 
 function void
-ResetInputTransitions()
+Input_ResetTransitions()
 {
     Platform_MemSet(g_app.input.pressed, 0, sizeof(g_app.input.pressed));
     Platform_MemSet(g_app.input.released, 0, sizeof(g_app.input.released));
@@ -1489,7 +1980,7 @@ ResetInputTransitions()
 }
 
 function void
-PushInputEvent(UI_Event event)
+Input_PushEvent(UI_Event event)
 {
     if(g_app.input_event_count < UI_MAX_EVENTS)
     {
@@ -1498,7 +1989,7 @@ PushInputEvent(UI_Event event)
 }
 
 function UI_Mods
-CurrentInputMods(void)
+Input_CurrentMods(void)
 {
     UI_Mods mods = 0;
 
@@ -1515,13 +2006,22 @@ CurrentInputMods(void)
 // CLIPBOARD
 //
 
-function String8_View
-Platform_ClipboardGetText(Arena *arena)
+function String8
+Platform_ClipboardGetText(Arena *arena, ErrorStatus *err)
 {
-    String8_View result = {};
+    String8 result = {};
+
+    if(!arena)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_ClipboardGetText: invalid arena");
+        return result;
+    }
 
     if(!OpenClipboard(g_app.hwnd))
     {
+        U32 win_err = GetLastError();
+        ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                            "Could not open clipboard");
         return result;
     }
 
@@ -1531,17 +2031,28 @@ Platform_ClipboardGetText(Arena *arena)
         const wchar_t *wide = (const wchar_t *)GlobalLock(handle);
         if(wide)
         {
-            int length = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
-            if(length > 0)
-            {
-                U8 *memory = (U8 *)Arena_PushZero(arena, (USize)length, 0);
-                WideCharToMultiByte(CP_UTF8, 0, wide, -1, (char *)memory, length, NULL, NULL);
+            USize wide_len = 0;
+            while(wide[wide_len]) wide_len += 1;
 
-                result.data = memory;
-                result.length = (USize)(length - 1); // drop the terminator
+            String16 source = {(U16 *)wide, wide_len};
+            String8 converted = {};
+            if(String8_FromUTF16(arena, source, &converted))
+            {
+                result = converted;
+            }
+            else
+            {
+                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
+                                "Clipboard text contains invalid UTF-16");
             }
 
             GlobalUnlock(handle);
+        }
+        else
+        {
+            U32 win_err = GetLastError();
+            ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                "Could not lock clipboard text");
         }
     }
 
@@ -1550,30 +2061,50 @@ Platform_ClipboardGetText(Arena *arena)
 }
 
 function B8
-Platform_ClipboardSetText(String8_View text)
+Platform_ClipboardSetText(Arena *arena, String8 text, ErrorStatus *err)
 {
+    if(!arena)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_ClipboardSetText: invalid arena");
+        return false;
+    }
+
     if(!OpenClipboard(g_app.hwnd))
     {
+        U32 win_err = GetLastError();
+        ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                            "Could not open clipboard");
         return false;
     }
 
     EmptyClipboard();
 
-    int wide_length = MultiByteToWideChar(CP_UTF8, 0, (const char *)text.data, (int)text.length, NULL, 0);
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(wchar_t) * (wide_length + 1));
+    String16 wide = {};
+    if(!String16_FromUTF8(arena, text, &wide))
+    {
+        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
+                        "Clipboard text is not valid UTF-8");
+        CloseClipboard();
+        return false;
+    }
 
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(U16) * (wide.len + 1));
     B8 ok = false;
 
-    if(memory)
+    if(!memory)
     {
-        wchar_t *wide = (wchar_t *)GlobalLock(memory);
-        if(wide)
+        ErrorStatus_Set(err, ErrorCode_OutOfMemory, "GlobalAlloc failed for clipboard text");
+    }
+    else
+    {
+        U16 *dst = (U16 *)GlobalLock(memory);
+        if(dst)
         {
-            if(wide_length > 0)
+            if(wide.len)
             {
-                MultiByteToWideChar(CP_UTF8, 0, (const char *)text.data, (int)text.length, wide, wide_length);
+                Platform_MemCopy(dst, wide.data, wide.len * sizeof(U16));
             }
-            wide[wide_length] = 0;
+            dst[wide.len] = 0;
 
             GlobalUnlock(memory);
 
@@ -1584,11 +2115,17 @@ Platform_ClipboardSetText(String8_View text)
             }
             else
             {
+                U32 win_err = GetLastError();
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                    "SetClipboardData failed");
                 GlobalFree(memory);
             }
         }
         else
         {
+            U32 win_err = GetLastError();
+            ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                "Could not lock clipboard memory");
             GlobalFree(memory);
         }
     }
@@ -1598,7 +2135,7 @@ Platform_ClipboardSetText(String8_View text)
 }
 
 function void
-SetKeyState(UINT key, bool is_down)
+Input_SetKeyState(UINT key, bool is_down)
 {
     if (key >= 256)
     {
@@ -1620,7 +2157,7 @@ SetKeyState(UINT key, bool is_down)
 }
 
 function void
-SetMouseState(int button, bool is_down)
+Input_SetMouseState(int button, bool is_down)
 {
     if (button < 0 || button >= 5)
     {
@@ -1667,20 +2204,20 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         UINT key = (UINT)wparam;
 
         // keep repeats flowing to the event queue (text editing needs them) but
-        // `pressed[]` still only fires on the first press (see SetKeyState).
-        SetKeyState(key, true);
+        // `pressed[]` still only fires on the first press (see Input_SetKeyState).
+        Input_SetKeyState(key, true);
 
         UI_Event event = {};
         event.kind = UI_EventKind_Key;
         event.key = key;
-        event.mods = CurrentInputMods();
+        event.mods = Input_CurrentMods();
         event.repeated = (lparam & (1LL << 30)) != 0;
-        PushInputEvent(event);
+        Input_PushEvent(event);
     } break;
     case WM_KEYUP:
     //case WM_SYSKEYUP:
     {
-        SetKeyState((UINT)wparam, false);
+        Input_SetKeyState((UINT)wparam, false);
     } break;
     case WM_CHAR:
     {
@@ -1705,7 +2242,7 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 UI_Event event = {};
                 event.kind = UI_EventKind_Text;
                 event.codepoint = combined;
-                PushInputEvent(event);
+                Input_PushEvent(event);
             }
             else
             {
@@ -1714,7 +2251,7 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 UI_Event event = {};
                 event.kind = UI_EventKind_Text;
                 event.codepoint = codepoint;
-                PushInputEvent(event);
+                Input_PushEvent(event);
             }
         }
     } break;
@@ -1733,32 +2270,32 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     } break;
     case WM_LBUTTONDOWN:
     {
-        SetMouseState(0, true);
+        Input_SetMouseState(0, true);
         SetCapture(hwnd);
     } break;
     case WM_LBUTTONUP:
     {
-        SetMouseState(0, false);
+        Input_SetMouseState(0, false);
         ReleaseCapture();
     } break;
     case WM_RBUTTONDOWN:
     {
-        SetMouseState(1, true);
+        Input_SetMouseState(1, true);
         SetCapture(hwnd);
     } break;
     case WM_RBUTTONUP:
     {
-        SetMouseState(1, false);
+        Input_SetMouseState(1, false);
         ReleaseCapture();
     } break;
     case WM_MBUTTONDOWN:
     {
-        SetMouseState(2, true);
+        Input_SetMouseState(2, true);
         SetCapture(hwnd);
     } break;
     case WM_MBUTTONUP:
     {
-        SetMouseState(2, false);
+        Input_SetMouseState(2, false);
         ReleaseCapture();
     } break;
     case WM_MOUSEWHEEL:
@@ -1787,7 +2324,7 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 {
                     D3D11_ApplyPendingResize();
                     App_RenderFrame(true);
-                    ResetInputTransitions();
+                    Input_ResetTransitions();
                 }
             }
         }
@@ -1841,43 +2378,48 @@ D3D11_Shutdown()
 }
 
 function B8
-App_LoadAssets(void)
+App_LoadAssets(ErrorStatus *err)
 {
     Tele_PushFunc();
 
-    B8 ok = true;
+    B8 ok = false;
 
-    if(ok)
+    Tele_PushScope("Font.Load");
+    char font_path[MAX_PATH];
+    App_Path(font_path, sizeof(font_path), "..\\assets\\fonts\\JetBrainsMono-2.304\\fonts\\ttf\\JetBrainsMono-Regular.ttf");
+    ok = TT_FontAtlasLoad(&g_app.assets, String8_FromCString(font_path), &g_font.data, err);
+    Tele_PopScope();
+    if(!ok)
     {
-        Tele_PushScope("Font.Load");
-        char font_path[MAX_PATH];
-        App_Path(font_path, sizeof(font_path), "..\\assets\\fonts\\JetBrainsMono-2.304\\fonts\\ttf\\JetBrainsMono-Regular.ttf");
-        ok = TT_FontAtlasLoad(&g_app.assets, font_path, &g_font.data);
-        Tele_PopScope();
+        ErrorStatus_AddContext(err, "App_LoadAssets");
+        goto cleanup;
     }
 
-    if(ok)
+    Tele_PushScope("Font.Upload");
+    ok = D3D11_FontUpload(&g_app.assets, &g_font, err);
+    Tele_PopScope();
+    if(!ok)
     {
-        Tele_PushScope("Font.Upload");
-        ok = D3D11_FontUpload(&g_app.assets, &g_font);
-        Tele_PopScope();
+        ErrorStatus_AddContext(err, "App_LoadAssets");
+        goto cleanup;
     }
 
-    if(ok)
+    Tele_PushScope("Icons.Init");
+    ok = Icon_Init(&g_app.assets, err);
+    Tele_PopScope();
+    if(!ok)
     {
-        Tele_PushScope("Icons.Init");
-        ok = Icons_Init(&g_app.assets);
-        Tele_PopScope();
+        ErrorStatus_AddContext(err, "App_LoadAssets");
+        goto cleanup;
     }
 
-    if(ok)
-    {
-        g_font_texture.srv = g_font.srv;
-        g_font_texture.sampler = g_app.blit_sampler;
-        g_font_texture.width = (U32)g_font.data.width;
-        g_font_texture.height = (U32)g_font.data.height;
-    }
+    g_font_texture.srv = g_font.srv;
+    g_font_texture.sampler = g_app.blit_sampler;
+    g_font_texture.width = (U32)g_font.data.width;
+    g_font_texture.height = (U32)g_font.data.height;
+    ok = true;
 
+cleanup:
     Tele_PopFunc();
     return ok;
 }
@@ -1959,7 +2501,7 @@ App_RenderFrame(B8 live_resize)
     ui_input.mouse = App_DisplayToRender(V2((F32)g_app.input.mouse_x,
                                            (F32)g_app.input.mouse_y));
 
-    Vec2F32 mouse_delta = Vec2F32Sub(ui_input.mouse, g_app.prev_mouse);
+    Vec2F32 mouse_delta = Vec2F32_Sub(ui_input.mouse, g_app.prev_mouse);
     ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
                               Clamp(-200.0f, mouse_delta.y, 200.0f));
     g_app.prev_mouse = ui_input.mouse;
@@ -1985,7 +2527,7 @@ App_RenderFrame(B8 live_resize)
     Tele_PopScope();
 
     //- per-frame budget. The UI displays the previous frame's numbers
-    //  because the draw stats are only complete after DrawFrame(); start a
+    //  because the draw stats are only complete after App_DrawFrame(); start a
     //  fresh accumulator for this frame.
     g_app.render_metrics = {};
 
@@ -1993,7 +2535,7 @@ App_RenderFrame(B8 live_resize)
 
     Tele_PushScope("UI.Begin");
     UI_Begin(&g_font.data, UI_FONT_SIZE_DEFAULT,
-             Rng2F32FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
+             Rng2F32_FromXYWH(0.0f, 0.0f, (F32)g_app.render_width, (F32)g_app.render_height),
              ui_input,
              Clamp(0.0f, delta_seconds, 0.1f));
     Tele_PopScope();
@@ -2006,11 +2548,11 @@ App_RenderFrame(B8 live_resize)
     UI_End();
     Tele_PopScope();
 
-    DrawFrame(elapsed, live_resize);
+    App_DrawFrame(elapsed, live_resize);
 
     if(g_app.device_lost)
     {
-        printf("[d3d] device lost; exiting\n");
+        Log_WriteF(LogLevel_Error, "[d3d] device lost; exiting");
         g_app.running = false;
     }
 
@@ -2059,6 +2601,11 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     if (!register_ok)
     {
         Tele_StartupEnd();
+        ErrorStatus err = {};
+        ErrorStatus_SetWin32(&err, ErrorCode_Platform_Window, GetLastError(),
+                             "RegisterClassW failed for window class");
+        ErrorStatus_Report(&err);
+        Platform_ErrorDialog(S("Window initialization failed"), ErrorStatus_Message(&err));
         App_Shutdown();
         return 1;
     }
@@ -2077,28 +2624,41 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     if (!hwnd)
     {
         Tele_StartupEnd();
+        ErrorStatus err = {};
+        ErrorStatus_SetWin32(&err, ErrorCode_Platform_Window, GetLastError(),
+                             "CreateWindowExW failed");
+        ErrorStatus_Report(&err);
+        Platform_ErrorDialog(S("Window initialization failed"), ErrorStatus_Message(&err));
         App_Shutdown();
         return 1;
     }
 
     g_app.hwnd = hwnd;
 
-    if (!D3D11_Init(hwnd))
     {
-        Tele_StartupEnd();
-        D3D11_SetError(L"Direct3D 11 initialization failed", L"Could not initialize Direct3D 11 resources or compile the shaders.");
-        App_Shutdown();
-        DestroyWindow(hwnd);
-        return 1;
+        ErrorStatus err = {};
+        if (!D3D11_Init(hwnd, &err))
+        {
+            Tele_StartupEnd();
+            ErrorStatus_Report(&err);
+            Platform_ErrorDialog(S("Direct3D 11 initialization failed"), ErrorStatus_Message(&err));
+            App_Shutdown();
+            DestroyWindow(hwnd);
+            return 1;
+        }
     }
 
-    if (!App_LoadAssets())
     {
-        Tele_StartupEnd();
-        D3D11_SetError(L"Asset initialization failed", L"Could not load or upload the font.");
-        App_Shutdown();
-        DestroyWindow(hwnd);
-        return 1;
+        ErrorStatus err = {};
+        if (!App_LoadAssets(&err))
+        {
+            Tele_StartupEnd();
+            ErrorStatus_Report(&err);
+            Platform_ErrorDialog(S("Asset initialization failed"), ErrorStatus_Message(&err));
+            App_Shutdown();
+            DestroyWindow(hwnd);
+            return 1;
+        }
     }
 
     DemoUI_Init();
@@ -2117,7 +2677,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         Tele_FrameBegin();
 
         Tele_PushScope("OS.Pump");
-        ResetInputTransitions();
+        Input_ResetTransitions();
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
         {
             if (msg.message == WM_QUIT)

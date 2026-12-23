@@ -100,7 +100,7 @@ R_Begin(R_DrawList *dl, Arena *arena, F32 width, F32 height, R_Texture *font_tex
     dl->height = height;
     dl->font_texture = font_texture;
     dl->texture = font_texture;
-    dl->white_uv = Rng2F32Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
+    dl->white_uv = Rng2F32_Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
     dl->clip[0] = 0;
     dl->clip[1] = 0;
     dl->clip[2] = (S32)width;
@@ -190,7 +190,7 @@ R_PushVertices(R_DrawList *dl, U64 count)
 function void
 R_PushQuadUV(R_DrawList *dl, Rng2F32 rect, Rng2F32 uv, Vec4F32 color, F32 tex_weight)
 {
-    if(Rng2F32IsEmpty(rect))
+    if(Rng2F32_IsEmpty(rect))
     {
         return;
     }
@@ -213,7 +213,7 @@ R_PushQuadUV(R_DrawList *dl, Rng2F32 rect, Rng2F32 uv, Vec4F32 color, F32 tex_we
 function void
 R_PushRect(R_DrawList *dl, Rng2F32 rect, Vec4F32 color)
 {
-    if(color.a <= 0.0f || Rng2F32IsEmpty(rect))
+    if(color.a <= 0.0f || Rng2F32_IsEmpty(rect))
     {
         return;
     }
@@ -229,7 +229,7 @@ R_PushRectGradient(R_DrawList *dl, Rng2F32 rect,
                    Vec4F32 top_left, Vec4F32 top_right,
                    Vec4F32 bottom_left, Vec4F32 bottom_right)
 {
-    if(Rng2F32IsEmpty(rect))
+    if(Rng2F32_IsEmpty(rect))
     {
         return;
     }
@@ -259,7 +259,7 @@ R_PushRectGradient(R_DrawList *dl, Rng2F32 rect,
 function void
 R_PushImage(R_DrawList *dl, R_Texture *texture, Rng2F32 rect, Rng2F32 uv, Vec4F32 tint)
 {
-    if(!texture || tint.a <= 0.0f || Rng2F32IsEmpty(rect))
+    if(!texture || tint.a <= 0.0f || Rng2F32_IsEmpty(rect))
     {
         return;
     }
@@ -286,7 +286,7 @@ function void
 R_PushNineSlice(R_DrawList *dl, R_Texture *texture, Rng2F32 rect, Rng2F32 uv, R_NineSlice slice, Vec4F32 tint)
 {
     if(!texture || texture->width == 0 || texture->height == 0 ||
-       tint.a <= 0.0f || Rng2F32IsEmpty(rect))
+       tint.a <= 0.0f || Rng2F32_IsEmpty(rect))
     {
         return;
     }
@@ -307,10 +307,10 @@ R_PushNineSlice(R_DrawList *dl, R_Texture *texture, Rng2F32 rect, Rng2F32 uv, R_
     F32 u[4] = {uv.p0.x, uv.p0.x + du0, uv.p1.x - du1, uv.p1.x};
     F32 v[4] = {uv.p0.y, uv.p0.y + dv0, uv.p1.y - dv1, uv.p1.y};
 
-    F32 dst_l = Min(sl, Rng2F32Width(rect) * 0.5f);
-    F32 dst_r = Min(sr, Rng2F32Width(rect) * 0.5f);
-    F32 dst_t = Min(st, Rng2F32Height(rect) * 0.5f);
-    F32 dst_b = Min(sb, Rng2F32Height(rect) * 0.5f);
+    F32 dst_l = Min(sl, Rng2F32_Width(rect) * 0.5f);
+    F32 dst_r = Min(sr, Rng2F32_Width(rect) * 0.5f);
+    F32 dst_t = Min(st, Rng2F32_Height(rect) * 0.5f);
+    F32 dst_b = Min(sb, Rng2F32_Height(rect) * 0.5f);
 
     F32 x[4] = {rect.p0.x, rect.p0.x + dst_l, rect.p1.x - dst_r, rect.p1.x};
     F32 y[4] = {rect.p0.y, rect.p0.y + dst_t, rect.p1.y - dst_b, rect.p1.y};
@@ -321,10 +321,10 @@ R_PushNineSlice(R_DrawList *dl, R_Texture *texture, Rng2F32 rect, Rng2F32 uv, R_
     {
         for(S32 col = 0; col < 3; col += 1)
         {
-            Rng2F32 cell = Rng2F32Make(V2(x[col], y[row]), V2(x[col + 1], y[row + 1]));
-            Rng2F32 cell_uv = Rng2F32Make(V2(u[col], v[row]), V2(u[col + 1], v[row + 1]));
+            Rng2F32 cell = Rng2F32_Make(V2(x[col], y[row]), V2(x[col + 1], y[row + 1]));
+            Rng2F32 cell_uv = Rng2F32_Make(V2(u[col], v[row]), V2(u[col + 1], v[row + 1]));
 
-            if(!Rng2F32IsEmpty(cell))
+            if(!Rng2F32_IsEmpty(cell))
             {
                 R_PushQuadUV(dl, cell, cell_uv, tint, 1.0f);
             }
@@ -588,16 +588,16 @@ R_PushPolygonFill(R_DrawList *dl, Vec2F32 *points, U32 count, Vec4F32 color)
 
 // draws text[0..max_bytes) and returns the final pen x. '\n' starts a new line.
 function F32
-R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, USize max_bytes, Vec4F32 color)
+R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, USize max_bytes, Vec4F32 color)
 {
-    if(!font || text.length == 0 || color.a <= 0.0f || max_bytes == 0)
+    if(!font || text.len == 0 || color.a <= 0.0f || max_bytes == 0)
     {
         return x;
     }
 
-    if(max_bytes > text.length)
+    if(max_bytes > text.len)
     {
-        max_bytes = text.length;
+        max_bytes = text.len;
     }
 
     R_SetTexture(dl, dl->font_texture);
@@ -625,7 +625,7 @@ R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View 
         }
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Codepoint cp = String8_DecodeAt(text, i, &size);
         i += size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
@@ -672,8 +672,8 @@ R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View 
             continue;
         }
 
-        Rng2F32 rect = Rng2F32Make(V2(q.x0, q.y0), V2(q.x1, q.y1));
-        Rng2F32 uv = Rng2F32Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
+        Rng2F32 rect = Rng2F32_Make(V2(q.x0, q.y0), V2(q.x1, q.y1));
+        Rng2F32 uv = Rng2F32_Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
         R_PushQuadUV(dl, rect, uv, color, 1.0f);
     }
 
@@ -682,18 +682,18 @@ R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View 
 
 // x is the left edge, baseline_y is the text baseline. '\n' starts a new line.
 function void
-R_PushText(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, Vec4F32 color)
+R_PushText(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, Vec4F32 color)
 {
-    R_PushTextRange(dl, font, x, baseline_y, text, text.length, color);
+    R_PushTextRange(dl, font, x, baseline_y, text, text.len, color);
 }
 
 // Same as R_PushText but scales the glyph quads around the pen/baseline. Used
 // for world text (building labels) that must follow the camera zoom. The atlas
 // stays at its native size; only the emitted geometry changes.
 function F32
-R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 scale, Vec4F32 color)
+R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, F32 scale, Vec4F32 color)
 {
-    if(!font || text.length == 0 || color.a <= 0.0f || scale <= 0.0f)
+    if(!font || text.len == 0 || color.a <= 0.0f || scale <= 0.0f)
     {
         return x;
     }
@@ -705,7 +705,7 @@ R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View
     U32 previous = 0;
 
     USize i = 0;
-    while(i < text.length)
+    while(i < text.len)
     {
         if(text.data[i] == '\n')
         {
@@ -723,7 +723,7 @@ R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View
         }
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Codepoint cp = String8_DecodeAt(text, i, &size);
         i += size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
@@ -773,8 +773,8 @@ R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View
             continue;
         }
 
-        Rng2F32 rect = Rng2F32Make(V2(qx0, qy0), V2(qx1, qy1));
-        Rng2F32 uv = Rng2F32Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
+        Rng2F32 rect = Rng2F32_Make(V2(qx0, qy0), V2(qx1, qy1));
+        Rng2F32 uv = Rng2F32_Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
         R_PushQuadUV(dl, rect, uv, color, 1.0f);
     }
 
@@ -783,12 +783,12 @@ R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View
 
 // x position reached after laying out text[0..byte_index). stops at '\n'.
 function F32
-R_TextXFromIndex(Font *font, F32 x, String8_View text, USize byte_index)
+R_TextXFromIndex(Font *font, F32 x, String8 text, USize byte_index)
 {
     F32 pen_x = x;
     U32 previous = 0;
 
-    if(byte_index > text.length) byte_index = text.length;
+    if(byte_index > text.len) byte_index = text.len;
 
     USize i = 0;
     while(i < byte_index)
@@ -796,7 +796,7 @@ R_TextXFromIndex(Font *font, F32 x, String8_View text, USize byte_index)
         if(text.data[i] == '\n' || text.data[i] == '\r') break;
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Codepoint cp = String8_DecodeAt(text, i, &size);
         i += size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
@@ -826,14 +826,14 @@ R_TextXFromIndex(Font *font, F32 x, String8_View text, USize byte_index)
 // draws one line (no '\n') with "..." when it exceeds max_width. scale is the
 // text scale (1 = native glyph size, rounded like R_PushTextRange).
 function void
-R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View line, F32 max_width, F32 scale, Vec4F32 color)
+R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 line, F32 max_width, F32 scale, Vec4F32 color)
 {
     F32 line_width = TT_FontMeasureText(font, line).x * scale;
     if(line_width <= max_width)
     {
         if(scale == 1.0f)
         {
-            R_PushTextRange(dl, font, x, baseline_y, line, line.length, color);
+            R_PushTextRange(dl, font, x, baseline_y, line, line.len, color);
         }
         else
         {
@@ -862,7 +862,7 @@ R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8
     USize cut = 0;
     U32 previous = 0;
 
-    while(cut < line.length)
+    while(cut < line.len)
     {
         if(line.data[cut] == '\n' || line.data[cut] == '\r')
         {
@@ -870,7 +870,7 @@ R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8
         }
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(line, cut, &size);
+        Codepoint cp = String8_DecodeAt(line, cut, &size);
         USize next = cut + size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
@@ -907,7 +907,7 @@ R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8
     }
     else
     {
-        end_x = R_PushTextScaled(dl, font, x, baseline_y, Str8_View_Prefix(line, cut), scale, color);
+        end_x = R_PushTextScaled(dl, font, x, baseline_y, String8_Prefix(line, cut), scale, color);
         R_PushTextScaled(dl, font, end_x, baseline_y, S("..."), scale, color);
     }
 }
@@ -915,9 +915,9 @@ R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8
 // same as R_PushText, but cuts each line with "..." when it does not fit in
 // max_width and applies an optional scale around the pen/baseline.
 function void
-R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 max_width, F32 scale, Vec4F32 color)
+R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, F32 max_width, F32 scale, Vec4F32 color)
 {
-    if(!font || text.length == 0 || color.a <= 0.0f || scale <= 0.0f)
+    if(!font || text.len == 0 || color.a <= 0.0f || scale <= 0.0f)
     {
         return;
     }
@@ -926,7 +926,7 @@ R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, Strin
     {
         if(scale == 1.0f)
         {
-            R_PushTextRange(dl, font, x, baseline_y, text, text.length, color);
+            R_PushTextRange(dl, font, x, baseline_y, text, text.len, color);
         }
         else
         {
@@ -937,16 +937,16 @@ R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, Strin
 
     F32 pen_y = baseline_y;
     USize start = 0;
-    while(start <= text.length)
+    while(start <= text.len)
     {
-        USize end = Str8_LineEnd(text, start);
+        USize end = String8_LineEnd(text, start);
 
-        String8_View line = {};
+        String8 line = {};
         line.data = text.data + start;
-        line.length = end - start;
+        line.len = end - start;
         R_PushTextLineClipped(dl, font, x, pen_y, line, max_width, scale, color);
 
-        if(end >= text.length)
+        if(end >= text.len)
         {
             break;
         }
@@ -956,7 +956,7 @@ R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, Strin
 }
 
 function void
-R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8_View text, F32 max_width, Vec4F32 color)
+R_PushTextClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, F32 max_width, Vec4F32 color)
 {
     R_PushTextClippedScaled(dl, font, x, baseline_y, text, max_width, 1.0f, color);
 }

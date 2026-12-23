@@ -26,7 +26,7 @@ enum Icon_Kind : U32
 };
 
 // Cada fila debe tener exactamente ICON_W caracteres; se valida al expandir.
-global_var const char *icon_rows[Icon_Count][ICON_H] =
+global_var const char *g_icon_rows[Icon_Count][ICON_H] =
 {
     // Icon_Play
     {
@@ -96,4 +96,4 @@ global_var const char *icon_rows[Icon_Count][ICON_H] =
     },
 };
 
-static_assert((U32)Icon_Count == ArrayCount(icon_rows), "Every Icon_Kind needs its rows in icon_rows.");
+static_assert((U32)Icon_Count == ArrayCount(g_icon_rows), "Every Icon_Kind needs its rows in g_icon_rows.");

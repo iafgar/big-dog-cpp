@@ -47,12 +47,12 @@ DemoUI_BuildLegacyPanel(void)
             }
         }
 
-        if(ui_clicked(UI_Button(S("Button"))))
+        if(UI_SigClicked(UI_Button(S("Button"))))
         {
             g_demo_clicks += 1;
         }
 
-        UI_Text(Str8_View_PushF(g_ui.frame_arena, "clicks: %u", g_demo_clicks));
+        UI_Text(String8_Format(g_ui.frame_arena, "clicks: %u", g_demo_clicks));
 
         UI_Checkbox(&g_demo_check, S("Checkbox"));
         UI_Slider(&g_demo_slider, 0.0f, 1.0f, S("slider"));
@@ -72,7 +72,7 @@ DemoUI_BuildLegacyPanel(void)
         {
             for(U32 i = 0; i < 40; i += 1)
             {
-                UI_Text(Str8_View_PushF(g_ui.frame_arena, "row %u", i));
+                UI_Text(String8_Format(g_ui.frame_arena, "row %u", i));
             }
         }
         UI_Scrollbar(list, Axis2_Y);
@@ -98,10 +98,10 @@ DemoUI_BuildLegacyPanel(void)
             {
                 UI_TextSize((F32)snippet_sizes[i])
                 {
-                    UI_Text(Str8_View_PushF(g_ui.frame_arena,
+                    UI_Text(String8_Format(g_ui.frame_arena,
                                             "%u · The quick brown fox jumps over\n"
                                             "     the lazy dog. 0123456789\n"
-                                            "!@#$%^&*()_+-=[]{};:'\",.<>/?\\|~`\n"
+                                            "!@#$%%^&*()_+-=[]{};:'\",.<>/?\\|~`\n"
                                             "ÁÉÍÓÚ áéíóú ñÑ ¿¡«»©®£¥§¬°±µ¶·",
                                             snippet_sizes[i]));
                 }
@@ -255,7 +255,7 @@ DemoUI_CheckPolygon(Vec2F32 *pts, U32 count)
     return DemoNotice_None;
 }
 
-function String8_View
+function String8
 DemoUI_NoticeText(void)
 {
     switch(g_demo_notice)
@@ -334,7 +334,7 @@ DemoUI_AddVertex(Vec2F32 p)
     if(g_demo_active_count > 0)
     {
         Vec2F32 last = g_demo_active_points[g_demo_active_count - 1];
-        Vec2F32 d = Vec2F32Sub(p, last);
+        Vec2F32 d = Vec2F32_Sub(p, last);
         F32 zoom = g_demo_canvas.zoom > 0.0001f ? g_demo_canvas.zoom : 1.0f;
         if((d.x * d.x + d.y * d.y) * zoom * zoom < 16.0f)
         {
@@ -448,10 +448,10 @@ DemoUI_DrawCanvas(R_DrawList *dl, UI_CanvasView view, Rng2F32 clip, void *user)
             F32 outer = hot ? 13.0f : 9.0f;
             F32 inner = hot ? 8.0f : 5.0f;
 
-            R_PushRect(dl, Rng2F32FromXYWH(p.x - outer * 0.5f, p.y - outer * 0.5f, outer, outer),
+            R_PushRect(dl, Rng2F32_FromXYWH(p.x - outer * 0.5f, p.y - outer * 0.5f, outer, outer),
                        V4(0.0f, 0.0f, 0.0f, 0.90f));
-            R_PushRect(dl, Rng2F32FromXYWH(p.x - inner * 0.5f, p.y - inner * 0.5f, inner, inner),
-                       hot ? ui_accent : V4(1.0f, 1.0f, 1.0f, 1.0f));
+            R_PushRect(dl, Rng2F32_FromXYWH(p.x - inner * 0.5f, p.y - inner * 0.5f, inner, inner),
+                       hot ? g_ui_accent : V4(1.0f, 1.0f, 1.0f, 1.0f));
         }
     }
 }
@@ -461,9 +461,13 @@ DemoUI_Init(void)
 {
     char image_path[MAX_PATH];
     App_Path(image_path, sizeof(image_path), "..\\assets\\images\\mc.jpg");
-    if(!D3D11_TextureLoadImage(image_path, false, &g_demo_image))
+    String8 image_path8 = String8_FromCString(image_path);
+    ErrorStatus image_err = {};
+    if(!D3D11_TextureLoadImage(image_path8, false, &g_demo_image, &image_err))
     {
-        printf("[demo] no se pudo cargar mc.jpg; el fondo usará solo color\n");
+        ErrorStatus_AddContext(&image_err, "DemoUI_Init");
+        ErrorStatus_Report(&image_err);
+        Log_WriteF(LogLevel_Warn, "[demo] no se pudo cargar mc.jpg; el fondo usara solo color");
     }
 
     DemoUI_ResetDoc();
@@ -555,11 +559,11 @@ DemoUI_Build(void)
             UI_Box *actions = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###demo_actions"));
             UI_Parent(actions)
             {
-                if(ui_clicked(UI_Button(S("Deshacer"))))
+                if(UI_SigClicked(UI_Button(S("Deshacer"))))
                 {
                     DemoUI_UndoLastPoly();
                 }
-                if(ui_clicked(UI_Button(S("Limpiar"))))
+                if(UI_SigClicked(UI_Button(S("Limpiar"))))
                 {
                     DemoUI_Clear();
                 }
@@ -571,7 +575,7 @@ DemoUI_Build(void)
             }
             else
             {
-                UI_Text(Str8_View_PushF(g_ui.frame_arena, "polígonos: %u", g_demo_poly_count));
+                UI_Text(String8_Format(g_ui.frame_arena, "polígonos: %u", g_demo_poly_count));
             }
         }
 
@@ -583,7 +587,7 @@ DemoUI_Build(void)
         UI_Parent(canvas_host)
         {
             UI_CanvasOpt opt = {};
-            opt.world_bounds = Rng2F32FromXYWH(0.0f, 0.0f, DEMO_WORLD_WIDTH, DEMO_WORLD_HEIGHT);
+            opt.world_bounds = Rng2F32_FromXYWH(0.0f, 0.0f, DEMO_WORLD_WIDTH, DEMO_WORLD_HEIGHT);
 
             Vec4F32 fallback = V4(0.045f, 0.050f, 0.065f, 1.0f);
             if(g_demo_use_image_bg)
@@ -591,7 +595,7 @@ DemoUI_Build(void)
                 opt.background = UI_BackgroundColorImage(
                     fallback,
                     UI_ImageMake(&g_demo_image,
-                                 Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f),
+                                 Rng2F32_FromXYWH(0.0f, 0.0f, 1.0f, 1.0f),
                                  V4(1.0f, 1.0f, 1.0f, 1.0f),
                                  UI_ImageFit_Contain));
             }
@@ -613,7 +617,7 @@ DemoUI_Build(void)
             B8 near_first = false;
             if(canvas_in.hovered && g_demo_active_count >= 1)
             {
-                Vec2F32 d = Vec2F32Sub(canvas_in.mouse_world, g_demo_active_points[0]);
+                Vec2F32 d = Vec2F32_Sub(canvas_in.mouse_world, g_demo_active_points[0]);
                 near_first = (d.x * d.x + d.y * d.y) <= close_radius * close_radius;
             }
             g_demo_close_hint = (B8)(near_first && g_demo_active_count >= 3);

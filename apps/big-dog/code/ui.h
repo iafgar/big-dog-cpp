@@ -39,37 +39,37 @@ UI_KeyMatch(UI_Key a, UI_Key b)
     return a.v == b.v;
 }
 
-function String8_View
-UI_HashPartFromString(String8_View string)
+function String8
+UI_HashPartFromString(String8 string)
 {
     // '###' replaces the whole hashed part; '##' hides everything after it.
-    USize pos = Str8_View_Find(string, "###", 0);
-    if(pos < string.length)
+    USize pos = String8_Find(string, S("###"), 0);
+    if(pos < string.len)
     {
-        return Str8_View_Skip(string, pos);
+        return String8_Skip(string, pos);
     }
     return string;
 }
 
-function String8_View
-UI_DisplayPartFromString(String8_View string)
+function String8
+UI_DisplayPartFromString(String8 string)
 {
-    USize pos = Str8_View_Find(string, "##", 0);
-    return Str8_View_Prefix(string, pos);
+    USize pos = String8_Find(string, S("##"), 0);
+    return String8_Prefix(string, pos);
 }
 
 function UI_Key
-UI_KeyFromString(UI_Key seed, String8_View string)
+UI_KeyFromString(UI_Key seed, String8 string)
 {
     UI_Key result = {};
 
     // NOTE: keys are 64-bit hashes. Two different strings could collide and
     // silently share a box across frames; same-frame duplicates are asserted
     // in UI_BoxMakeFromKey.
-    if(string.length != 0)
+    if(string.len != 0)
     {
-        String8_View hash_part = UI_HashPartFromString(string);
-        result.v = Hash_Mem(hash_part.data, hash_part.length, seed.v);
+        String8 hash_part = UI_HashPartFromString(string);
+        result.v = Hash_Mem(hash_part.data, hash_part.len, seed.v);
     }
 
     return result;
@@ -300,7 +300,7 @@ UI_AnchorFactor(UI_AnchorPoint point, Axis2 axis)
 //  UI_Em is defined after UI_State, where the active style/next box is known.
 
 #define UI_FONT_SIZE_DEFAULT 17
-global_var U32 ui_default_font_size = UI_FONT_SIZE_DEFAULT;
+global_var U32 g_ui_default_font_size = UI_FONT_SIZE_DEFAULT;
 
 function U32
 UI_FontSizeClamp(F32 size)
@@ -419,15 +419,15 @@ typedef struct UI_Signal
     Vec2F32 drag_delta;
 } UI_Signal;
 
-#define ui_hot(s)         (((s).f & UI_SignalFlag_Hot) != 0)
-#define ui_active(s)      (((s).f & UI_SignalFlag_Active) != 0)
-#define ui_pressed(s)     (((s).f & UI_SignalFlag_Pressed) != 0)
-#define ui_released(s)    (((s).f & UI_SignalFlag_Released) != 0)
-#define ui_clicked(s)     (((s).f & UI_SignalFlag_Clicked) != 0)
-#define ui_right_clicked(s) (((s).f & UI_SignalFlag_RightClicked) != 0)
-#define ui_mouse_over(s)  (((s).f & UI_SignalFlag_MouseOver) != 0)
-#define ui_dragging(s)    (((s).f & UI_SignalFlag_Dragging) != 0)
-#define ui_focused(s)     (((s).f & UI_SignalFlag_Focused) != 0)
+#define UI_SigHot(s)         (((s).f & UI_SignalFlag_Hot) != 0)
+#define UI_SigActive(s)      (((s).f & UI_SignalFlag_Active) != 0)
+#define UI_SigPressed(s)     (((s).f & UI_SignalFlag_Pressed) != 0)
+#define UI_SigReleased(s)    (((s).f & UI_SignalFlag_Released) != 0)
+#define UI_SigClicked(s)     (((s).f & UI_SignalFlag_Clicked) != 0)
+#define UI_SigRightClicked(s) (((s).f & UI_SignalFlag_RightClicked) != 0)
+#define UI_SigMouseOver(s)  (((s).f & UI_SignalFlag_MouseOver) != 0)
+#define UI_SigDragging(s)    (((s).f & UI_SignalFlag_Dragging) != 0)
+#define UI_SigFocused(s)     (((s).f & UI_SignalFlag_Focused) != 0)
 
 //
 // BOX
@@ -458,8 +458,8 @@ struct UI_Box
 
     //- per-frame equipment
     UI_BoxFlags flags;
-    String8_View string;
-    String8_View hover_text; // tooltip shown when this box (or a child) is hovered
+    String8 string;
+    String8 hover_text; // tooltip shown when this box (or a child) is hovered
     UI_Size pref_size[Axis2_COUNT];
     Axis2 child_layout_axis;
     UI_LayoutKind layout;
@@ -551,7 +551,7 @@ UI_StyleDefault(void)
     s.text_align = UI_TextAlign_Left;
     s.text_valign = UI_VAlign_Center;
     s.text_scale = 1.0f;
-    s.font_size = ui_default_font_size;
+    s.font_size = g_ui_default_font_size;
     s.opacity = 1.0f;
     return s;
 }
@@ -597,7 +597,7 @@ typedef struct UI_BoxOpt
     B32 has_opacity;
     B32 has_view_size;
     Vec2F32 view_size;
-    String8_View hover_text;
+    String8 hover_text;
 } UI_BoxOpt;
 
 //
@@ -780,7 +780,7 @@ function Font *
 UI_ActiveEmFont(void)
 {
     UI_State *ui = &g_ui;
-    U32 size = ui->default_font_size ? ui->default_font_size : ui_default_font_size;
+    U32 size = ui->default_font_size ? ui->default_font_size : g_ui_default_font_size;
 
     if(ui->style_stack_top >= 0)
     {
@@ -802,19 +802,19 @@ UI_Em(F32 factor)
 }
 
 // accent color used by the slider/checkbox fastpaths and by builder code.
-global_var Vec4F32 ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
+global_var Vec4F32 g_ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
 
 // scrollbar styling (em-based sizes follow the UI font)
-global_var F32 ui_scrollbar_thickness_em = 0.45f;
-global_var F32 ui_scrollbar_min_thumb_em = 1.2f;
-global_var F32 ui_scrollbar_margin_em    = 0.08f;
-global_var Vec4F32 ui_scrollbar_track        = {0.02f, 0.025f, 0.035f, 0.55f};
-global_var Vec4F32 ui_scrollbar_thumb        = {0.52f, 0.57f, 0.67f, 0.90f};
-global_var Vec4F32 ui_scrollbar_thumb_hot    = {0.72f, 0.78f, 0.88f, 0.97f};
-global_var Vec4F32 ui_scrollbar_thumb_active = {0.90f, 0.94f, 1.00f, 1.00f};
+global_var F32 g_ui_scrollbar_thickness_em = 0.45f;
+global_var F32 g_ui_scrollbar_min_thumb_em = 1.2f;
+global_var F32 g_ui_scrollbar_margin_em    = 0.08f;
+global_var Vec4F32 g_ui_scrollbar_track        = {0.02f, 0.025f, 0.035f, 0.55f};
+global_var Vec4F32 g_ui_scrollbar_thumb        = {0.52f, 0.57f, 0.67f, 0.90f};
+global_var Vec4F32 g_ui_scrollbar_thumb_hot    = {0.72f, 0.78f, 0.88f, 0.97f};
+global_var Vec4F32 g_ui_scrollbar_thumb_active = {0.90f, 0.94f, 1.00f, 1.00f};
 
 // seconds a box must stay hovered before its hover text is shown.
-global_var F32 ui_tooltip_delay = 0.5f;
+global_var F32 g_ui_tooltip_delay = 0.5f;
 
 //
 // STATE / CACHE
@@ -1004,11 +1004,11 @@ UI_BoxContainsPointer(UI_Box *box)
     {
         if(p->flags & UI_BoxFlag_Clip)
         {
-            rect = Rng2F32Intersect(rect, p->rect);
+            rect = Rng2F32_Intersect(rect, p->rect);
         }
     }
 
-    return Rng2F32Contains(rect, ui->input.mouse);
+    return Rng2F32_Contains(rect, ui->input.mouse);
 }
 
 // geometric hit test for one box (clip-aware). does not know about boxes
@@ -1347,7 +1347,7 @@ function void UI_SetNextOpacity(F32 opacity)               { g_ui.next.opacity =
 function void UI_SetNextTextScale(F32 scale)               { g_ui.next.text_scale = scale; g_ui.next.has_text_scale = true; }
 function void UI_SetNextTextSize(F32 size)                { g_ui.next.font_size = UI_FontSizeClamp(size); g_ui.next.has_font_size = true; }
 function void UI_SetNextTextVAlign(UI_VAlign align)        { g_ui.next.text_valign = align; g_ui.next.has_text_valign = true; }
-function void UI_SetNextHoverText(String8_View text)       { g_ui.next.hover_text = text; }
+function void UI_SetNextHoverText(String8 text)       { g_ui.next.hover_text = text; }
 
 function void
 UI_SetNextAttach(UI_Attach attach)
@@ -1382,7 +1382,7 @@ UI_SetNextHoverTextF(char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
-    g_ui.next.hover_text = Str8_View_PushFV(g_ui.frame_arena, fmt, args);
+    g_ui.next.hover_text = String8_FormatV(g_ui.frame_arena, fmt, args);
     va_end(args);
 }
 
@@ -1467,8 +1467,8 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
     box->text_color = ui->next.has_text_color ? ui->next.text_color : style->text_color;
     box->border_color = ui->next.has_border_color ? ui->next.border_color : style->border_color;
     box->text_align = style->text_align;
-    box->hover_text = ui->next.hover_text.length > 0
-                          ? Str8_View_CloneZ(ui->frame_arena, ui->next.hover_text)
+    box->hover_text = ui->next.hover_text.len > 0
+                          ? String8_CloneZ(ui->frame_arena, ui->next.hover_text)
                           : ui->next.hover_text;
     box->has_view_size = ui->next.has_view_size;
     box->view_size = ui->next.view_size;
@@ -1509,7 +1509,7 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
 }
 
 function UI_Box *
-UI_BoxMake(UI_BoxFlags flags, String8_View string)
+UI_BoxMake(UI_BoxFlags flags, String8 string)
 {
     UI_State *ui = &g_ui;
     UI_Box *parent = UI_TopParent();
@@ -1520,7 +1520,7 @@ UI_BoxMake(UI_BoxFlags flags, String8_View string)
     UI_Key seed = parent ? parent->key : UI_KeyZero();
     UI_Key key;
 
-    if(string.length != 0)
+    if(string.len != 0)
     {
         key = UI_KeyFromString(seed, string);
     }
@@ -1531,12 +1531,12 @@ UI_BoxMake(UI_BoxFlags flags, String8_View string)
         // anonymous siblings conditionally shifts their identity. Anything that
         // needs to keep state across frames should carry a real label (or a
         // '##name' suffix).
-        String8_View synthetic = Str8_View_PushF(ui->frame_arena, "##box_%llu", parent ? parent->child_count : 0);
+        String8 synthetic = String8_Format(ui->frame_arena, "##box_%llu", parent ? parent->child_count : 0);
         key = UI_KeyFromString(seed, synthetic);
     }
 
     UI_Box *box = UI_BoxMakeFromKey(flags, key);
-    box->string = Str8_View_CloneZ(ui->frame_arena, string);
+    box->string = String8_CloneZ(ui->frame_arena, string);
 
     return box;
 }
@@ -1544,7 +1544,7 @@ UI_BoxMake(UI_BoxFlags flags, String8_View string)
 function UI_Box *
 UI_BoxMakeFV(UI_BoxFlags flags, char *fmt, va_list args)
 {
-    String8_View string = Str8_View_PushFV(g_ui.frame_arena, fmt, args);
+    String8 string = String8_FormatV(g_ui.frame_arena, fmt, args);
     return UI_BoxMake(flags, string);
 }
 
@@ -1570,7 +1570,7 @@ UI_SignalFromBox(UI_Box *box)
     UI_Signal sig = {};
     sig.box = box;
     sig.mouse = ui->input.mouse;
-    sig.drag_delta = Vec2F32Sub(ui->input.mouse, ui->drag_start);
+    sig.drag_delta = Vec2F32_Sub(ui->input.mouse, ui->drag_start);
 
     B32 over = box->hovered;
 
@@ -1767,7 +1767,7 @@ UI_CalcSizesStandalone(UI_Box *box, Axis2 axis)
 
         case UI_SizeKind_Null:
         {
-            if(!box->first && box->string.length > 0)
+            if(!box->first && box->string.len > 0)
             {
                 Vec2F32 dim = UI_BoxTextSize(box);
                 F32 pad = (axis == Axis2_X) ? (box->padding.l + box->padding.r)
@@ -1813,7 +1813,7 @@ UI_CalcSizesUpwards(UI_Box *box, Axis2 axis)
 
         F32 parent_size = fixed_parent
                               ? UI_ContentSize(fixed_parent, axis)
-                              : (axis == Axis2_X ? Rng2F32Width(g_ui.viewport) : Rng2F32Height(g_ui.viewport));
+                              : (axis == Axis2_X ? Rng2F32_Width(g_ui.viewport) : Rng2F32_Height(g_ui.viewport));
 
         box->computed_size[axis] = parent_size * box->pref_size[axis].value;
     }
@@ -2191,8 +2191,8 @@ UI_PositionRec(UI_Box *box, Axis2 axis)
         if(floating && child->has_attach)
         {
             Rng2F32 attach_parent = child->attach.to_viewport ? g_ui.viewport : box->rect;
-            F32 parent_size = (axis == Axis2_X) ? Rng2F32Width(attach_parent)
-                                                : Rng2F32Height(attach_parent);
+            F32 parent_size = (axis == Axis2_X) ? Rng2F32_Width(attach_parent)
+                                                : Rng2F32_Height(attach_parent);
             F32 parent_anchor = attach_parent.p0.v[axis] +
                                 UI_AnchorFactor(child->attach.parent, axis) * parent_size;
             F32 self_anchor = UI_AnchorFactor(child->attach.self, axis) * child->computed_size[axis];
@@ -2209,7 +2209,7 @@ UI_PositionRec(UI_Box *box, Axis2 axis)
         // floating boxes can be pinned to the viewport (tooltips, popups)
         if(child->flags & UI_BoxFlag_KeepOnScreen)
         {
-            F32 view_size = (axis == Axis2_X ? Rng2F32Width(g_ui.viewport) : Rng2F32Height(g_ui.viewport));
+            F32 view_size = (axis == Axis2_X ? Rng2F32_Width(g_ui.viewport) : Rng2F32_Height(g_ui.viewport));
             F32 clamped = Clamp(0.0f, child_p0, Max(0.0f, view_size - child->computed_size[axis]));
             child->computed_rel_position[axis] += clamped - child_p0;
             child_p0 = clamped;
@@ -2232,8 +2232,8 @@ UI_PositionRec(UI_Box *box, Axis2 axis)
 function void
 UI_LayoutRoot(UI_Box *root)
 {
-    root->computed_size[Axis2_X] = Rng2F32Width(g_ui.viewport);
-    root->computed_size[Axis2_Y] = Rng2F32Height(g_ui.viewport);
+    root->computed_size[Axis2_X] = Rng2F32_Width(g_ui.viewport);
+    root->computed_size[Axis2_Y] = Rng2F32_Height(g_ui.viewport);
 
     for(S32 axis = Axis2_X; axis < Axis2_COUNT; axis += 1)
     {
@@ -2406,12 +2406,12 @@ UI_ScrollbarGeomFromBox(UI_Box *bar)
     }
 
     Rng2F32 rect = bar->rect;
-    F32 minor = (axis == Axis2_Y) ? Rng2F32Width(rect) : Rng2F32Height(rect);
-    F32 major = (axis == Axis2_Y) ? Rng2F32Height(rect) : Rng2F32Width(rect);
-    F32 margin = Min(UI_EmFromFont(bar->font, ui_scrollbar_margin_em), Max(0.0f, minor * 0.25f));
+    F32 minor = (axis == Axis2_Y) ? Rng2F32_Width(rect) : Rng2F32_Height(rect);
+    F32 major = (axis == Axis2_Y) ? Rng2F32_Height(rect) : Rng2F32_Width(rect);
+    F32 margin = Min(UI_EmFromFont(bar->font, g_ui_scrollbar_margin_em), Max(0.0f, minor * 0.25f));
     F32 track_len = Max(0.0f, major - margin * 2.0f);
 
-    F32 min_thumb = Min(track_len, UI_EmFromFont(bar->font, ui_scrollbar_min_thumb_em));
+    F32 min_thumb = Min(track_len, UI_EmFromFont(bar->font, g_ui_scrollbar_min_thumb_em));
     F32 thumb_len = Clamp(min_thumb, track_len * (view / total), track_len);
     F32 max_off = Max(0.0f, total - view);
     F32 t = (max_off > 0.0f) ? Clamp(0.0f, content->view_off.v[axis] / max_off, 1.0f) : 0.0f;
@@ -2425,17 +2425,17 @@ UI_ScrollbarGeomFromBox(UI_Box *bar)
 
     if(axis == Axis2_Y)
     {
-        g.track = Rng2F32FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
+        g.track = Rng2F32_FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
                                   Max(0.0f, minor - margin * 2.0f), track_len);
-        g.thumb = Rng2F32FromXYWH(g.track.p0.x, g.track.p0.y + thumb_pos,
-                                  Rng2F32Width(g.track), thumb_len);
+        g.thumb = Rng2F32_FromXYWH(g.track.p0.x, g.track.p0.y + thumb_pos,
+                                  Rng2F32_Width(g.track), thumb_len);
     }
     else
     {
-        g.track = Rng2F32FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
+        g.track = Rng2F32_FromXYWH(rect.p0.x + margin, rect.p0.y + margin,
                                   track_len, Max(0.0f, minor - margin * 2.0f));
-        g.thumb = Rng2F32FromXYWH(g.track.p0.x + thumb_pos, g.track.p0.y,
-                                  thumb_len, Rng2F32Height(g.track));
+        g.thumb = Rng2F32_FromXYWH(g.track.p0.x + thumb_pos, g.track.p0.y,
+                                  thumb_len, Rng2F32_Height(g.track));
     }
 
     return g;
@@ -2450,8 +2450,8 @@ UI_ScrollbarThumbDraw(R_DrawList *dl, UI_Box *bar)
         return;
     }
 
-    Vec4F32 color = Vec4F32Lerp(ui_scrollbar_thumb, ui_scrollbar_thumb_hot, bar->hot_t);
-    color = Vec4F32Lerp(color, ui_scrollbar_thumb_active, bar->active_t);
+    Vec4F32 color = Vec4F32_Lerp(g_ui_scrollbar_thumb, g_ui_scrollbar_thumb_hot, bar->hot_t);
+    color = Vec4F32_Lerp(color, g_ui_scrollbar_thumb_active, bar->active_t);
     R_PushRect(dl, g.thumb, UI_ColorOpacity(color, bar->opacity));
 }
 
@@ -2475,9 +2475,9 @@ UI_ScrollbarHandleInput(UI_Box *bar, UI_Signal sig)
 
     Axis2 axis = g.axis;
 
-    if(ui_pressed(sig))
+    if(UI_SigPressed(sig))
     {
-        B32 on_thumb = Rng2F32Contains(g.thumb, sig.mouse);
+        B32 on_thumb = Rng2F32_Contains(g.thumb, sig.mouse);
         bar->scroll_drag = on_thumb;
 
         if(!on_thumb)
@@ -2489,7 +2489,7 @@ UI_ScrollbarHandleInput(UI_Box *bar, UI_Signal sig)
         }
     }
 
-    if(ui_active(sig) && ui->input.left_down && bar->scroll_drag)
+    if(UI_SigActive(sig) && ui->input.left_down && bar->scroll_drag)
     {
         F32 scrollable = g.track_len - g.thumb_len;
         if(scrollable > 0.5f)
@@ -2525,8 +2525,8 @@ UI_Scrollbar(UI_Box *scroll_box, Axis2 axis)
         return;
     }
 
-    F32 thickness = UI_Em(ui_scrollbar_thickness_em);
-    F32 margin = UI_Em(ui_scrollbar_margin_em);
+    F32 thickness = UI_Em(g_ui_scrollbar_thickness_em);
+    F32 margin = UI_Em(g_ui_scrollbar_margin_em);
 
     Axis2 other = (axis == Axis2_Y) ? Axis2_X : Axis2_Y;
     B32 other_overflow = (scroll_box->flags & (UI_BoxFlag_ScrollX << other)) != 0 &&
@@ -2563,7 +2563,7 @@ UI_Scrollbar(UI_Box *scroll_box, Axis2 axis)
         UI_SetNextPrefSize(Axis2_Y, UI_Px(h, 1.0f));
         UI_SetNextFixedPos(V2(x, y));
         UI_SetNextPad(0.0f);
-        UI_SetNextBg(ui_scrollbar_track);
+        UI_SetNextBg(g_ui_scrollbar_track);
 
         UI_Box *bar = UI_BoxMake(0, axis == Axis2_Y ? S("###scrollbar_y") : S("###scrollbar_x"));
         UI_Signal sig = UI_SignalFromBox(bar);
@@ -2732,10 +2732,10 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
 
     UI_BoxReset(box, key);
 
-    box->pref_size[Axis2_X] = UI_Px(Rng2F32Width(viewport), 1.0f);
-    box->pref_size[Axis2_Y] = UI_Px(Rng2F32Height(viewport), 1.0f);
-    box->computed_size[Axis2_X] = Rng2F32Width(viewport);
-    box->computed_size[Axis2_Y] = Rng2F32Height(viewport);
+    box->pref_size[Axis2_X] = UI_Px(Rng2F32_Width(viewport), 1.0f);
+    box->pref_size[Axis2_Y] = UI_Px(Rng2F32_Height(viewport), 1.0f);
+    box->computed_size[Axis2_X] = Rng2F32_Width(viewport);
+    box->computed_size[Axis2_Y] = Rng2F32_Height(viewport);
     box->rect = viewport;
     box->child_layout_axis = Axis2_Y;
     box->layout = UI_Layout_Column;
@@ -2743,7 +2743,7 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
     box->child_gap = 0.0f;
     box->opacity = 1.0f;
     box->text_scale = 1.0f;
-    box->font_size = ui->default_font_size ? ui->default_font_size : ui_default_font_size;
+    box->font_size = ui->default_font_size ? ui->default_font_size : g_ui_default_font_size;
     box->font = UI_FontAtSize(ui->font_atlas, box->font_size);
     box->text_valign = UI_VAlign_Center;
     for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
@@ -2776,8 +2776,8 @@ UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Inp
     // into it until the next UI_Begin.
     Arena_SetPos(ui->frame_arena, 0);
 
-    ui_default_font_size = UI_FontSizeClamp((F32)default_font_size);
-    ui->default_font_size = ui_default_font_size;
+    g_ui_default_font_size = UI_FontSizeClamp((F32)default_font_size);
+    ui->default_font_size = g_ui_default_font_size;
     ui->font_atlas = font_atlas;
     ui->viewport = viewport;
     ui->input = input;
@@ -2847,14 +2847,14 @@ UI_HoverTextFlush(void)
     for(UI_Box *box = ui->top_hover_box; box; box = box->parent)
     {
         if(box == ui->tooltip_root) break;
-        if(box->hover_text.length > 0)
+        if(box->hover_text.len > 0)
         {
             owner = box;
             break;
         }
     }
 
-    if(owner == null || owner->hover_time < ui_tooltip_delay)
+    if(owner == null || owner->hover_time < g_ui_tooltip_delay)
     {
         return;
     }
@@ -3000,11 +3000,11 @@ UI_DrawImageRect(R_DrawList *dl, UI_Image *image, Rng2F32 rect, Rng2F32 clip, Ve
     Rng2F32 uv = image->uv;
     if(uv.p1.x <= uv.p0.x || uv.p1.y <= uv.p0.y)
     {
-        uv = Rng2F32FromXYWH(0.0f, 0.0f, 1.0f, 1.0f);
+        uv = Rng2F32_FromXYWH(0.0f, 0.0f, 1.0f, 1.0f);
     }
 
-    Rng2F32 image_clip = Rng2F32Intersect(clip, rect);
-    if(Rng2F32IsEmpty(image_clip))
+    Rng2F32 image_clip = Rng2F32_Intersect(clip, rect);
+    if(Rng2F32_IsEmpty(image_clip))
     {
         return;
     }
@@ -3026,16 +3026,16 @@ UI_DrawImageRect(R_DrawList *dl, UI_Image *image, Rng2F32 rect, Rng2F32 clip, Ve
 
             if(src_w > 0.0f && src_h > 0.0f)
             {
-                F32 scale_x = Rng2F32Width(rect) / src_w;
-                F32 scale_y = Rng2F32Height(rect) / src_h;
+                F32 scale_x = Rng2F32_Width(rect) / src_w;
+                F32 scale_y = Rng2F32_Height(rect) / src_h;
                 F32 scale = (image->fit == UI_ImageFit_Contain) ? Min(scale_x, scale_y)
                                                                 : Max(scale_x, scale_y);
                 F32 w = src_w * scale;
                 F32 h = src_h * scale;
-                F32 x = rect.p0.x + (Rng2F32Width(rect) - w) * 0.5f;
-                F32 y = rect.p0.y + (Rng2F32Height(rect) - h) * 0.5f;
+                F32 x = rect.p0.x + (Rng2F32_Width(rect) - w) * 0.5f;
+                F32 y = rect.p0.y + (Rng2F32_Height(rect) - h) * 0.5f;
 
-                R_PushImage(dl, texture, Rng2F32FromXYWH(x, y, w, h), uv, tint);
+                R_PushImage(dl, texture, Rng2F32_FromXYWH(x, y, w, h), uv, tint);
             }
         } break;
 
@@ -3053,7 +3053,7 @@ UI_DrawImageRect(R_DrawList *dl, UI_Image *image, Rng2F32 rect, Rng2F32 clip, Ve
                 {
                     for(F32 x = rect.p0.x; x < rect.p1.x; x += step_x)
                     {
-                        Rng2F32 tile = Rng2F32Make(V2(x, y), V2(Min(x + step_x, rect.p1.x),
+                        Rng2F32 tile = Rng2F32_Make(V2(x, y), V2(Min(x + step_x, rect.p1.x),
                                                                 Min(y + step_y, rect.p1.y)));
                         R_PushImage(dl, texture, tile, uv, tint);
                     }
@@ -3082,11 +3082,11 @@ UI_DrawImageBox(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip)
     Vec4F32 tint = image->tint;
     if(box->flags & UI_BoxFlag_DrawHotEffects)
     {
-        tint = Vec4F32Lerp(tint, V4(1.0f, 1.0f, 1.0f, tint.a), box->hot_t * 0.10f);
+        tint = Vec4F32_Lerp(tint, V4(1.0f, 1.0f, 1.0f, tint.a), box->hot_t * 0.10f);
     }
     if(box->flags & UI_BoxFlag_DrawActiveEffects)
     {
-        tint = Vec4F32Lerp(tint, V4(0.0f, 0.0f, 0.0f, tint.a), box->active_t * 0.25f);
+        tint = Vec4F32_Lerp(tint, V4(0.0f, 0.0f, 0.0f, tint.a), box->active_t * 0.25f);
     }
     tint = UI_ColorOpacity(tint, box->opacity);
 
@@ -3101,10 +3101,10 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
 
     if(box->flags & UI_BoxFlag_Clip)
     {
-        child_clip = Rng2F32Intersect(clip, rect);
+        child_clip = Rng2F32_Intersect(clip, rect);
     }
 
-    if(Rng2F32IsEmpty(child_clip))
+    if(Rng2F32_IsEmpty(child_clip))
     {
         return;
     }
@@ -3117,11 +3117,11 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
                      : V4(0.0f, 0.0f, 0.0f, 0.0f);
     if(box->flags & UI_BoxFlag_DrawHotEffects)
     {
-        bg = Vec4F32Lerp(bg, V4(1.0f, 1.0f, 1.0f, bg.a), box->hot_t * 0.10f);
+        bg = Vec4F32_Lerp(bg, V4(1.0f, 1.0f, 1.0f, bg.a), box->hot_t * 0.10f);
     }
     if(box->flags & UI_BoxFlag_DrawActiveEffects)
     {
-        bg = Vec4F32Lerp(bg, V4(0.0f, 0.0f, 0.0f, bg.a), box->active_t * 0.25f);
+        bg = Vec4F32_Lerp(bg, V4(0.0f, 0.0f, 0.0f, bg.a), box->active_t * 0.25f);
     }
     bg = UI_ColorOpacity(bg, box->opacity);
 
@@ -3129,8 +3129,8 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     if(box->flags & UI_BoxFlag_DrawDropShadow)
     {
         R_SetClip(dl, clip);
-        Rng2F32 shadow = Rng2F32FromXYWH(rect.p0.x + 4.0f, rect.p0.y + 6.0f,
-                                         Rng2F32Width(rect), Rng2F32Height(rect));
+        Rng2F32 shadow = Rng2F32_FromXYWH(rect.p0.x + 4.0f, rect.p0.y + 6.0f,
+                                         Rng2F32_Width(rect), Rng2F32_Height(rect));
         R_PushRect(dl, shadow, UI_ColorOpacity(V4(0.0f, 0.0f, 0.0f, 0.30f), box->opacity));
     }
 
@@ -3167,18 +3167,18 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     {
         F32 t = Clamp(0.0f, box->value, 1.0f);
         F32 inset = UI_EmFromFont(box->font, 0.2f);
-        Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
-                                        Rng2F32Width(rect) - inset * 2.0f,
-                                        Rng2F32Height(rect) - inset * 2.0f);
-        R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y,
-                                       Rng2F32Width(inner) * t, Rng2F32Height(inner)),
-                   UI_ColorOpacity(ui_accent, box->opacity));
+        Rng2F32 inner = Rng2F32_FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
+                                        Rng2F32_Width(rect) - inset * 2.0f,
+                                        Rng2F32_Height(rect) - inset * 2.0f);
+        R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y,
+                                       Rng2F32_Width(inner) * t, Rng2F32_Height(inner)),
+                   UI_ColorOpacity(g_ui_accent, box->opacity));
 
         F32 thumb_half = UI_EmFromFont(box->font, 0.15f);
-        F32 thumb_x = inner.p0.x + Rng2F32Width(inner) * t;
-        R_PushRect(dl, Rng2F32FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_EmFromFont(box->font, 0.1f),
+        F32 thumb_x = inner.p0.x + Rng2F32_Width(inner) * t;
+        R_PushRect(dl, Rng2F32_FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_EmFromFont(box->font, 0.1f),
                                        thumb_half * 2.0f,
-                                       Rng2F32Height(rect) - UI_EmFromFont(box->font, 0.2f)),
+                                       Rng2F32_Height(rect) - UI_EmFromFont(box->font, 0.2f)),
                    UI_ColorOpacity(V4(0.95f, 0.97f, 1.0f, 1.0f), box->opacity));
     }
 
@@ -3186,22 +3186,22 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     if(box->flags & UI_BoxFlag_CheckMark && box->value != 0.0f)
     {
         F32 inset = UI_EmFromFont(box->font, 0.2f);
-        Rng2F32 inner = Rng2F32FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
-                                        Rng2F32Width(rect) - inset * 2.0f,
-                                        Rng2F32Height(rect) - inset * 2.0f);
-        R_PushRect(dl, inner, UI_ColorOpacity(ui_accent, box->opacity));
+        Rng2F32 inner = Rng2F32_FromXYWH(rect.p0.x + inset, rect.p0.y + inset,
+                                        Rng2F32_Width(rect) - inset * 2.0f,
+                                        Rng2F32_Height(rect) - inset * 2.0f);
+        R_PushRect(dl, inner, UI_ColorOpacity(g_ui_accent, box->opacity));
     }
 
     //- border
     if(box->flags & UI_BoxFlag_DrawBorder)
     {
         Vec4F32 border = UI_ColorOpacity(box->border_color, box->opacity);
-        F32 w = Rng2F32Width(rect);
-        F32 h = Rng2F32Height(rect);
-        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p0.y, w, 1.0f), border);
-        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p1.y - 1.0f, w, 1.0f), border);
-        R_PushRect(dl, Rng2F32FromXYWH(rect.p0.x, rect.p0.y, 1.0f, h), border);
-        R_PushRect(dl, Rng2F32FromXYWH(rect.p1.x - 1.0f, rect.p0.y, 1.0f, h), border);
+        F32 w = Rng2F32_Width(rect);
+        F32 h = Rng2F32_Height(rect);
+        R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, w, 1.0f), border);
+        R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p1.y - 1.0f, w, 1.0f), border);
+        R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, 1.0f, h), border);
+        R_PushRect(dl, Rng2F32_FromXYWH(rect.p1.x - 1.0f, rect.p0.y, 1.0f, h), border);
     }
 
     //- resize grip: three little bars in the bottom-right corner
@@ -3211,7 +3211,7 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
         {
             F32 bar_width = UI_EmFromFont(box->font, 0.55f) - (F32)i * UI_EmFromFont(box->font, 0.15f);
             R_PushRect(dl,
-                       Rng2F32FromXYWH(rect.p1.x - bar_width - UI_EmFromFont(box->font, 0.05f),
+                       Rng2F32_FromXYWH(rect.p1.x - bar_width - UI_EmFromFont(box->font, 0.05f),
                                        rect.p1.y - UI_EmFromFont(box->font, 0.1f) - (F32)i * UI_EmFromFont(box->font, 0.15f),
                                        bar_width, 1.0f),
                        V4(1.0f, 1.0f, 1.0f, 0.30f * box->opacity));
@@ -3221,18 +3221,18 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     //- focus ring (keyboard focus)
     if((box->flags & UI_BoxFlag_Focusable) && UI_KeyMatch(box->key, g_ui.focus_key))
     {
-        Vec4F32 focus_color = UI_ColorOpacity(ui_accent, box->opacity);
-        Rng2F32 inner = Rng2F32Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
+        Vec4F32 focus_color = UI_ColorOpacity(g_ui_accent, box->opacity);
+        Rng2F32 inner = Rng2F32_Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
                                     V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
 
-        if(!Rng2F32IsEmpty(inner))
+        if(!Rng2F32_IsEmpty(inner))
         {
-            F32 iw = Rng2F32Width(inner);
-            F32 ih = Rng2F32Height(inner);
-            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y, iw, 1.0f), focus_color);
-            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p1.y - 1.0f, iw, 1.0f), focus_color);
-            R_PushRect(dl, Rng2F32FromXYWH(inner.p0.x, inner.p0.y, 1.0f, ih), focus_color);
-            R_PushRect(dl, Rng2F32FromXYWH(inner.p1.x - 1.0f, inner.p0.y, 1.0f, ih), focus_color);
+            F32 iw = Rng2F32_Width(inner);
+            F32 ih = Rng2F32_Height(inner);
+            R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, iw, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p1.y - 1.0f, iw, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, 1.0f, ih), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(inner.p1.x - 1.0f, inner.p0.y, 1.0f, ih), focus_color);
         }
     }
 
@@ -3341,7 +3341,7 @@ UI_DebugDump(void)
 //
 
 function UI_Signal
-UI_Button(String8_View label)
+UI_Button(String8 label)
 {
     UI_SetNextPrefSize(Axis2_X, UI_TextContent(0.0f, 0.0f));
     UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 0.0f));
@@ -3361,7 +3361,7 @@ UI_Button(String8_View label)
 }
 
 function UI_Signal
-UI_Text(String8_View text)
+UI_Text(String8 text)
 {
     UI_Box *box = UI_BoxMake(UI_BoxFlag_DrawText, text);
     return UI_SignalFromBox(box);
@@ -3389,7 +3389,7 @@ UI_ImageBox(R_Texture *texture, Rng2F32 uv, UI_ImageFit fit)
 }
 
 function UI_Signal
-UI_Checkbox(B32 *value, String8_View label)
+UI_Checkbox(B32 *value, String8 label)
 {
     Assertion(value != null);
 
@@ -3403,7 +3403,7 @@ UI_Checkbox(B32 *value, String8_View label)
                              S(""));
     UI_Signal sig = UI_SignalFromBox(row);
 
-    if(value && ui_clicked(sig))
+    if(value && UI_SigClicked(sig))
     {
         *value = !*value;
     }
@@ -3433,7 +3433,7 @@ UI_Checkbox(B32 *value, String8_View label)
 }
 
 function UI_Signal
-UI_Slider(F32 *value, F32 vmin, F32 vmax, String8_View label)
+UI_Slider(F32 *value, F32 vmin, F32 vmax, String8 label)
 {
     Assertion(value != null);
 
@@ -3455,11 +3455,11 @@ UI_Slider(F32 *value, F32 vmin, F32 vmax, String8_View label)
     // Uses the previous frame's rect on purpose (see the articles: interaction
     // geometry is one frame behind, rendering is not). Keyboard accept is not a
     // mouse press and must not jump the value to the cursor position.
-    B32 mouse_press = ui_pressed(sig) && g_ui.input.left_pressed && box->hovered;
-    if(value && (ui_active(sig) || mouse_press))
+    B32 mouse_press = UI_SigPressed(sig) && g_ui.input.left_pressed && box->hovered;
+    if(value && (UI_SigActive(sig) || mouse_press))
     {
         F32 track_x = box->rect.p0.x + 4.0f;
-        F32 track_w = Max(1.0f, Rng2F32Width(box->rect) - 8.0f);
+        F32 track_w = Max(1.0f, Rng2F32_Width(box->rect) - 8.0f);
         F32 t = Clamp(0.0f, (sig.mouse.x - track_x) / track_w, 1.0f);
         *value = vmin + (vmax - vmin) * t;
     }
@@ -3508,8 +3508,8 @@ UI_Slider(F32 *value, F32 vmin, F32 vmax, String8_View label)
 
 typedef struct UI_TextEdit
 {
-    Str8_Buffer text;
-    Str8_Buffer original;   // snapshot at focus time, restored with Esc
+    String8Buffer text;
+    String8Buffer original;   // snapshot at focus time, restored with Esc
     U64 cursor;             // byte offset
     U64 mark;               // selection anchor; mark == cursor => no selection
     U64 preferred_column;
@@ -3526,20 +3526,20 @@ typedef struct UI_TextEdit
 function void
 UI_TextUpdatePreferredColumn(UI_TextEdit *edit)
 {
-    String8_View text = Str8_BufferView(&edit->text);
-    U64 cursor = edit->cursor > text.length ? text.length : edit->cursor;
-    USize line_start = Str8_LineStart(text, (USize)cursor);
-    edit->preferred_column = Str8_ColumnFromOffset(text, line_start, (USize)cursor);
+    String8 text = String8Buffer_View(&edit->text);
+    U64 cursor = edit->cursor > text.len ? text.len : edit->cursor;
+    USize line_start = String8_LineStart(text, (USize)cursor);
+    edit->preferred_column = String8_ColumnFromOffset(text, line_start, (USize)cursor);
 }
 
 function void
-UI_TextEditInit(Arena *arena, UI_TextEdit *edit, U32 capacity, String8_View initial)
+UI_TextEditInit(Arena *arena, UI_TextEdit *edit, U32 capacity, String8 initial)
 {
     Platform_MemZero(edit, sizeof(*edit));
-    edit->text = Str8_BufferAlloc(arena, capacity);
-    edit->original = Str8_BufferAlloc(arena, capacity);
-    Str8_BufferSet(&edit->text, initial);
-    Str8_BufferCopy(&edit->original, &edit->text);
+    edit->text = String8Buffer_Alloc(arena, capacity);
+    edit->original = String8Buffer_Alloc(arena, capacity);
+    String8Buffer_Set(&edit->text, initial);
+    String8Buffer_Copy(&edit->original, &edit->text);
     edit->cursor = edit->mark = edit->text.len;
     edit->arena = arena;
     edit->generation = g_ui_generation;
@@ -3575,7 +3575,7 @@ UI_TextClampCursor(UI_TextEdit *edit)
 // replaces the selection (or inserts at the cursor) and collapses the selection.
 // returns false when nothing changed (e.g. the insert did not fit in the buffer).
 function B8
-UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
+UI_TextReplaceSelection(UI_TextEdit *edit, String8 insert)
 {
     U64 a = UI_TextSelMin(edit);
     U64 b = UI_TextSelMax(edit);
@@ -3587,21 +3587,21 @@ UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
 
     // do not remove the selection if the replacement will not fit: that would
     // lose the selected text without inserting anything.
-    if(len - removed + insert.length > edit->text.cap)
+    if(len - removed + insert.len > edit->text.cap)
     {
         return false;
     }
 
     if(removed > 0)
     {
-        Str8_BufferRemove(&edit->text, (U32)a, (U32)removed);
+        String8Buffer_Remove(&edit->text, (U32)a, (U32)removed);
     }
 
-    B8 inserted = Str8_BufferInsert(&edit->text, (U32)a, insert);
+    B8 inserted = String8Buffer_Insert(&edit->text, (U32)a, insert);
 
     // on a failed insert keep the caret at the insertion point instead of
     // pretending the text went in.
-    edit->cursor = edit->mark = a + (inserted ? insert.length : 0);
+    edit->cursor = edit->mark = a + (inserted ? insert.len : 0);
     UI_TextClampCursor(edit);
     UI_TextUpdatePreferredColumn(edit);
     edit->blink_t = 0.0f;
@@ -3612,9 +3612,9 @@ UI_TextReplaceSelection(UI_TextEdit *edit, String8_View insert)
 function void
 UI_TextSetCursor(UI_TextEdit *edit, U64 pos, B8 select)
 {
-    String8_View text = Str8_BufferView(&edit->text);
+    String8 text = String8Buffer_View(&edit->text);
 
-    if(pos > text.length) pos = text.length;
+    if(pos > text.len) pos = text.len;
 
     edit->cursor = pos;
     if(!select) edit->mark = pos;
@@ -3626,32 +3626,32 @@ UI_TextSetCursor(UI_TextEdit *edit, U64 pos, B8 select)
 function void
 UI_TextMoveLine(UI_TextEdit *edit, S32 delta, B8 select)
 {
-    String8_View text = Str8_BufferView(&edit->text);
+    String8 text = String8Buffer_View(&edit->text);
 
     // keep preferred_column across consecutive vertical moves; horizontal
     // moves and edits refresh it through UI_TextUpdatePreferredColumn
     USize target_start;
     if(delta < 0)
     {
-        target_start = Str8_PrevLine(text, (USize)edit->cursor);
+        target_start = String8_PrevLine(text, (USize)edit->cursor);
     }
     else
     {
-        USize next = Str8_NextLine(text, (USize)edit->cursor);
+        USize next = String8_NextLine(text, (USize)edit->cursor);
         target_start = next;
     }
 
-    U64 pos = Str8_OffsetFromColumn(text, target_start, (U32)edit->preferred_column);
+    U64 pos = String8_OffsetFromColumn(text, target_start, (U32)edit->preferred_column);
     edit->cursor = pos;
     if(!select) edit->mark = pos;
     edit->blink_t = 0.0f;
 }
 
 function S32
-UI_TextLineIndex(String8_View text, USize at)
+UI_TextLineIndex(String8 text, USize at)
 {
     S32 line = 0;
-    for(USize i = 0; i < at && i < text.length; i += 1)
+    for(USize i = 0; i < at && i < text.len; i += 1)
     {
         if(text.data[i] == '\n') line += 1;
     }
@@ -3671,15 +3671,15 @@ UI_TextBoxTop(UI_Box *box, Rng2F32 rect, Font *font, B32 multiline, U32 line_cou
 
     F32 visual_height = (font->ascent - font->descent) + (F32)(line_count - 1) * font->line_height;
     F32 content_top = rect.p0.y + box->padding.t;
-    F32 content_height = Rng2F32Height(rect) - box->padding.t - box->padding.b;
+    F32 content_height = Rng2F32_Height(rect) - box->padding.t - box->padding.b;
     return Floor(content_top + (content_height - visual_height) * 0.5f);
 }
 
 function U32
-UI_TextLineCount(String8_View text)
+UI_TextLineCount(String8 text)
 {
     U32 count = 1;
-    for(USize i = 0; i < text.length; i += 1)
+    for(USize i = 0; i < text.len; i += 1)
     {
         if(text.data[i] == '\n') count += 1;
     }
@@ -3690,9 +3690,9 @@ UI_TextLineCount(String8_View text)
 function U64
 UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B32 multiline)
 {
-    String8_View text = Str8_BufferView(&edit->text);
+    String8 text = String8Buffer_View(&edit->text);
 
-    if(!font || text.length == 0)
+    if(!font || text.len == 0)
     {
         return 0;
     }
@@ -3708,16 +3708,16 @@ UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B
     USize line_start = 0;
     for(S32 i = 0; i < line; i += 1)
     {
-        USize next = Str8_NextLine(text, line_start);
-        if(next >= text.length)
+        USize next = String8_NextLine(text, line_start);
+        if(next >= text.len)
         {
-            line_start = text.length;
+            line_start = text.len;
             break;
         }
         line_start = next;
     }
 
-    USize line_end = Str8_LineEnd(text, line_start);
+    USize line_end = String8_LineEnd(text, line_start);
 
     USize i = line_start;
     F32 pen = 0.0f;
@@ -3726,7 +3726,7 @@ UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B
     while(i < line_end)
     {
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Codepoint cp = String8_DecodeAt(text, i, &size);
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
         if(!glyph)
         {
@@ -3757,20 +3757,20 @@ UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B
 }
 
 // normalizes clipboard text: CRLF -> LF (or spaces for single-line fields).
-function String8_View
-UI_TextSanitizePaste(Arena *arena, String8_View clip, B8 multiline)
+function String8
+UI_TextSanitizePaste(Arena *arena, String8 clip, B8 multiline)
 {
-    String8_View result = {};
+    String8 result = {};
 
-    if(clip.length == 0)
+    if(clip.len == 0)
     {
         return result;
     }
 
-    U8 *memory = (U8 *)Arena_Push(arena, clip.length + 1, 0);
+    U8 *memory = (U8 *)Arena_Push(arena, clip.len + 1, 0);
     USize length = 0;
 
-    for(USize i = 0; i < clip.length; i += 1)
+    for(USize i = 0; i < clip.len; i += 1)
     {
         U8 c = clip.data[i];
 
@@ -3789,7 +3789,7 @@ UI_TextSanitizePaste(Arena *arena, String8_View clip, B8 multiline)
     }
 
     result.data = memory;
-    result.length = length;
+    result.len = length;
     return result;
 }
 
@@ -3797,18 +3797,18 @@ UI_TextSanitizePaste(Arena *arena, String8_View clip, B8 multiline)
 function void
 UI_TextSelectWordAt(UI_TextEdit *edit, U64 index)
 {
-    String8_View text = Str8_BufferView(&edit->text);
+    String8 text = String8Buffer_View(&edit->text);
 
-    if(index > text.length) index = text.length;
+    if(index > text.len) index = text.len;
 
-    U64 start = Str8_PrevWord(text, (USize)index);
-    U64 end = Str8_NextWord(text, (USize)index);
+    U64 start = String8_PrevWord(text, (USize)index);
+    U64 end = String8_NextWord(text, (USize)index);
 
     if(start == end)
     {
         // landed on whitespace: take the following word instead of nothing
         start = (USize)index;
-        end = Str8_NextWord(text, (USize)index);
+        end = String8_NextWord(text, (USize)index);
     }
 
     edit->mark = start;
@@ -3834,13 +3834,13 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
         if(ev->kind == UI_EventKind_Text)
         {
             U8 utf8[4] = {};
-            USize size = Str8_EncodeCodepoint(ev->codepoint, utf8);
+            USize size = String8_EncodeCodepoint(ev->codepoint, utf8);
 
             if(size > 0)
             {
-                String8_View insert;
+                String8 insert;
                 insert.data = utf8;
-                insert.length = size;
+                insert.len = size;
                 if(UI_TextReplaceSelection(edit, insert)) changed = true;
             }
 
@@ -3850,7 +3850,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
 
         if(ev->kind != UI_EventKind_Key) continue;
 
-        String8_View text = Str8_BufferView(&edit->text);
+        String8 text = String8Buffer_View(&edit->text);
         B8 ctrl = (ev->mods & UI_Mod_Ctrl) != 0;
         B8 shift = (ev->mods & UI_Mod_Shift) != 0;
         B8 handled = true;
@@ -3864,13 +3864,13 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
 
                 if(ctrl)
                 {
-                    pos = (ev->key == VK_LEFT) ? Str8_PrevWord(text, (USize)edit->cursor)
-                                               : Str8_NextWord(text, (USize)edit->cursor);
+                    pos = (ev->key == VK_LEFT) ? String8_PrevWord(text, (USize)edit->cursor)
+                                               : String8_NextWord(text, (USize)edit->cursor);
                 }
                 else
                 {
-                    pos = (ev->key == VK_LEFT) ? Str8_PrevCodepoint(text, (USize)edit->cursor)
-                                               : Str8_NextCodepoint(text, (USize)edit->cursor);
+                    pos = (ev->key == VK_LEFT) ? String8_PrevOffset(text, (USize)edit->cursor)
+                                               : String8_NextOffset(text, (USize)edit->cursor);
                 }
 
                 UI_TextSetCursor(edit, pos, shift);
@@ -3892,12 +3892,12 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
 
                 if(ctrl)
                 {
-                    pos = (ev->key == VK_HOME) ? 0 : text.length;
+                    pos = (ev->key == VK_HOME) ? 0 : text.len;
                 }
                 else
                 {
-                    USize line_start = Str8_LineStart(text, (USize)edit->cursor);
-                    USize line_end = Str8_LineEnd(text, line_start);
+                    USize line_start = String8_LineStart(text, (USize)edit->cursor);
+                    USize line_end = String8_LineEnd(text, line_start);
                     pos = (ev->key == VK_HOME) ? line_start : line_end;
                 }
 
@@ -3908,13 +3908,13 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
             {
                 if(UI_TextHasSelection(edit))
                 {
-                    if(UI_TextReplaceSelection(edit, String8_View{})) changed = true;
+                    if(UI_TextReplaceSelection(edit, String8{})) changed = true;
                 }
                 else if(edit->cursor > 0)
                 {
-                    U64 from = ctrl ? Str8_PrevWord(text, (USize)edit->cursor)
-                                    : Str8_PrevCodepoint(text, (USize)edit->cursor);
-                    Str8_BufferRemove(&edit->text, (U32)from, (U32)(edit->cursor - from));
+                    U64 from = ctrl ? String8_PrevWord(text, (USize)edit->cursor)
+                                    : String8_PrevOffset(text, (USize)edit->cursor);
+                    String8Buffer_Remove(&edit->text, (U32)from, (U32)(edit->cursor - from));
                     edit->cursor = edit->mark = from;
                     UI_TextUpdatePreferredColumn(edit);
                     changed = true;
@@ -3925,13 +3925,13 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
             {
                 if(UI_TextHasSelection(edit))
                 {
-                    if(UI_TextReplaceSelection(edit, String8_View{})) changed = true;
+                    if(UI_TextReplaceSelection(edit, String8{})) changed = true;
                 }
                 else if(edit->cursor < edit->text.len)
                 {
-                    U64 to = ctrl ? Str8_NextWord(text, (USize)edit->cursor)
-                                  : Str8_NextCodepoint(text, (USize)edit->cursor);
-                    Str8_BufferRemove(&edit->text, (U32)edit->cursor, (U32)(to - edit->cursor));
+                    U64 to = ctrl ? String8_NextWord(text, (USize)edit->cursor)
+                                  : String8_NextOffset(text, (USize)edit->cursor);
+                    String8Buffer_Remove(&edit->text, (U32)edit->cursor, (U32)(to - edit->cursor));
                     changed = true;
                 }
             } break;
@@ -3965,14 +3965,19 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                         b = edit->text.len;
                     }
 
-                    String8_View selection;
+                    String8 selection;
                     selection.data = text.data + a;
-                    selection.length = (USize)(b - a);
-                    Platform_ClipboardSetText(selection);
+                    selection.len = (USize)(b - a);
+                    ErrorStatus clip_err = {};
+                    if(!Platform_ClipboardSetText(g_ui.frame_arena, selection, &clip_err))
+                    {
+                        ErrorStatus_AddContext(&clip_err, "UI_TextEdit copy/cut");
+                        ErrorStatus_Report(&clip_err);
+                    }
 
                     if(ev->key == 'X')
                     {
-                        Str8_BufferRemove(&edit->text, (U32)a, (U32)(b - a));
+                        String8Buffer_Remove(&edit->text, (U32)a, (U32)(b - a));
                         edit->cursor = edit->mark = a;
                         UI_TextUpdatePreferredColumn(edit);
                         changed = true;
@@ -3980,9 +3985,15 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                 }
                 else // 'V'
                 {
-                    String8_View clip = Platform_ClipboardGetText(g_ui.frame_arena);
+                    ErrorStatus clip_err = {};
+                    String8 clip = Platform_ClipboardGetText(g_ui.frame_arena, &clip_err);
+                    if(!ErrorStatus_IsNone(&clip_err))
+                    {
+                        ErrorStatus_AddContext(&clip_err, "UI_TextEdit paste");
+                        ErrorStatus_Report(&clip_err);
+                    }
 
-                    if(clip.length > 0)
+                    if(clip.len > 0)
                     {
                         clip = UI_TextSanitizePaste(g_ui.frame_arena, clip, multiline);
                         if(UI_TextReplaceSelection(edit, clip)) changed = true;
@@ -4001,9 +4012,9 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
 
             case VK_ESCAPE:
             {
-                B8 restored = !String8_View_Equal(Str8_BufferView(&edit->text),
-                                                 Str8_BufferView(&edit->original));
-                Str8_BufferCopy(&edit->text, &edit->original);
+                B8 restored = !String8_Equal(String8Buffer_View(&edit->text),
+                                                 String8Buffer_View(&edit->original));
+                String8Buffer_Copy(&edit->text, &edit->original);
                 edit->cursor = edit->mark = edit->text.len;
                 UI_TextUpdatePreferredColumn(edit);
                 ui->focus_key = UI_KeyZero();
@@ -4039,7 +4050,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     if(!edit->inited ||
        (edit->arena == ui->arena && edit->generation != g_ui_generation))
     {
-        UI_TextEditInit(ui->arena, edit, 1024, String8_View{});
+        UI_TextEditInit(ui->arena, edit, 1024, String8{});
     }
 
     UI_SetNextPrefSize(Axis2_X, width);
@@ -4056,7 +4067,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
                                     UI_BoxFlag_DrawText |
                                     extra_flags,
                                     key);
-    box->string = Str8_BufferView(&edit->text);
+    box->string = String8Buffer_View(&edit->text);
 
     Font *font = box->font;
     UI_Signal sig = UI_SignalFromBox(box);
@@ -4066,16 +4077,16 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     // snapshot for Esc-revert when focus arrives (click or Tab)
     if(focused && !edit->was_focused)
     {
-        Str8_BufferCopy(&edit->original, &edit->text);
+        String8Buffer_Copy(&edit->original, &edit->text);
     }
     edit->was_focused = focused;
 
     //- mouse: click positions the caret, drag selects, double click a word
-    if(ui_pressed(sig))
+    if(UI_SigPressed(sig))
     {
         ui->focus_key = box->key;
         focused = true;
-        Str8_BufferCopy(&edit->original, &edit->text);
+        String8Buffer_Copy(&edit->original, &edit->text);
 
         U64 index = UI_TextIndexFromPos(box, edit, font, ui->input.mouse, multiline);
         B8 double_click = (ui->time - edit->last_click_time) < 0.50f;
@@ -4115,7 +4126,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     {
         if(UI_TextEditProcess(edit, multiline))
         {
-            box->string = Str8_BufferView(&edit->text);
+            box->string = String8Buffer_View(&edit->text);
         }
 
         edit->blink_t += ui->dt;
@@ -4263,15 +4274,15 @@ UI_HexNibble(U8 c)
 // accepts #RRGGBB or #RRGGBBAA (the # is optional). out_has_alpha reports
 // whether the input carried alpha; the caller decides what to do with it.
 function B8
-UI_ColorFromHex(String8_View text, Vec4F32 *out, B8 *out_has_alpha)
+UI_ColorFromHex(String8 text, Vec4F32 *out, B8 *out_has_alpha)
 {
     USize at = 0;
-    if(text.length > 0 && text.data[0] == '#')
+    if(text.len > 0 && text.data[0] == '#')
     {
         at = 1;
     }
 
-    USize digits = text.length - at;
+    USize digits = text.len - at;
     if(digits != 6 && digits != 8)
     {
         return false;
@@ -4313,7 +4324,7 @@ UI_ColorDrawChecker(R_DrawList *dl, Rng2F32 rect, F32 cell)
         S32 col = 0;
         for(F32 x = rect.p0.x; x < rect.p1.x; x += cell, col += 1)
         {
-            Rng2F32 square = Rng2F32Intersect(Rng2F32FromXYWH(x, y, cell, cell), rect);
+            Rng2F32 square = Rng2F32_Intersect(Rng2F32_FromXYWH(x, y, cell, cell), rect);
             R_PushRect(dl, square, ((row + col) & 1) ? dark : light);
         }
     }
@@ -4323,24 +4334,24 @@ function void
 UI_ColorDrawBarHandle(R_DrawList *dl, Rng2F32 rect, F32 x)
 {
     F32 cx = Clamp(rect.p0.x + 3.0f, x, rect.p1.x - 3.0f);
-    R_PushRect(dl, Rng2F32FromXYWH(cx - 3.0f, rect.p0.y, 6.0f, Rng2F32Height(rect)),
+    R_PushRect(dl, Rng2F32_FromXYWH(cx - 3.0f, rect.p0.y, 6.0f, Rng2F32_Height(rect)),
                V4(0.0f, 0.0f, 0.0f, 0.90f));
-    R_PushRect(dl, Rng2F32FromXYWH(cx - 2.0f, rect.p0.y + 1.0f, 4.0f,
-                                   Max(0.0f, Rng2F32Height(rect) - 2.0f)),
+    R_PushRect(dl, Rng2F32_FromXYWH(cx - 2.0f, rect.p0.y + 1.0f, 4.0f,
+                                   Max(0.0f, Rng2F32_Height(rect) - 2.0f)),
                V4(1.0f, 1.0f, 1.0f, 1.0f));
 }
 
 function void
 UI_ColorDrawSVHandle(R_DrawList *dl, Rng2F32 rect, F32 s, F32 v, Vec4F32 color)
 {
-    F32 x = rect.p0.x + Clamp(0.0f, s, 1.0f) * Rng2F32Width(rect);
-    F32 y = rect.p0.y + (1.0f - Clamp(0.0f, v, 1.0f)) * Rng2F32Height(rect);
+    F32 x = rect.p0.x + Clamp(0.0f, s, 1.0f) * Rng2F32_Width(rect);
+    F32 y = rect.p0.y + (1.0f - Clamp(0.0f, v, 1.0f)) * Rng2F32_Height(rect);
     x = Clamp(rect.p0.x + 5.0f, x, rect.p1.x - 5.0f);
     y = Clamp(rect.p0.y + 5.0f, y, rect.p1.y - 5.0f);
 
-    R_PushRect(dl, Rng2F32FromXYWH(x - 5.0f, y - 5.0f, 10.0f, 10.0f), V4(0.0f, 0.0f, 0.0f, 0.95f));
-    R_PushRect(dl, Rng2F32FromXYWH(x - 4.0f, y - 4.0f, 8.0f, 8.0f), V4(1.0f, 1.0f, 1.0f, 1.0f));
-    R_PushRect(dl, Rng2F32FromXYWH(x - 2.0f, y - 2.0f, 4.0f, 4.0f), color);
+    R_PushRect(dl, Rng2F32_FromXYWH(x - 5.0f, y - 5.0f, 10.0f, 10.0f), V4(0.0f, 0.0f, 0.0f, 0.95f));
+    R_PushRect(dl, Rng2F32_FromXYWH(x - 4.0f, y - 4.0f, 8.0f, 8.0f), V4(1.0f, 1.0f, 1.0f, 1.0f));
+    R_PushRect(dl, Rng2F32_FromXYWH(x - 2.0f, y - 2.0f, 4.0f, 4.0f), color);
 }
 
 function void
@@ -4356,17 +4367,17 @@ UI_ColorPickerDrawSV(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, vo
     {
         F32 v0 = 1.0f - (F32)gy / (F32)grid;
         F32 v1 = 1.0f - (F32)(gy + 1) / (F32)grid;
-        F32 y0 = rect.p0.y + Rng2F32Height(rect) * (F32)gy / (F32)grid;
-        F32 y1 = rect.p0.y + Rng2F32Height(rect) * (F32)(gy + 1) / (F32)grid;
+        F32 y0 = rect.p0.y + Rng2F32_Height(rect) * (F32)gy / (F32)grid;
+        F32 y1 = rect.p0.y + Rng2F32_Height(rect) * (F32)(gy + 1) / (F32)grid;
 
         for(S32 gx = 0; gx < grid; gx += 1)
         {
             F32 s0 = (F32)gx / (F32)grid;
             F32 s1 = (F32)(gx + 1) / (F32)grid;
-            F32 x0 = rect.p0.x + Rng2F32Width(rect) * (F32)gx / (F32)grid;
-            F32 x1 = rect.p0.x + Rng2F32Width(rect) * (F32)(gx + 1) / (F32)grid;
+            F32 x0 = rect.p0.x + Rng2F32_Width(rect) * (F32)gx / (F32)grid;
+            F32 x1 = rect.p0.x + Rng2F32_Width(rect) * (F32)(gx + 1) / (F32)grid;
 
-            Rng2F32 cell = Rng2F32Make(V2(x0, y0), V2(x1, y1));
+            Rng2F32 cell = Rng2F32_Make(V2(x0, y0), V2(x1, y1));
             R_PushRectGradient(dl, cell,
                                UI_ColorFromHSV(state->h, s0, v0, 1.0f),
                                UI_ColorFromHSV(state->h, s1, v0, 1.0f),
@@ -4390,16 +4401,16 @@ UI_ColorPickerDrawHue(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, v
     {
         F32 t0 = (F32)i / 6.0f;
         F32 t1 = (F32)(i + 1) / 6.0f;
-        F32 x0 = rect.p0.x + Rng2F32Width(rect) * t0;
-        F32 x1 = rect.p0.x + Rng2F32Width(rect) * t1;
+        F32 x0 = rect.p0.x + Rng2F32_Width(rect) * t0;
+        F32 x1 = rect.p0.x + Rng2F32_Width(rect) * t1;
 
         Vec4F32 c0 = UI_ColorFromHSV((F32)i * 60.0f, 1.0f, 1.0f, 1.0f);
         Vec4F32 c1 = UI_ColorFromHSV((F32)(i + 1) * 60.0f, 1.0f, 1.0f, 1.0f);
-        R_PushRectGradient(dl, Rng2F32Make(V2(x0, rect.p0.y), V2(x1, rect.p1.y)),
+        R_PushRectGradient(dl, Rng2F32_Make(V2(x0, rect.p0.y), V2(x1, rect.p1.y)),
                            c0, c1, c0, c1);
     }
 
-    F32 handle_x = rect.p0.x + Rng2F32Width(rect) * (state->h / 360.0f);
+    F32 handle_x = rect.p0.x + Rng2F32_Width(rect) * (state->h / 360.0f);
     UI_ColorDrawBarHandle(dl, rect, handle_x);
 }
 
@@ -4416,7 +4427,7 @@ UI_ColorPickerDrawAlpha(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip,
     Vec4F32 right = V4(color->r, color->g, color->b, 1.0f);
     R_PushRectGradient(dl, rect, left, right, left, right);
 
-    F32 handle_x = rect.p0.x + Rng2F32Width(rect) * Clamp(0.0f, color->a, 1.0f);
+    F32 handle_x = rect.p0.x + Rng2F32_Width(rect) * Clamp(0.0f, color->a, 1.0f);
     UI_ColorDrawBarHandle(dl, rect, handle_x);
 }
 
@@ -4523,11 +4534,11 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
 
         UI_Signal sv_sig = UI_SignalFromBox(sv);
         B8 sv_changed = false;
-        B32 sv_press = ui_pressed(sv_sig) && g_ui.input.left_pressed && sv->hovered;
-        if(ui_active(sv_sig) || sv_press)
+        B32 sv_press = UI_SigPressed(sv_sig) && g_ui.input.left_pressed && sv->hovered;
+        if(UI_SigActive(sv_sig) || sv_press)
         {
-            F32 t_x = (sv_sig.mouse.x - sv->rect.p0.x) / Max(1.0f, Rng2F32Width(sv->rect));
-            F32 t_y = (sv_sig.mouse.y - sv->rect.p0.y) / Max(1.0f, Rng2F32Height(sv->rect));
+            F32 t_x = (sv_sig.mouse.x - sv->rect.p0.x) / Max(1.0f, Rng2F32_Width(sv->rect));
+            F32 t_y = (sv_sig.mouse.y - sv->rect.p0.y) / Max(1.0f, Rng2F32_Height(sv->rect));
             state->s = Clamp(0.0f, t_x, 1.0f);
             state->v = 1.0f - Clamp(0.0f, t_y, 1.0f);
             sv_changed = true;
@@ -4583,10 +4594,10 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
 
         UI_Signal hue_sig = UI_SignalFromBox(hue);
         B8 hue_changed = false;
-        B32 hue_press = ui_pressed(hue_sig) && g_ui.input.left_pressed && hue->hovered;
-        if(ui_active(hue_sig) || hue_press)
+        B32 hue_press = UI_SigPressed(hue_sig) && g_ui.input.left_pressed && hue->hovered;
+        if(UI_SigActive(hue_sig) || hue_press)
         {
-            F32 t = (hue_sig.mouse.x - hue->rect.p0.x) / Max(1.0f, Rng2F32Width(hue->rect));
+            F32 t = (hue_sig.mouse.x - hue->rect.p0.x) / Max(1.0f, Rng2F32_Width(hue->rect));
             // keep 360 out of the state so clicking the right edge doesn't
             // make the handle jump back to the left edge (both are red).
             state->h = Clamp(0.0f, t, 1.0f) * 359.999f;
@@ -4621,10 +4632,10 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
 
             UI_Signal alpha_sig = UI_SignalFromBox(alpha);
             B8 alpha_changed = false;
-            B32 alpha_press = ui_pressed(alpha_sig) && g_ui.input.left_pressed && alpha->hovered;
-            if(ui_active(alpha_sig) || alpha_press)
+            B32 alpha_press = UI_SigPressed(alpha_sig) && g_ui.input.left_pressed && alpha->hovered;
+            if(UI_SigActive(alpha_sig) || alpha_press)
             {
-                F32 t = (alpha_sig.mouse.x - alpha->rect.p0.x) / Max(1.0f, Rng2F32Width(alpha->rect));
+                F32 t = (alpha_sig.mouse.x - alpha->rect.p0.x) / Max(1.0f, Rng2F32_Width(alpha->rect));
                 color->a = Clamp(0.0f, t, 1.0f);
                 alpha_changed = true;
             }
@@ -4683,7 +4694,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
                 // stale hex text overwrite it.
                 if(enter_pressed || !changed)
                 {
-                    String8_View text = Str8_BufferView(&state->hex_edit.text);
+                    String8 text = String8Buffer_View(&state->hex_edit.text);
                     Vec4F32 parsed = {};
                     B8 has_alpha = false;
                     if(UI_ColorFromHex(text, &parsed, &has_alpha))
@@ -4710,11 +4721,11 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
             {
                 char hex_text[16];
                 USize hex_len = UI_ColorToHex(*color, with_alpha, hex_text);
-                String8_View hex_view = {(U8 *)hex_text, hex_len};
-                Str8_BufferSet(&state->hex_edit.text, hex_view);
+                String8 hex_view = {(U8 *)hex_text, hex_len};
+                String8Buffer_Set(&state->hex_edit.text, hex_view);
                 state->hex_edit.cursor = state->hex_edit.text.len;
                 state->hex_edit.mark = state->hex_edit.text.len;
-                hex_sig.box->string = Str8_BufferView(&state->hex_edit.text);
+                hex_sig.box->string = String8Buffer_View(&state->hex_edit.text);
             }
 
             state->hex_was_focused = now_focused;
@@ -4767,7 +4778,7 @@ UI_CanvasScreenToWorld(UI_CanvasView view, Vec2F32 screen)
 function Rng2F32
 UI_CanvasWorldRectToScreen(UI_CanvasView view, Rng2F32 world)
 {
-    return Rng2F32Make(UI_CanvasWorldToScreen(view, world.p0),
+    return Rng2F32_Make(UI_CanvasWorldToScreen(view, world.p0),
                        UI_CanvasWorldToScreen(view, world.p1));
 }
 
@@ -4828,10 +4839,10 @@ typedef struct UI_CanvasInput
 function void
 UI_CanvasZoomLimits(Rng2F32 viewport, Rng2F32 world_bounds, F32 *out_min, F32 *out_max)
 {
-    F32 view_w = Rng2F32Width(viewport);
-    F32 view_h = Rng2F32Height(viewport);
-    F32 world_w = Rng2F32Width(world_bounds);
-    F32 world_h = Rng2F32Height(world_bounds);
+    F32 view_w = Rng2F32_Width(viewport);
+    F32 view_h = Rng2F32_Height(viewport);
+    F32 world_w = Rng2F32_Width(world_bounds);
+    F32 world_h = Rng2F32_Height(world_bounds);
 
     F32 fit = 1.0f;
     if(view_w > 0.0f && view_h > 0.0f && world_w > 0.0f && world_h > 0.0f)
@@ -4851,10 +4862,10 @@ UI_CanvasZoomLimits(Rng2F32 viewport, Rng2F32 world_bounds, F32 *out_min, F32 *o
 function void
 UI_CanvasClampView(UI_CanvasState *state, Rng2F32 viewport)
 {
-    F32 view_w = Rng2F32Width(viewport);
-    F32 view_h = Rng2F32Height(viewport);
-    F32 world_w = Rng2F32Width(state->world_bounds);
-    F32 world_h = Rng2F32Height(state->world_bounds);
+    F32 view_w = Rng2F32_Width(viewport);
+    F32 view_h = Rng2F32_Height(viewport);
+    F32 world_w = Rng2F32_Width(state->world_bounds);
+    F32 world_h = Rng2F32_Height(state->world_bounds);
 
     if(view_w <= 0.0f || view_h <= 0.0f || world_w <= 0.0f || world_h <= 0.0f)
     {
@@ -4935,23 +4946,23 @@ UI_CanvasScrollInfoMake(UI_CanvasState *state, Rng2F32 track, Axis2 axis)
 
     F32 view_w = state->viewport_size.x;
     F32 view_h = state->viewport_size.y;
-    F32 world_w = Rng2F32Width(state->world_bounds);
-    F32 world_h = Rng2F32Height(state->world_bounds);
+    F32 world_w = Rng2F32_Width(state->world_bounds);
+    F32 world_h = Rng2F32_Height(state->world_bounds);
     F32 zoom = state->zoom > 0.0001f ? state->zoom : 1.0f;
 
     F32 content = (axis == Axis2_X ? world_w : world_h) * zoom;
     F32 view = axis == Axis2_X ? view_w : view_h;
 
-    info.inner = Rng2F32Make(V2(track.p0.x + 1.0f, track.p0.y + 1.0f),
+    info.inner = Rng2F32_Make(V2(track.p0.x + 1.0f, track.p0.y + 1.0f),
                              V2(track.p1.x - 1.0f, track.p1.y - 1.0f));
-    if(Rng2F32IsEmpty(info.inner) || content <= view + 0.001f)
+    if(Rng2F32_IsEmpty(info.inner) || content <= view + 0.001f)
     {
         return info;
     }
 
     info.needed = true;
 
-    F32 track_len = axis == Axis2_X ? Rng2F32Width(info.inner) : Rng2F32Height(info.inner);
+    F32 track_len = axis == Axis2_X ? Rng2F32_Width(info.inner) : Rng2F32_Height(info.inner);
     info.thumb_len = Clamp(UI_CANVAS_SCROLLBAR_MIN_THUMB, track_len * (view / content), track_len);
     info.travel = Max(0.0f, track_len - info.thumb_len);
 
@@ -4967,7 +4978,7 @@ UI_CanvasScrollThumbRect(UI_CanvasState *state, Rng2F32 track, Axis2 axis, B8 *o
     if(out_needed) *out_needed = info.needed;
     if(!info.needed)
     {
-        return Rng2F32Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
+        return Rng2F32_Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
     }
 
     F32 origin = axis == Axis2_X ? state->view_origin.x : state->view_origin.y;
@@ -4978,11 +4989,11 @@ UI_CanvasScrollThumbRect(UI_CanvasState *state, Rng2F32 track, Axis2 axis, B8 *o
     if(axis == Axis2_X)
     {
         F32 start = info.inner.p0.x + t * info.travel;
-        return Rng2F32FromXYWH(start, info.inner.p0.y, info.thumb_len, Rng2F32Height(info.inner));
+        return Rng2F32_FromXYWH(start, info.inner.p0.y, info.thumb_len, Rng2F32_Height(info.inner));
     }
 
     F32 start = info.inner.p0.y + t * info.travel;
-    return Rng2F32FromXYWH(info.inner.p0.x, start, Rng2F32Width(info.inner), info.thumb_len);
+    return Rng2F32_FromXYWH(info.inner.p0.x, start, Rng2F32_Width(info.inner), info.thumb_len);
 }
 
 function void
@@ -5073,7 +5084,7 @@ UI_CanvasScrollbar(UI_Key key, UI_CanvasState *state, Axis2 axis,
     bar->custom_draw_user = state;
 
     UI_Signal sig = UI_SignalFromBox(bar);
-    B32 press_now = ui_pressed(sig) && g_ui.input.left_pressed && bar->hovered;
+    B32 press_now = UI_SigPressed(sig) && g_ui.input.left_pressed && bar->hovered;
 
     UI_CanvasScrollInfo info = UI_CanvasScrollInfoMake(state, bar->rect, axis);
     if(!info.needed)
@@ -5107,7 +5118,7 @@ UI_CanvasScrollbar(UI_Key key, UI_CanvasState *state, Axis2 axis,
     }
 
     if(state->scroll_dragging && state->scroll_drag_axis == axis &&
-       (ui_active(sig) || press_now) && g_ui.input.left_down)
+       (UI_SigActive(sig) || press_now) && g_ui.input.left_down)
     {
         UI_CanvasScrollSetFromMouse(state, viewport, bar->rect, axis,
                                     mouse_axis, state->scroll_grab);
@@ -5139,8 +5150,8 @@ UI_CanvasDrawInternal(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, v
     if(state->background.has_image)
     {
         Rng2F32 world_screen = UI_CanvasWorldRectToScreen(view, state->world_bounds);
-        Rng2F32 image_clip = Rng2F32Intersect(clip, world_screen);
-        if(!Rng2F32IsEmpty(image_clip))
+        Rng2F32 image_clip = Rng2F32_Intersect(clip, world_screen);
+        if(!Rng2F32_IsEmpty(image_clip))
         {
             R_SetClip(dl, image_clip);
             UI_DrawImageRect(dl, &state->background.image, world_screen,
@@ -5195,10 +5206,10 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         viewport->custom_draw = UI_CanvasDrawInternal;
         viewport->custom_draw_user = state;
 
-        F32 view_w = Rng2F32Width(viewport->rect);
-        F32 view_h = Rng2F32Height(viewport->rect);
-        F32 world_w = Rng2F32Width(opt.world_bounds);
-        F32 world_h = Rng2F32Height(opt.world_bounds);
+        F32 view_w = Rng2F32_Width(viewport->rect);
+        F32 view_h = Rng2F32_Height(viewport->rect);
+        F32 world_w = Rng2F32_Width(opt.world_bounds);
+        F32 world_h = Rng2F32_Height(opt.world_bounds);
 
         // fit once the previous layout gives us a real viewport rect.
         if(!state->inited && view_w > 0.0f && view_h > 0.0f &&
@@ -5209,7 +5220,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
                 F32 fit = Min(view_w / world_w, view_h / world_h);
                 state->zoom = fit > 0.0001f ? fit : 1.0f;
 
-                Vec2F32 world_center = Rng2F32Center(opt.world_bounds);
+                Vec2F32 world_center = Rng2F32_Center(opt.world_bounds);
                 state->view_origin = V2(world_center.x - (view_w * 0.5f) / state->zoom,
                                         world_center.y - (view_h * 0.5f) / state->zoom);
             }
@@ -5228,7 +5239,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         }
 
         UI_Signal sig = UI_SignalFromBox(viewport);
-        B32 press_now = ui_pressed(sig) && g_ui.input.left_pressed && viewport->hovered;
+        B32 press_now = UI_SigPressed(sig) && g_ui.input.left_pressed && viewport->hovered;
         B32 clicked = false;
 
         if(g_ui.input.focus_lost)
@@ -5249,7 +5260,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
 
         if(state->press_pending && g_ui.input.left_down && !press_now)
         {
-            Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
+            Vec2F32 delta = Vec2F32_Sub(g_ui.input.mouse, state->press_mouse);
             if(Abs(delta.x) > UI_CANVAS_PAN_THRESHOLD ||
                Abs(delta.y) > UI_CANVAS_PAN_THRESHOLD)
             {
@@ -5261,7 +5272,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         if(state->panning && g_ui.input.left_down)
         {
             F32 zoom = state->press_zoom > 0.0001f ? state->press_zoom : 1.0f;
-            Vec2F32 delta = Vec2F32Sub(g_ui.input.mouse, state->press_mouse);
+            Vec2F32 delta = Vec2F32_Sub(g_ui.input.mouse, state->press_mouse);
             state->view_origin = V2(state->press_view_origin.x - delta.x / zoom,
                                     state->press_view_origin.y - delta.y / zoom);
             if(state->inited)
@@ -5331,14 +5342,14 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
                 UI_Signal plus_sig = UI_Button(S("+"));
 
                 B8 zoomed = false;
-                Vec2F32 view_center = Rng2F32Center(viewport->rect);
-                if(ui_clicked(minus_sig))
+                Vec2F32 view_center = Rng2F32_Center(viewport->rect);
+                if(UI_SigClicked(minus_sig))
                 {
                     UI_CanvasZoomAt(state, viewport->rect, view_center,
                                     1.0f / UI_CANVAS_ZOOM_STEP);
                     zoomed = true;
                 }
-                if(ui_clicked(plus_sig))
+                if(UI_SigClicked(plus_sig))
                 {
                     UI_CanvasZoomAt(state, viewport->rect, view_center,
                                     UI_CANVAS_ZOOM_STEP);
@@ -5355,7 +5366,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
                 UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 0.0f));
                 UI_SetNextPad(0.0f);
                 UI_BoxMake(UI_BoxFlag_DrawText | UI_BoxFlag_TextCenter,
-                           Str8_View_PushF(g_ui.frame_arena, "%d%%",
+                           String8_Format(g_ui.frame_arena, "%d%%",
                                            (S32)(state->zoom * 100.0f + 0.5f)));
             }
             UI_PopParent();
@@ -5414,10 +5425,10 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
 function void
 UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font)
 {
-    String8_View text = box->string;
+    String8 text = box->string;
     F32 line_height = font->line_height;
-    F32 text_width = Max(0.0f, Rng2F32Width(rect) - box->padding.l - box->padding.r);
-    F32 text_height = Max(0.0f, Rng2F32Height(rect) - box->padding.t - box->padding.b);
+    F32 text_width = Max(0.0f, Rng2F32_Width(rect) - box->padding.l - box->padding.r);
+    F32 text_height = Max(0.0f, Rng2F32_Height(rect) - box->padding.t - box->padding.b);
 
     if(text_height < line_height) text_height = line_height;
 
@@ -5425,18 +5436,18 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
 
     // the box's own content must be clipped to the box (inputs must not spill
     // text over their own borders; keep 1px so the border stays visible).
-    Rng2F32 inner = Rng2F32Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
+    Rng2F32 inner = Rng2F32_Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
                                 V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
-    R_SetClip(dl, Rng2F32Intersect(clip, inner));
+    R_SetClip(dl, Rng2F32_Intersect(clip, inner));
 
     //- caret position, in unscrolled text space
     USize caret = (USize)box->text_caret;
-    if(caret > text.length) caret = text.length;
+    if(caret > text.len) caret = text.len;
 
-    USize caret_line_start = Str8_LineStart(text, caret);
-    String8_View caret_line;
+    USize caret_line_start = String8_LineStart(text, caret);
+    String8 caret_line;
     caret_line.data = text.data + caret_line_start;
-    caret_line.length = text.length - caret_line_start;
+    caret_line.len = text.len - caret_line_start;
 
     F32 caret_x = R_TextXFromIndex(font, 0.0f, caret_line, caret - caret_line_start);
     F32 caret_y = (F32)UI_TextLineIndex(text, caret_line_start) * line_height;
@@ -5457,7 +5468,7 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
     }
     else
     {
-        F32 full_width = R_TextXFromIndex(font, 0.0f, text, text.length);
+        F32 full_width = R_TextXFromIndex(font, 0.0f, text, text.len);
         F32 max_scroll = Max(0.0f, full_width - text_width);
         box->text_scroll_x = Clamp(0.0f, box->text_scroll_x, max_scroll);
     }
@@ -5480,31 +5491,31 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
         USize line_start = 0;
         S32 line_index = 0;
 
-        while(line_start <= text.length)
+        while(line_start <= text.len)
         {
-            USize line_end = Str8_LineEnd(text, line_start);
+            USize line_end = String8_LineEnd(text, line_start);
 
             U64 a = sel_begin > (U64)line_start ? sel_begin : (U64)line_start;
             U64 b = sel_end < (U64)line_end ? sel_end : (U64)line_end;
 
             if(b > a)
             {
-                String8_View line;
+                String8 line;
                 line.data = text.data + line_start;
-                line.length = line_end - line_start;
+                line.len = line_end - line_start;
 
                 F32 x0 = R_TextXFromIndex(font, 0.0f, line, (USize)(a - line_start));
                 F32 x1 = R_TextXFromIndex(font, 0.0f, line, (USize)(b - line_start));
 
                 R_PushRect(dl,
-                           Rng2F32FromXYWH(origin_x + x0,
+                           Rng2F32_FromXYWH(origin_x + x0,
                                            text_top + (F32)line_index * line_height,
                                            x1 - x0,
                                            line_height),
                            V4(0.24f, 0.44f, 0.72f, 0.85f * box->opacity));
             }
 
-            if(line_end >= text.length) break;
+            if(line_end >= text.len) break;
 
             line_start = line_end + 1;
             line_index += 1;
@@ -5514,16 +5525,16 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
     Vec4F32 text_color = UI_ColorOpacity(box->text_color, box->opacity);
 
     //- text
-    if(text.length > 0)
+    if(text.len > 0)
     {
-        R_PushTextRange(dl, font, origin_x, text_top + font->ascent, text, text.length, text_color);
+        R_PushTextRange(dl, font, origin_x, text_top + font->ascent, text, text.len, text_color);
     }
 
     //- caret
     if(box->text_caret_on)
     {
         R_PushRect(dl,
-                   Rng2F32FromXYWH(origin_x + Floor(caret_x),
+                   Rng2F32_FromXYWH(origin_x + Floor(caret_x),
                                    text_top + caret_y,
                                    1.0f,
                                    line_height),
@@ -5535,9 +5546,9 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
 function void
 UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
 {
-    String8_View display = UI_DisplayPartFromString(box->string);
+    String8 display = UI_DisplayPartFromString(box->string);
 
-    if(!font || display.length == 0)
+    if(!font || display.len == 0)
     {
         return;
     }
@@ -5548,7 +5559,7 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
     dim.y *= scale;
 
     S32 line_count = 1;
-    for(USize i = 0; i < display.length; ++i)
+    for(USize i = 0; i < display.len; ++i)
     {
         if(display.data[i] == '\n') line_count += 1;
     }
@@ -5556,21 +5567,21 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
     F32 visual_height = ((font->ascent - font->descent) + (F32)(line_count - 1) * font->line_height) * scale;
 
     // content box = rect minus the per-side padding.
-    Rng2F32 content = Rng2F32Make(V2(rect.p0.x + box->padding.l, rect.p0.y + box->padding.t),
+    Rng2F32 content = Rng2F32_Make(V2(rect.p0.x + box->padding.l, rect.p0.y + box->padding.t),
                                   V2(Max(rect.p0.x + box->padding.l, rect.p1.x - box->padding.r),
                                      Max(rect.p0.y + box->padding.t, rect.p1.y - box->padding.b)));
 
     // available width inside the padding (plus 1px of slack so that rounding
     // never truncates text that exactly fits); text wider than that is cut
     // with an ellipsis unless the box opts out.
-    F32 available = Max(0.0f, Rng2F32Width(content) + 1.0f);
+    F32 available = Max(0.0f, Rng2F32_Width(content) + 1.0f);
     F32 text_width = Min(dim.x, available);
     F32 x = content.p0.x;
 
     switch(box->text_align)
     {
         case UI_TextAlign_Left:   x = content.p0.x; break;
-        case UI_TextAlign_Center: x = content.p0.x + (Rng2F32Width(content) - text_width) * 0.5f; break;
+        case UI_TextAlign_Center: x = content.p0.x + (Rng2F32_Width(content) - text_width) * 0.5f; break;
         case UI_TextAlign_Right:  x = content.p1.x - text_width; break;
         default: break;
     }
@@ -5583,7 +5594,7 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
         default:               valign = 0.5f; break;
     }
 
-    F32 baseline = content.p0.y + (Rng2F32Height(content) - visual_height) * valign + font->ascent * scale;
+    F32 baseline = content.p0.y + (Rng2F32_Height(content) - visual_height) * valign + font->ascent * scale;
     Vec4F32 text_color = UI_ColorOpacity(box->text_color, box->opacity);
 
     if(box->flags & UI_BoxFlag_DisableTrunc)
@@ -5612,10 +5623,10 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
 //
 // Hover text tip: set UI_SetNextHoverText (or box->hover_text) on any box and
 // the core builds the tooltip automatically in UI_End once the box has been
-// hovered for ui_tooltip_delay seconds. UI_TooltipBegin/End remain available
+// hovered for g_ui_tooltip_delay seconds. UI_TooltipBegin/End remain available
 // for tooltips with custom content.
 //
-#define UI_TOOLTIP_DELAY_SECONDS ui_tooltip_delay // legacy alias
+#define UI_TOOLTIP_DELAY_SECONDS g_ui_tooltip_delay // legacy alias
 
 function F32
 UI_HoverTime(UI_Signal sig)
@@ -5670,7 +5681,7 @@ UI_DropdownToggle(UI_Signal trigger)
 {
     UI_State *ui = &g_ui;
 
-    if(ui_clicked(trigger))
+    if(UI_SigClicked(trigger))
     {
         ui->open_popup_key = UI_KeyMatch(ui->open_popup_key, trigger.box->key)
                                  ? UI_KeyZero()
@@ -5704,7 +5715,7 @@ UI_TooltipBegin(void)
 
     // unique key per tooltip built in this frame: two manual tooltips in one
     // frame must not collide in the box cache
-    String8_View box_key = Str8_View_PushF(ui->frame_arena, "###tooltip_%u", ui->tooltip_seq);
+    String8 box_key = String8_Format(ui->frame_arena, "###tooltip_%u", ui->tooltip_seq);
     ui->tooltip_seq += 1;
     UI_Box *box = UI_BoxMake(0, box_key);
     UI_PushParent(box);
@@ -5778,12 +5789,12 @@ UI_MenuPanelMake(UI_Key key, Vec2F32 at, F32 width)
 // one-line label pinned to the right edge of the current parent (shortcuts,
 // submenu arrows).
 function void
-UI_MenuRightLabel(String8_View text)
+UI_MenuRightLabel(String8 text)
 {
     UI_State *ui = &g_ui;
 
-    String8_View key = Str8_View_PushF(ui->frame_arena, "%.*s##right",
-                                       (int)text.length, (char *)text.data);
+    String8 key = String8_Format(ui->frame_arena, "%.*s##right",
+                                       (int)text.len, (char *)text.data);
 
     UI_SetNextFlags(UI_BoxFlag_Floating);
     UI_SetNextFixedPos(V2(0.0f, 0.0f));
@@ -5839,7 +5850,7 @@ UI_MenuEnd(void)
 }
 
 function B32
-UI_MenuItem(String8_View label, B8 enabled, String8_View shortcut)
+UI_MenuItem(String8 label, B8 enabled, String8 shortcut)
 {
     UI_State *ui = &g_ui;
 
@@ -5864,7 +5875,7 @@ UI_MenuItem(String8_View label, B8 enabled, String8_View shortcut)
     }
 
     UI_PushParent(item);
-    if(shortcut.length > 0)
+    if(shortcut.len > 0)
     {
         UI_MenuRightLabel(shortcut);
     }
@@ -5879,7 +5890,7 @@ UI_MenuItem(String8_View label, B8 enabled, String8_View shortcut)
         ui->next_submenu_key = UI_KeyZero();
     }
 
-    return enabled && ui_clicked(sig);
+    return enabled && UI_SigClicked(sig);
 }
 
 function void
@@ -5895,14 +5906,14 @@ UI_MenuSeparator(void)
 
 // returns true while the submenu is open; caller must call UI_MenuSubmenuEnd.
 function B32
-UI_MenuSubmenuBegin(String8_View label)
+UI_MenuSubmenuBegin(String8 label)
 {
     UI_State *ui = &g_ui;
 
     Assertion(ui->menu_panel != null);
 
-    String8_View item_key = Str8_View_PushF(ui->frame_arena, "%.*s##submenu",
-                                            (int)label.length, (char *)label.data);
+    String8 item_key = String8_Format(ui->frame_arena, "%.*s##submenu",
+                                            (int)label.len, (char *)label.data);
 
     UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
     UI_SetNextPrefSize(Axis2_Y, UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
@@ -5977,7 +5988,7 @@ UI_MenuSubmenuEnd(void)
 
 typedef struct UI_TableColumn
 {
-    String8_View label;
+    String8 label;
     F32 width;
     B8 sortable;
 } UI_TableColumn;
@@ -6054,8 +6065,8 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
             {
                 UI_TableColumn *column = &table->columns[i];
 
-                String8_View column_key = Str8_View_PushF(ui->frame_arena, "%.*s##col",
-                                                          (int)column->label.length,
+                String8 column_key = String8_Format(ui->frame_arena, "%.*s##col",
+                                                          (int)column->label.len,
                                                           (char *)column->label.data);
                 UI_SetNextFlags(UI_BoxFlag_FloatingX);
                 UI_SetNextFixedPos(V2(x, 0.0f));
@@ -6072,7 +6083,7 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
 
                 UI_Box *cell = UI_BoxMake(cell_flags, column_key);
 
-                if(column->sortable && ui_clicked(UI_SignalFromBox(cell)))
+                if(column->sortable && UI_SigClicked(UI_SignalFromBox(cell)))
                 {
                     sort_request = (S32)i;
                 }
@@ -6085,10 +6096,10 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
                 UI_SetNextPad(0.0f);
 
                 UI_Box *grip = UI_BoxMake(UI_BoxFlag_Clickable,
-                                          Str8_View_PushF(ui->frame_arena, "##colresize_%u", i));
+                                          String8_Format(ui->frame_arena, "##colresize_%u", i));
                 UI_Signal grip_sig = UI_SignalFromBox(grip);
 
-                if(ui_active(grip_sig))
+                if(UI_SigActive(grip_sig))
                 {
                     column->width = Clamp(40.0f, column->width + ui->input.mouse_delta.x, 600.0f);
                 }
@@ -6206,7 +6217,7 @@ UI_TableRowBegin(UI_Table *table, U32 index)
     UI_SetNextPad(0.0f);
 
     UI_Key row_key = UI_KeyFromString(table->body->key,
-                                      Str8_View_PushF(ui->frame_arena, "##row_%u", index));
+                                      String8_Format(ui->frame_arena, "##row_%u", index));
 
     UI_Box *row = UI_BoxMakeFromKey(UI_BoxFlag_Clickable |
                                     UI_BoxFlag_DrawBackground |
@@ -6230,7 +6241,7 @@ UI_TableRowEnd(void)
 }
 
 function void
-UI_TableCell(UI_Table *table, U32 column, String8_View text)
+UI_TableCell(UI_Table *table, U32 column, String8 text)
 {
     UI_State *ui = &g_ui;
 
@@ -6250,8 +6261,8 @@ UI_TableCell(UI_Table *table, U32 column, String8_View text)
     UI_SetNextTextColor(V4(0.82f, 0.85f, 0.90f, 1.0f));
 
     UI_BoxMake(UI_BoxFlag_DrawText,
-               Str8_View_PushF(ui->frame_arena, "%.*s##c%u",
-                               (int)text.length, (char *)text.data, column));
+               String8_Format(ui->frame_arena, "%.*s##c%u",
+                               (int)text.len, (char *)text.data, column));
 }
 
 // keyboard navigation for the selected row. only acts while the table body is

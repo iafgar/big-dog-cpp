@@ -340,7 +340,7 @@ Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
 }
 
 function void
-Tele_Pop_(U32 kind, const char *file, S32 line)
+Tele_PopInternal(U32 kind, const char *file, S32 line)
 {
     if(g_tele.overflow_depth > 0)
     {
@@ -416,7 +416,7 @@ Tele_Pop_(U32 kind, const char *file, S32 line)
 }
 
 function void
-Tele_PushCached_(S32 *cached_id, const char *name, U32 kind, const char *file, S32 line)
+Tele_PushCachedInternal(S32 *cached_id, const char *name, U32 kind, const char *file, S32 line)
 {
     if(g_tele.qpc_freq <= 0.0)
     {
@@ -432,16 +432,16 @@ Tele_PushCached_(S32 *cached_id, const char *name, U32 kind, const char *file, S
 }
 
 #define Tele_PushFunc() \
-    do { static S32 _tele_func_id = -1; Tele_PushCached_(&_tele_func_id, __FUNCTION__, Tele_Kind_Func, __FILE__, __LINE__); } while(0)
+    do { static S32 _tele_func_id = -1; Tele_PushCachedInternal(&_tele_func_id, __FUNCTION__, Tele_Kind_Func, __FILE__, __LINE__); } while(0)
 
 #define Tele_PopFunc() \
-    do { Tele_Pop_(Tele_Kind_Func, __FILE__, __LINE__); } while(0)
+    do { Tele_PopInternal(Tele_Kind_Func, __FILE__, __LINE__); } while(0)
 
 #define Tele_PushScope(name) \
-    do { static S32 _tele_scope_id = -1; Tele_PushCached_(&_tele_scope_id, (name), Tele_Kind_Scope, __FILE__, __LINE__); } while(0)
+    do { static S32 _tele_scope_id = -1; Tele_PushCachedInternal(&_tele_scope_id, (name), Tele_Kind_Scope, __FILE__, __LINE__); } while(0)
 
 #define Tele_PopScope() \
-    do { Tele_Pop_(Tele_Kind_Scope, __FILE__, __LINE__); } while(0)
+    do { Tele_PopInternal(Tele_Kind_Scope, __FILE__, __LINE__); } while(0)
 
 //
 // FRAME STATS
@@ -971,15 +971,19 @@ Tele_WriteCapture(void)
     GetLocalTime(&now);
 
     char path[260];
-    snprintf(path, sizeof(path), "telemetry/capture_%04u%02u%02u_%02u%02u%02u_%03u.csv",
-             (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
-             (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
-             (unsigned)now.wMilliseconds);
+    String8Buffer path_buffer = String8Buffer_Fixed(path, sizeof(path) - 1);
+    String8Buffer_PushV(null, &path_buffer, "telemetry/capture_%04u%02u%02u_%02u%02u%02u_%03u.csv",
+                        (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
+                        (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
+                        (unsigned)now.wMilliseconds);
 
     FILE *file = fopen(path, "wb");
     if(!file)
     {
-        printf("telemetry: could not open %s\n", path);
+        ErrorStatus err = {};
+        ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
+                        "Could not open telemetry capture '%s'", path);
+        ErrorStatus_Report(&err);
         return;
     }
 
@@ -1062,10 +1066,29 @@ Tele_WriteCapture(void)
                 row->max_ms);
     }
 
-    fclose(file);
+    B8 write_failed = (ferror(file) != 0);
+    if(fclose(file) != 0)
+    {
+        write_failed = true;
+    }
 
-    snprintf(g_tele.last_capture_path, sizeof(g_tele.last_capture_path), "%s", path);
-    printf("telemetry: capture written to %s\n", path);
+    if(write_failed)
+    {
+        ErrorStatus err = {};
+        ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
+                        "Failed writing telemetry capture '%s'", path);
+        ErrorStatus_Report(&err);
+        return;
+    }
+
+    String8 last_capture = String8_FromCString(path);
+    if(last_capture.len > sizeof(g_tele.last_capture_path) - 1)
+    {
+        last_capture.len = sizeof(g_tele.last_capture_path) - 1;
+    }
+    Platform_MemCopy(g_tele.last_capture_path, last_capture.data, last_capture.len);
+    g_tele.last_capture_path[last_capture.len] = 0;
+    Log_WriteF(LogLevel_Info, "telemetry: capture written to %s", path);
 }
 
 //

@@ -17,7 +17,7 @@
 
 struct Font_Glyph
 {
-    Codepoint_Decoded codepoint;
+    Codepoint codepoint;
 
     stbtt_packedchar packed;
 
@@ -72,7 +72,7 @@ struct Font_Atlas
 #define FONT_ATLAS_WHITE_ROWS 4
 
 // character set
-global_var U32 font_codepoints[] =
+global_var U32 g_font_codepoints[] =
 {
     // Latin-1 Supplement
     0x00A0, 0x00A1, 0x00A2, 0x00A3,
@@ -117,12 +117,12 @@ global_var U32 font_codepoints[] =
     0x017E
 };
 
-function Codepoint_Decoded
+function Codepoint
 TT_UTF8CodepointDecode(char **cursor)
 {
     U8 *s = (U8 *)*cursor;
 
-    Codepoint_Decoded cp = 0;
+    Codepoint cp = 0;
     U32 length = 0;
 
     if(s[0] < 0x80)
@@ -178,7 +178,7 @@ TT_UTF8CodepointDecode(char **cursor)
 }
 
 function Font_Glyph *
-TT_FontGetGlyph(Font *font, Codepoint_Decoded codepoint)
+TT_FontGetGlyph(Font *font, Codepoint codepoint)
 {
     if(!font)
     {
@@ -218,12 +218,13 @@ TT_FontAtSize(Font_Atlas *atlas, U32 size)
 }
 
 function B8
-TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
+TT_FontAtlasLoad(Arena *arena, String8 filepath, Font_Atlas *out, ErrorStatus *err)
 {
     // Tele_PushFunc();
 
-    if(!arena || !filepath || !out)
+    if(!arena || !filepath.data || !out)
     {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "TT_FontAtlasLoad: invalid argument");
         return false;
     }
 
@@ -231,25 +232,28 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 
     // NOTE: the temp arena that owns the TTF blob is intentionally left open
     // on success: Font.info points into font_file.content.
-    Arena_Temp blob_temp = Arena_TempBegin(arena);
+    ArenaTemp blob_temp = ArenaTemp_Begin(arena);
 
     File font_file = {};
-    if(!Platform_FileLoad(arena, filepath, &font_file))
+    if(!Platform_FileLoad(arena, filepath, &font_file, err))
     {
-        Arena_TempEnd(&blob_temp);
+        ArenaTemp_End(&blob_temp);
         return false;
     }
 
     stbtt_fontinfo base_info = {};
     if(!stbtt_InitFont(&base_info, font_file.content, 0))
     {
-        Arena_TempEnd(&blob_temp);
+        ArenaTemp_End(&blob_temp);
         *out = {};
+        ErrorStatus_Set(err, ErrorCode_Platform_AssetDecode,
+                        "Could not parse font '%.*s'",
+                        (int)filepath.len, (char *)filepath.data);
         return false;
     }
 
     USize ascii_count = 95;
-    USize unicode_count = ArrayCount(font_codepoints);
+    USize unicode_count = ArrayCount(g_font_codepoints);
     USize glyph_count = ascii_count + unicode_count;
     USize size_count = FONT_SIZE_COUNT;
 
@@ -269,7 +273,7 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 
     // Rasterize every size in one pass so all glyphs land in the same atlas.
     // scratch holds only the temporary pack ranges/packedchar lists.
-    Arena_Temp scratch = Arena_TempBegin(arena);
+    ArenaTemp scratch = ArenaTemp_Begin(arena);
     stbtt_packedchar *packed = PushArrayZero(arena, stbtt_packedchar, size_count * glyph_count);
     stbtt_pack_range *ranges = PushArrayZero(arena, stbtt_pack_range, size_count * 2);
 
@@ -289,7 +293,7 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 
         stbtt_pack_range *unicode_range = &ranges[range_count++];
         unicode_range->font_size = font_size;
-        unicode_range->array_of_unicode_codepoints = (S32 *)font_codepoints;
+        unicode_range->array_of_unicode_codepoints = (S32 *)g_font_codepoints;
         unicode_range->num_chars = (S32)unicode_count;
         unicode_range->chardata_for_range = chars + ascii_count;
     }
@@ -312,9 +316,12 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 
     if(!pack_ok)
     {
-        Arena_TempEnd(&scratch);
-        Arena_TempEnd(&blob_temp);
+        ArenaTemp_End(&scratch);
+        ArenaTemp_End(&blob_temp);
         *out = {};
+        ErrorStatus_Set(err, ErrorCode_Platform_AssetDecode,
+                        "Could not rasterize font '%.*s'",
+                        (int)filepath.len, (char *)filepath.data);
         return false;
     }
 
@@ -364,14 +371,14 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
 
         for(USize i = 0; i < ascii_count; i += 1)
         {
-            font->glyphs[i].codepoint = (Codepoint_Decoded)(32 + i);
+            font->glyphs[i].codepoint = (Codepoint)(32 + i);
             font->glyphs[i].packed = chars[i];
         }
 
         for(USize i = 0; i < unicode_count; i += 1)
         {
             USize index = ascii_count + i;
-            font->glyphs[index].codepoint = font_codepoints[i];
+            font->glyphs[index].codepoint = g_font_codepoints[i];
             font->glyphs[index].packed = chars[index];
         }
 
@@ -390,7 +397,7 @@ TT_FontAtlasLoad(Arena *arena, char *filepath, Font_Atlas *out)
         }
     }
 
-    Arena_TempEnd(&scratch);
+    ArenaTemp_End(&scratch);
 
     // NOTE: blob_temp is intentionally NOT closed here (see top of function).
 
@@ -527,11 +534,11 @@ TT_FontGetTextWidth(Font *font, char *string)
 
 // same as TT_FontMeasureString, but length-bounded (no null terminator needed).
 function Vec2F32
-TT_FontMeasureText(Font *font, String8_View text)
+TT_FontMeasureText(Font *font, String8 text)
 {
     Vec2F32 result = {};
 
-    if(!font || text.length == 0)
+    if(!font || text.len == 0)
     {
         return result;
     }
@@ -542,7 +549,7 @@ TT_FontMeasureText(Font *font, String8_View text)
     U32 previous = 0;
 
     USize i = 0;
-    while(i < text.length)
+    while(i < text.len)
     {
         if(text.data[i] == '\n')
         {
@@ -561,7 +568,7 @@ TT_FontMeasureText(Font *font, String8_View text)
         }
 
         USize size = 0;
-        Codepoint_Decoded cp = Str8_DecodeAt(text, i, &size);
+        Codepoint cp = String8_DecodeAt(text, i, &size);
         i += size;
 
         Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
