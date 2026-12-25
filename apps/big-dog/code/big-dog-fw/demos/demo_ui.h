@@ -457,13 +457,13 @@ DemoUI_DrawCanvas(R_DrawList *dl, UI_CanvasView view, Rng2F32 clip, void *user)
 }
 
 function void
-DemoUI_Init(void)
+DemoUI_Init(Arena *arena)
 {
     char image_path[MAX_PATH];
-    App_Path(image_path, sizeof(image_path), "..\\assets\\images\\mc.jpg");
+    Platform_Path(image_path, sizeof(image_path), "..\\assets\\images\\mc.jpg");
     String8 image_path8 = String8_FromCString(image_path);
     ErrorStatus image_err = {};
-    if(!D3D11_TextureLoadImage(image_path8, false, &g_demo_image, &image_err))
+    if(!D3D11_TextureLoadImage(arena, image_path8, false, &g_demo_image, &image_err))
     {
         ErrorStatus_AddContext(&image_err, "DemoUI_Init");
         ErrorStatus_Report(&image_err);

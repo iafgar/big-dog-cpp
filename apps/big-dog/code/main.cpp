@@ -82,6 +82,8 @@
 #include "big-dog-fw\ui_modal.h"
 #include "big-dog-fw\ui_image_crop.h"
 #include "big-dog-fw\ui_tree.h"
+#include "big-dog-fw\app.h"
+#include "big-dog-fw\\demos\\demo_ui.h"
 
 #define INPUT_KEYBOARD_KEYS_COUNT 256
 #define INPUT_MOUSE_KEYS_COUNT 5
@@ -123,19 +125,6 @@ static const U32 APP_GAME_FRAME_HZ = 60;
 static const UINT FALLBACK_FRAME_CAP = 60; // Used only when R_USE_VSYNC == false (APP mode).
 static const wchar_t WINDOW_CLASS_NAME[] = L"D3D11_C_API_Window";
 
-
-#include "app\\cbor.h"
-#include "app\\model.h"
-#include "app\\images.h"
-#include "app\\doc_file.h"
-#include "app\\autosave.h"
-#include "app\\app.h"
-#include "app\\ui_modals.h"
-#include "app\\ui_tree.h"
-#include "app\\ui_canvas.h"
-#include "app\\ui_tray.h"
-#include "app\\ui_inspector.h"
-#include "app\\ui_shell.h"
 
 //
 // UI DRAWING
@@ -463,7 +452,7 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                     // Consume the request set by the messages pumped so far;
                     // anything raised by the frame itself (e.g. an action) sets
                     // it again and gets its own follow-up frame.
-                    g_capp.needs_frame = false;
+                    g_app_loop.needs_frame = false;
                     App_RenderFrame((B8)APP_IS_GAME, false);
                     Input_ResetTransitions();
                     return 0;
@@ -530,6 +519,7 @@ cleanup:
 function void
 Main_ShutdownResources(void)
 {
+    DemoUI_Shutdown();
     D3D11_FontRelease(&g_font);
     D3D11_TextureRelease(&g_icon_texture);
     Platform_MemZero(&g_font_texture, sizeof(g_font_texture));
@@ -656,9 +646,8 @@ App_RenderFrame(B8 continuous_frame, B8 sync_present)
              delta_seconds, dt_anim);
     Tele_PopScope();
 
-    Tele_PushScope("App.UI");
-    U64 app_now_ms = (U64)(elapsed * 1000.0 + 0.5);
-    App_Build(app_now_ms, g_app.input.focus_lost);
+    Tele_PushScope("Demo.UI");
+    DemoUI_Build();
     Tele_PopScope();
 
     Tele_PushScope("UI.End");
@@ -733,7 +722,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
     Tele_PushScope("Window.Create");
     HWND hwnd = CreateWindowExW(0,
-        WINDOW_CLASS_NAME, L"Contador de piezas",
+        WINDOW_CLASS_NAME, L"big-dog framework",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top,
         NULL, NULL, instance, NULL);
@@ -782,7 +771,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
 
-    App_Init();
+    DemoUI_Init(&g_app.assets);
     Tele_StartupEnd();
 
     ShowWindow(hwnd, show_cmd);
@@ -793,7 +782,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     g_platform.start_time = Time_GetTicks();
     g_app.previous_frame = g_platform.start_time;
     g_platform.next_game_frame = g_platform.start_time;
-    g_capp.needs_frame = true;
+    g_app_loop.needs_frame = true;
 
     while (g_platform.running)
     {
@@ -812,7 +801,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             break;
         }
 
-        g_capp.now_ms = Time_GetElapsedMilliseconds();
+        g_app_loop.now_ms = Time_GetElapsedMilliseconds();
         if(!Platform_PumpMessages(&msg))
         {
             break;
@@ -820,14 +809,14 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         if(IsIconic(hwnd))
         {
-            g_capp.needs_frame = false;
+            g_app_loop.needs_frame = false;
             continue;
         }
 #else
-        // APP mode: sleep until input arrives or the next timer deadline
-        // (autosave, toast expiry, UI animation/caret/tooltip). While minimized
-        // there is nothing to draw: only wait for messages.
-        if (!g_capp.needs_frame)
+        // APP mode: sleep until input arrives or the next UI deadline
+        // (animation/caret/tooltip). While minimized there is nothing to draw:
+        // only wait for messages.
+        if (!g_app_loop.needs_frame)
         {
             if (IsIconic(hwnd))
             {
@@ -835,15 +824,14 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             }
             else
             {
-                U64 now_ms = Time_GetElapsedMilliseconds();
-                U32 wake_ms = App_NextWakeMs(&g_capp, now_ms);
-                if (wake_ms == APP_WAKE_NEVER_MS)
+                U32 wake_ms = UI_NextWakeMs();
+                if (wake_ms == UI_WAKE_NEVER_MS)
                 {
                     MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
                 else if (wake_ms == 0)
                 {
-                    g_capp.needs_frame = true;
+                    g_app_loop.needs_frame = true;
                 }
                 else
                 {
@@ -851,7 +839,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
                                                                     QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     if (wait_result == WAIT_TIMEOUT)
                     {
-                        g_capp.needs_frame = true;
+                        g_app_loop.needs_frame = true;
                     }
                 }
             }
@@ -859,7 +847,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         // Keep the cached timestamp fresh for platform callbacks such as
         // WM_CLOSE, which can run while no frame has been built recently.
-        g_capp.now_ms = Time_GetElapsedMilliseconds();
+        g_app_loop.now_ms = Time_GetElapsedMilliseconds();
 
         // Input transitions belong to the frame that consumes them: clear them
         // only right before pumping, never while idling or after the event that
@@ -872,11 +860,11 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         if (IsIconic(hwnd))
         {
-            g_capp.needs_frame = false;
+            g_app_loop.needs_frame = false;
             continue;
         }
 
-        if (!g_capp.needs_frame)
+        if (!g_app_loop.needs_frame)
         {
             // A message that does not change the visible state; go back to sleep.
             continue;
@@ -896,11 +884,11 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         if (IsIconic(hwnd))
         {
-            g_capp.needs_frame = false;
+            g_app_loop.needs_frame = false;
             continue;
         }
 
-        g_capp.needs_frame = false;
+        g_app_loop.needs_frame = false;
 
         // Apply a resize requested by WM_SIZE before touching any render target.
         D3D11_ApplyPendingResize();
@@ -931,16 +919,16 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         Tele_FrameEnd();
 
         g_render.render_metrics.fps = (F32)Tele_GetAvgFps();
-        g_render.render_metrics.build_ms = (F32)Tele_GetLastInclusiveMs("App.UI");
+        g_render.render_metrics.build_ms = (F32)Tele_GetLastInclusiveMs("Demo.UI");
         g_render.render_metrics.layout_ms = (F32)Tele_GetLastInclusiveMs("UI.End");
         g_render.render_metrics.draw_ms = (F32)Tele_GetLastInclusiveMs("D3D11_DrawDrawList");
         g_render.last_metrics = g_render.render_metrics;
 
         // Continuous animation and telemetry capture run back-to-back frames;
-        // discrete UI deadlines (caret/tooltip) are picked up by App_NextWakeMs.
+        // discrete UI deadlines (caret/tooltip) are picked up by UI_NextWakeMs().
         if (UI_IsAnimating() || g_tele.capture_pending || g_tele.capture_active)
         {
-            g_capp.needs_frame = true;
+            g_app_loop.needs_frame = true;
         }
 
 #if APP_IS_GAME
@@ -959,7 +947,6 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 #endif
     }
 
-    App_Shutdown();
     Main_ShutdownResources();
     Platform_Shutdown();
 

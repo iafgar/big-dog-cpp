@@ -47,7 +47,7 @@ rem /wd4456 shadowing: the DeferLoop macro intentionally nests.
 
 set COMPILER_MACROS=/DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS
 set COMPILER_FLAGS=/EHsc /nologo /std:c++17 /W4 /wd4505 /wd4456 %COMPILER_MACROS% /utf-8 /FC /Zi /Od /INCREMENTAL:no %CODE%\main.cpp /Fe:%OUT_PATH% 
-set LINKER_FLAGS=user32.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib
+set LINKER_FLAGS=user32.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib comdlg32.lib
 
 set RUN_BUILD=no
 set SHOW_BUILD_TIME=yes
