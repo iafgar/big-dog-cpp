@@ -3,4 +3,7 @@
   "worktree": {
     "directory": "../cpp-tools-worktrees",
   },
+  "permissions": [
+    { "action": "shell", "resource": "git reset *", "effect": "ask" }
+  ]
 }

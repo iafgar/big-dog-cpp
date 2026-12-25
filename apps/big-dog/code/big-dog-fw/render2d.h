@@ -19,12 +19,28 @@ typedef struct R_Texture
     U32 width, height;
 } R_Texture;
 
+// Backend boundary: the graphics backend (main.cpp in this repo) implements
+// texture creation/destruction; callers stay independent of the backend API.
+function void R_TextureRelease(R_Texture *texture);
+function B8 R_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R_Texture *out, ErrorStatus *err);
+function B8 R_TextureFromImageMemory(const void *bytes, USize size, B8 nearest, R_Texture *out, ErrorStatus *err);
+
 struct R_Vertex
 {
     F32 x, y, z;
     F32 u, v;
     F32 r, g, b, a;
     F32 tex_weight; // 0 = solid color, 1 = sample the bound texture
+
+    // Rounded shape / soft shadow data. All zero for plain geometry.
+    // local_x/local_y are vertex positions relative to the shape rect center;
+    // shape_hw/shape_hh are the shape half extents; shape_param is the border
+    // width (kind 1) or blur distance (kind 2).
+    F32 local_x, local_y;
+    F32 shape_hw, shape_hh;
+    F32 shape_radius;
+    F32 shape_param;
+    F32 shape_kind; // 0 = plain, 1 = rounded fill/stroke, 2 = soft shadow
 };
 
 struct R_Cmd
@@ -219,6 +235,134 @@ R_PushRect(R_DrawList *dl, Rng2F32 rect, Vec4F32 color)
     }
 
     R_PushQuadUV(dl, rect, dl->white_uv, color, 0.0f);
+}
+
+// Internal: quad with SDF shape data. Plain quads use shape_kind = 0; the
+// rounded fill/stroke path uses kind 1 and shadows use kind 2.
+function void
+R_PushShapeQuad(R_DrawList *dl, Rng2F32 rect, Rng2F32 uv, Vec4F32 color, F32 tex_weight,
+                Rng2F32 shape_rect, F32 radius, F32 param, F32 shape_kind)
+{
+    if(Rng2F32_IsEmpty(rect))
+    {
+        return;
+    }
+
+    F32 x0 = 2.0f * rect.p0.x / dl->width - 1.0f;
+    F32 x1 = 2.0f * rect.p1.x / dl->width - 1.0f;
+    F32 y0 = 1.0f - 2.0f * rect.p0.y / dl->height;
+    F32 y1 = 1.0f - 2.0f * rect.p1.y / dl->height;
+
+    F32 cx = (shape_rect.p0.x + shape_rect.p1.x) * 0.5f;
+    F32 cy = (shape_rect.p0.y + shape_rect.p1.y) * 0.5f;
+    F32 hw = Rng2F32_Width(shape_rect) * 0.5f;
+    F32 hh = Rng2F32_Height(shape_rect) * 0.5f;
+    F32 lx0 = rect.p0.x - cx;
+    F32 lx1 = rect.p1.x - cx;
+    F32 ly0 = rect.p0.y - cy;
+    F32 ly1 = rect.p1.y - cy;
+
+    R_Vertex *v = R_PushVertices(dl, 6);
+
+    v[0] = {x0, y0, 0.0f, uv.p0.x, uv.p0.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx0, ly0, hw, hh, radius, param, shape_kind};
+    v[1] = {x1, y0, 0.0f, uv.p1.x, uv.p0.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx1, ly0, hw, hh, radius, param, shape_kind};
+    v[2] = {x1, y1, 0.0f, uv.p1.x, uv.p1.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx1, ly1, hw, hh, radius, param, shape_kind};
+    v[3] = {x0, y0, 0.0f, uv.p0.x, uv.p0.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx0, ly0, hw, hh, radius, param, shape_kind};
+    v[4] = {x1, y1, 0.0f, uv.p1.x, uv.p1.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx1, ly1, hw, hh, radius, param, shape_kind};
+    v[5] = {x0, y1, 0.0f, uv.p0.x, uv.p1.y, color.r, color.g, color.b, color.a, tex_weight,
+            lx0, ly1, hw, hh, radius, param, shape_kind};
+}
+
+// Antialiased rounded rectangle fill.
+function void
+R_PushRoundRect(R_DrawList *dl, Rng2F32 rect, F32 radius, Vec4F32 color)
+{
+    if(Rng2F32_IsEmpty(rect) || color.a <= 0.0f)
+    {
+        return;
+    }
+    radius = Clamp(0.0f, radius, Min(Rng2F32_Width(rect), Rng2F32_Height(rect)) * 0.5f);
+    if(radius <= 0.0f)
+    {
+        R_PushRect(dl, rect, color);
+        return;
+    }
+    R_PushShapeQuad(dl, rect, dl->white_uv, color, 0.0f, rect, radius, 0.0f, 1.0f);
+}
+
+// Antialiased rounded rectangle border drawn inside the rect.
+function void
+R_PushRoundRectOutline(R_DrawList *dl, Rng2F32 rect, F32 radius, F32 thickness, Vec4F32 color)
+{
+    if(Rng2F32_IsEmpty(rect) || thickness <= 0.0f || color.a <= 0.0f)
+    {
+        return;
+    }
+    radius = Clamp(0.0f, radius, Min(Rng2F32_Width(rect), Rng2F32_Height(rect)) * 0.5f);
+    if(radius <= 0.0f)
+    {
+        Rng2F32 top = Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, Rng2F32_Width(rect), thickness);
+        Rng2F32 bottom = Rng2F32_FromXYWH(rect.p0.x, rect.p1.y - thickness,
+                                          Rng2F32_Width(rect), thickness);
+        Rng2F32 left = Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, thickness, Rng2F32_Height(rect));
+        Rng2F32 right = Rng2F32_FromXYWH(rect.p1.x - thickness, rect.p0.y, thickness,
+                                         Rng2F32_Height(rect));
+        R_PushRect(dl, top, color);
+        R_PushRect(dl, bottom, color);
+        R_PushRect(dl, left, color);
+        R_PushRect(dl, right, color);
+        return;
+    }
+    R_PushShapeQuad(dl, rect, dl->white_uv, color, 0.0f, rect, radius, thickness, 1.0f);
+}
+
+// Soft SDF shadow behind a rounded rect. The quad expands by `blur` around the
+// offset shape so the falloff is not clipped; the caller still controls the
+// scissor clip it is drawn under.
+function void
+R_PushSoftShadow(R_DrawList *dl, Rng2F32 rect, F32 radius, F32 offset_y, F32 blur, Vec4F32 color)
+{
+    if(Rng2F32_IsEmpty(rect) || color.a <= 0.0f)
+    {
+        return;
+    }
+    blur = Max(0.0f, blur);
+    F32 w = Rng2F32_Width(rect);
+    F32 h = Rng2F32_Height(rect);
+    Rng2F32 shape = Rng2F32_FromXYWH(rect.p0.x, rect.p0.y + offset_y, w, h);
+    radius = Clamp(0.0f, radius, Min(w, h) * 0.5f);
+    if(blur <= 0.0f)
+    {
+        R_PushRoundRect(dl, shape, radius, color);
+        return;
+    }
+    Rng2F32 geom = Rng2F32_FromXYWH(shape.p0.x - blur, shape.p0.y - blur,
+                                    w + blur * 2.0f, h + blur * 2.0f);
+    R_PushShapeQuad(dl, geom, dl->white_uv, color, 0.0f, shape, radius, blur, 2.0f);
+}
+
+// Textured quad masked by a rounded rect (for thumbnails/framed images).
+function void
+R_PushImageRounded(R_DrawList *dl, R_Texture *texture, Rng2F32 rect, Rng2F32 uv, Vec4F32 tint,
+                   F32 radius)
+{
+    if(!texture || tint.a <= 0.0f || Rng2F32_IsEmpty(rect))
+    {
+        return;
+    }
+    R_SetTexture(dl, texture);
+    radius = Clamp(0.0f, radius, Min(Rng2F32_Width(rect), Rng2F32_Height(rect)) * 0.5f);
+    if(radius <= 0.0f)
+    {
+        R_PushQuadUV(dl, rect, uv, tint, 1.0f);
+        return;
+    }
+    R_PushShapeQuad(dl, rect, uv, tint, 1.0f, rect, radius, 0.0f, 1.0f);
 }
 
 // solid quad with a different color per corner. the renderer already

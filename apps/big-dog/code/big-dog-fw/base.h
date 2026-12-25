@@ -11,8 +11,8 @@
 
 #include <type_traits> // std::remove_reference_t
 
-// The math types below use anonymous structs inside unions (v[axis] and .x/.y
-// access to the same memory). That is a Microsoft extension, on purpose.
+// The math types in math.h use anonymous structs inside unions (v[axis] and
+// .x/.y access to the same memory). That is a Microsoft extension, on purpose.
 #pragma warning(disable : 4201)
 
 //
@@ -213,207 +213,7 @@ global_var const USize USize_Max = 0xFFFFFFFFFFFFFFFFu;
 #define ToTrillions(value) ((U64)(ToBillions(value) / 1000.0))
 
 
-//
-//
-// MATH
-//
-//
-
-typedef enum Axis2
-{
-    Axis2_X,
-    Axis2_Y,
-    Axis2_COUNT
-} Axis2;
-
-typedef union Vec2F32
-{
-    struct { F32 x, y; };
-    F32 v[Axis2_COUNT];
-} Vec2F32;
-
-typedef union Vec2S32
-{
-    struct { S32 x, y; };
-    S32 v[Axis2_COUNT];
-} Vec2S32;
-
-typedef struct Vec4F32
-{
-    F32 r, g, b, a;
-} Vec4F32;
-
-// p0 is always the minimum corner, p1 the maximum corner.
-typedef struct Rng2F32
-{
-    Vec2F32 p0, p1;
-} Rng2F32;
-
-function F32
-Min(F32 a, F32 b)
-{
-    return a < b ? a : b;
-}
-
-function F32
-Max(F32 a, F32 b)
-{
-    return a > b ? a : b;
-}
-
-function S32
-MinS32(S32 a, S32 b)
-{
-    return a < b ? a : b;
-}
-
-function S32
-MaxS32(S32 a, S32 b)
-{
-    return a > b ? a : b;
-}
-
-function F32
-Clamp(F32 lo, F32 v, F32 hi)
-{
-    if(v < lo) v = lo;
-    if(v > hi) v = hi;
-    return v;
-}
-
-function F32
-Abs(F32 v)
-{
-    return v < 0.0f ? -v : v;
-}
-
-function F32
-Floor(F32 v)
-{
-    return floorf(v);
-}
-
-function Vec2F32
-V2(F32 x, F32 y)
-{
-    Vec2F32 r;
-    r.x = x;
-    r.y = y;
-    return r;
-}
-
-function Vec2S32
-V2S32(S32 x, S32 y)
-{
-    Vec2S32 r;
-    r.x = x;
-    r.y = y;
-    return r;
-}
-
-function Vec2F32
-Vec2F32_Add(Vec2F32 a, Vec2F32 b)
-{
-    return V2(a.x + b.x, a.y + b.y);
-}
-
-function Vec2F32
-Vec2F32_Sub(Vec2F32 a, Vec2F32 b)
-{
-    return V2(a.x - b.x, a.y - b.y);
-}
-
-function Vec2F32
-Vec2F32_Scale(Vec2F32 a, F32 s)
-{
-    return V2(a.x * s, a.y * s);
-}
-
-function Vec4F32
-V4(F32 r, F32 g, F32 b, F32 a)
-{
-    Vec4F32 c;
-    c.r = r;
-    c.g = g;
-    c.b = b;
-    c.a = a;
-    return c;
-}
-
-function Vec4F32
-Vec4F32_Lerp(Vec4F32 a, Vec4F32 b, F32 t)
-{
-    t = Clamp(0.0f, t, 1.0f);
-    return V4(a.r + (b.r - a.r) * t,
-              a.g + (b.g - a.g) * t,
-              a.b + (b.b - a.b) * t,
-              a.a + (b.a - a.a) * t);
-}
-
-function Vec4F32
-Vec4F32_Scale(Vec4F32 a, F32 s)
-{
-    return V4(a.r * s, a.g * s, a.b * s, a.a);
-}
-
-function Rng2F32
-Rng2F32_Make(Vec2F32 p0, Vec2F32 p1)
-{
-    Rng2F32 r;
-    r.p0.x = Min(p0.x, p1.x);
-    r.p0.y = Min(p0.y, p1.y);
-    r.p1.x = Max(p0.x, p1.x);
-    r.p1.y = Max(p0.y, p1.y);
-    return r;
-}
-
-function Rng2F32
-Rng2F32_FromXYWH(F32 x, F32 y, F32 w, F32 h)
-{
-    return Rng2F32_Make(V2(x, y), V2(x + w, y + h));
-}
-
-function F32
-Rng2F32_Width(Rng2F32 r)
-{
-    return r.p1.x - r.p0.x;
-}
-
-function F32
-Rng2F32_Height(Rng2F32 r)
-{
-    return r.p1.y - r.p0.y;
-}
-
-function Vec2F32
-Rng2F32_Center(Rng2F32 r)
-{
-    return V2((r.p0.x + r.p1.x) * 0.5f, (r.p0.y + r.p1.y) * 0.5f);
-}
-
-function B8
-Rng2F32_Contains(Rng2F32 r, Vec2F32 p)
-{
-    return (p.x >= r.p0.x && p.x < r.p1.x &&
-            p.y >= r.p0.y && p.y < r.p1.y);
-}
-
-function B8
-Rng2F32_IsEmpty(Rng2F32 r)
-{
-    return (r.p1.x <= r.p0.x || r.p1.y <= r.p0.y);
-}
-
-function Rng2F32
-Rng2F32_Intersect(Rng2F32 a, Rng2F32 b)
-{
-    Rng2F32 r;
-    r.p0.x = Max(a.p0.x, b.p0.x);
-    r.p0.y = Max(a.p0.y, b.p0.y);
-    r.p1.x = Min(a.p1.x, b.p1.x);
-    r.p1.y = Min(a.p1.y, b.p1.y);
-    return r;
-}
+#include "math.h"
 
 
 //
@@ -491,70 +291,16 @@ Hash_Murmur3Fmix64(U64 x)
 #define Platform_MemAlloc(size) __Platform_MemAlloc((size), __FILE__, __FUNCTION__, __LINE__)
 #define Platform_MemFree(mem) __Platform_MemFree((mem), __FILE__, __FUNCTION__, __LINE__)
 
-function void *
-__Platform_MemAlloc(U64 size, char *file, char *func, int line)
-{
-    void *mem = VirtualAlloc(0, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
-    Assertion_MsgL(file, func, line, mem != null, "Memory allocation failed.");
-
-    return mem;
-}
-
-function void
-__Platform_MemFree(void *mem, char *file, char *func, int line)
-{
-    Assertion_MsgL(file, func, line, mem != null, "Use after free.");
-    VirtualFree(mem, 0, MEM_RELEASE);
-}
-
-function void
-Platform_MemZero(void *dst, USize size)
-{
-    ZeroMemory(dst, size);
-}
-
-function void
-Platform_MemCopy(void *dst, void *src, USize size)
-{
-    CopyMemory(dst, src, size);
-}
-
-function void
-Platform_MemCopyBack(void *dst, void *src, USize size)
-{
-    if(size == 0)
-    {
-        return;
-    }
-
-    U8 *dst_u8 = (U8 *)dst + size - 1;
-    U8 *src_u8 = (U8 *)src + size - 1;
-
-    while(size != 0)
-    {
-        *dst_u8-- = *src_u8--;
-        --size;
-    }
-}
-
-function void
-Platform_MemMove(void *dst, void *src, USize size)
-{
-    MoveMemory(dst, src, size);
-}
-
-function void
-Platform_MemSet(void *dst, int val, USize size)
-{
-    memset(dst, val, size);
-}
-
-function USize
-Platform_MemAlignForward(USize size, USize alignment)
-{
-    Assertion(alignment != 0 && (alignment & (alignment - 1)) == 0);
-    return (size + alignment - 1) & ~(alignment - 1);
-}
+// Low-level platform memory hooks: declared here because the containers in
+// this header use them inline; implemented in platform.h.
+function void *__Platform_MemAlloc(U64 size, char *file, char *func, int line);
+function void __Platform_MemFree(void *mem, char *file, char *func, int line);
+function void Platform_MemZero(void *dst, USize size);
+function void Platform_MemCopy(void *dst, void *src, USize size);
+function void Platform_MemCopyBack(void *dst, void *src, USize size);
+function void Platform_MemMove(void *dst, void *src, USize size);
+function void Platform_MemSet(void *dst, int val, USize size);
+function USize Platform_MemAlignForward(USize size, USize alignment);
 
 //
 //
@@ -2126,6 +1872,8 @@ typedef enum ErrorFacility
     ErrorFacility_Text,
     ErrorFacility_D3D11,
     ErrorFacility_UI,
+    ErrorFacility_Image,
+    ErrorFacility_App,
 } ErrorFacility;
 
 #define ErrorCode_Make(facility, index) ((((ErrorCode)(facility)) << 16) | (ErrorCode)(index))
@@ -2148,6 +1896,10 @@ global_var const ErrorCode ErrorCode_Text_InvalidUtf8 = ErrorCode_Make(ErrorFaci
 global_var const ErrorCode ErrorCode_Text_InvalidUtf16 = ErrorCode_Make(ErrorFacility_Text, 2);
 global_var const ErrorCode ErrorCode_Text_UnknownEncoding = ErrorCode_Make(ErrorFacility_Text, 3);
 global_var const ErrorCode ErrorCode_Text_AmbiguousEncoding = ErrorCode_Make(ErrorFacility_Text, 4);
+
+global_var const ErrorCode ErrorCode_Image_Decode = ErrorCode_Make(ErrorFacility_Image, 1);
+global_var const ErrorCode ErrorCode_Image_Encode = ErrorCode_Make(ErrorFacility_Image, 2);
+global_var const ErrorCode ErrorCode_Image_Invalid = ErrorCode_Make(ErrorFacility_Image, 3);
 
 global_var const ErrorCode ErrorCode_D3D11_CreateDevice = ErrorCode_Make(ErrorFacility_D3D11, 1);
 global_var const ErrorCode ErrorCode_D3D11_CreateSwapChain = ErrorCode_Make(ErrorFacility_D3D11, 2);
@@ -2177,7 +1929,8 @@ typedef struct ErrorStatus
     char message[1024];
 } ErrorStatus;
 
-// implemented by the platform layer (main.cpp)
+// Implemented by platform.h; declared here because ErrorStatus_Report and the
+// assertion helpers below call them.
 function void Platform_LogWrite(LogLevel level, String8 message);
 function void Platform_ErrorDialog(String8 title, String8 message);
 
@@ -2433,10 +2186,6 @@ Assertion_ShowDialogF(const char *file, const char *func, int line, const char *
 
 #endif
 
-// implemented by the platform layer (main.cpp)
-function String8 Platform_ClipboardGetText(Arena *arena, ErrorStatus *err);
-function B8 Platform_ClipboardSetText(Arena *arena, String8 text, ErrorStatus *err);
-
 //
 //
 // FILE HANDLING
@@ -2448,100 +2197,6 @@ typedef struct File
     USize size;
     U8 *content;
 } File;
-
-function B8
-Platform_FileLoad(Arena *arena, String8 filepath, File *file, ErrorStatus *err)
-{
-    if(!arena || !file)
-    {
-        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileLoad: invalid argument");
-        return false;
-    }
-
-    *file = {};
-
-    String16 wide_path = {};
-    if(!String16_FromUTF8(arena, filepath, &wide_path))
-    {
-        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8, "File path is not valid UTF-8");
-        return false;
-    }
-
-    U16 *wide_z = PushArray(arena, U16, wide_path.len + 1);
-    if(wide_path.len)
-    {
-        Platform_MemCopy(wide_z, wide_path.data, wide_path.len * sizeof(U16));
-    }
-    wide_z[wide_path.len] = 0;
-
-    HANDLE file_handle = CreateFileW(
-        (LPCWSTR)wide_z,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
-
-    if(file_handle == INVALID_HANDLE_VALUE)
-    {
-        U32 win_err = GetLastError();
-        ErrorCode code = (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
-                             ? ErrorCode_Platform_FileNotFound
-                             : ErrorCode_Platform_FileOpen;
-        ErrorStatus_SetWin32(err, code, win_err, "Could not open file '%.*s'",
-                            (int)filepath.len, (char *)filepath.data);
-        return false;
-    }
-
-    B8 ok = false;
-    LARGE_INTEGER file_size = {};
-    if(!GetFileSizeEx(file_handle, &file_size))
-    {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
-                            "Could not get size of '%.*s'",
-                            (int)filepath.len, (char *)filepath.data);
-        goto cleanup;
-    }
-
-    file->size = (USize)file_size.QuadPart;
-    file->content = (U8 *)Arena_PushZero(arena, file->size + 1, 0);
-
-    // ReadFile takes a DWORD and may return short reads: loop in chunks.
-    U64 at = 0;
-    while(at < file->size)
-    {
-        U64 remaining = file->size - at;
-        DWORD chunk = (DWORD)(remaining < 0x40000000 ? remaining : 0x40000000);
-        DWORD bytes_read = 0;
-
-        if(!ReadFile(file_handle, file->content + at, chunk, &bytes_read, NULL) || bytes_read == 0)
-        {
-            U32 win_err = GetLastError();
-            if(win_err == 0) win_err = ERROR_HANDLE_EOF;
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
-                                "Read failed for '%.*s' at byte %llu",
-                                (int)filepath.len, (char *)filepath.data,
-                                (unsigned long long)at);
-            // undo exactly what was pushed, not just what was read.
-            Arena_Pop(arena, file->size + 1, 0);
-            *file = {};
-            goto cleanup;
-        }
-
-        at += bytes_read;
-    }
-
-    // ensure null termination in case the buffer is printed as text
-    file->content[at] = '\0';
-    ok = true;
-
-cleanup:
-    CloseHandle(file_handle);
-    return ok;
-}
 
 function String8
 File_AsString8(File file)
@@ -2608,202 +2263,6 @@ String16_Validate(String16 str)
             return false;
         }
     }
-    return true;
-}
-
-function B8
-Platform_TextFileLoad(Arena *arena, String8 path, TextEncoding hint, TextFile *out, ErrorStatus *err)
-{
-    if(!arena || !out)
-    {
-        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_TextFileLoad: invalid argument");
-        return false;
-    }
-    *out = {};
-
-    File raw = {};
-    if(!Platform_FileLoad(arena, path, &raw, err))
-    {
-        return false;
-    }
-
-    String8 bytes = {raw.content, raw.size};
-    TextEncoding source = hint;
-    B8 had_bom = false;
-    USize bom_len = 0;
-    TextEncoding bom_encoding = TextEncoding_Auto;
-
-    if(bytes.len >= 3 && bytes.data[0] == 0xEF && bytes.data[1] == 0xBB && bytes.data[2] == 0xBF)
-    {
-        bom_encoding = TextEncoding_Utf8;
-        bom_len = 3;
-    }
-    else if(bytes.len >= 2 && bytes.data[0] == 0xFF && bytes.data[1] == 0xFE)
-    {
-        bom_encoding = TextEncoding_Utf16LE;
-        bom_len = 2;
-    }
-    else if(bytes.len >= 2 && bytes.data[0] == 0xFE && bytes.data[1] == 0xFF)
-    {
-        bom_encoding = TextEncoding_Utf16BE;
-        bom_len = 2;
-    }
-
-    if(bom_len > 0)
-    {
-        if(hint != TextEncoding_Auto && hint != bom_encoding)
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
-                            "File '%.*s' has a BOM that conflicts with the requested encoding",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-        source = bom_encoding;
-        had_bom = true;
-    }
-
-    if(source == TextEncoding_Auto)
-    {
-        String8 body = {bytes.data + bom_len, bytes.len - bom_len};
-        B8 detected_utf16 = false;
-
-        // NUL bytes are unusual in UTF-8 text and are a strong signal for
-        // ASCII-heavy UTF-16. Check that pattern before accepting UTF-8, which
-        // otherwise considers NUL a valid codepoint.
-        B8 has_nul = false;
-        for(USize i = 0; i < body.len; ++i)
-        {
-            if(body.data[i] == 0)
-            {
-                has_nul = true;
-                break;
-            }
-        }
-
-        if(has_nul && body.len >= 2 && (body.len % 2) == 0)
-        {
-            USize units = body.len / 2;
-            USize even_zero = 0;
-            USize odd_zero = 0;
-            for(USize i = 0; i < body.len; i += 2)
-            {
-                if(body.data[i] == 0) even_zero += 1;
-                if(body.data[i + 1] == 0) odd_zero += 1;
-            }
-
-            TextEncoding guess = TextEncoding_Auto;
-            if(odd_zero > units / 4 && even_zero < odd_zero)
-            {
-                guess = TextEncoding_Utf16LE;
-            }
-            else if(even_zero > units / 4 && odd_zero < even_zero)
-            {
-                guess = TextEncoding_Utf16BE;
-            }
-
-            if(guess != TextEncoding_Auto)
-            {
-                U16 *units_mem = PushArray(arena, U16, units);
-                for(USize i = 0; i < units; ++i)
-                {
-                    U8 a = body.data[i * 2];
-                    U8 b = body.data[i * 2 + 1];
-                    units_mem[i] = (guess == TextEncoding_Utf16LE)
-                                       ? (U16)((U16)a | ((U16)b << 8))
-                                       : (U16)(((U16)a << 8) | (U16)b);
-                }
-                String16 trial = {units_mem, units};
-                if(String16_Validate(trial))
-                {
-                    source = guess;
-                    detected_utf16 = true;
-                }
-            }
-        }
-
-        if(!detected_utf16)
-        {
-            USize bad_offset = 0;
-            if(String8_ValidateUTF8(body, &bad_offset))
-            {
-                source = TextEncoding_Utf8;
-            }
-            else
-            {
-                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
-                                "File '%.*s' is not valid UTF-8 (byte %llu)",
-                                (int)path.len, (char *)path.data,
-                                (unsigned long long)bad_offset);
-                return false;
-            }
-        }
-    }
-
-    if(source == TextEncoding_Utf8)
-    {
-        String8 body = {bytes.data + bom_len, bytes.len - bom_len};
-        USize bad_offset = 0;
-        if(!String8_ValidateUTF8(body, &bad_offset))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
-                            "File '%.*s' is not valid UTF-8 (byte %llu)",
-                            (int)path.len, (char *)path.data,
-                            (unsigned long long)bad_offset);
-            return false;
-        }
-        out->text = body;
-    }
-    else if(source == TextEncoding_Utf16LE || source == TextEncoding_Utf16BE)
-    {
-        USize body_len = bytes.len - bom_len;
-        if(body_len % 2 != 0)
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' has an odd byte count for UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-
-        USize units = body_len / 2;
-        U16 *units_mem = PushArray(arena, U16, units);
-        for(USize i = 0; i < units; ++i)
-        {
-            U8 a = bytes.data[bom_len + i * 2];
-            U8 b = bytes.data[bom_len + i * 2 + 1];
-            units_mem[i] = (source == TextEncoding_Utf16LE)
-                               ? (U16)((U16)a | ((U16)b << 8))
-                               : (U16)(((U16)a << 8) | (U16)b);
-        }
-
-        String16 s16 = {units_mem, units};
-        if(!String16_Validate(s16))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' contains invalid UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-
-        String8 utf8 = {};
-        if(!String8_FromUTF16(arena, s16, &utf8))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' could not be converted from UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-        out->text = utf8;
-    }
-    else
-    {
-        ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
-                        "File '%.*s' requested an unsupported text encoding",
-                        (int)path.len, (char *)path.data);
-        return false;
-    }
-
-    out->source = source;
-    out->had_bom = had_bom;
     return true;
 }
 

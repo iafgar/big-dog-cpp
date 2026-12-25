@@ -16,7 +16,9 @@ El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración
   Lo que el builder configura cada frame (flags, tamaños, colores, texto) se reconstruye;
   solo sobrevive el estado de interacción/scroll (ver §4).
 - **Un solo header** (`ui.h`), pensado para unity build. Depende de `base.h`, `font.h` y
-  `render2d.h`.
+  `render2d.h`. La API de builder está migrando a propiedades CSS-like
+  (`UI_SetNextWidth`, `UI_SetNextFlexDirection`, `UI_SetNextBorders`, ...); los nombres
+  viejos viven temporalmente en `ui_legacy.h` (ver §13).
 - **Interacción con geometría del frame anterior, dibujo con la actual.** Los hit-tests y
   la occlusión usan los rects calculados en el frame anterior; el layout nuevo se calcula
   al final del frame y `UI_Draw` pinta con esos rects frescos.
@@ -153,17 +155,20 @@ escala de texto, tamaño de fuente, flags extra, layout). Las macros con scope u
 `DeferLoop` para hacer push/pop automáticamente:
 
 ```c
-UI_Bg(color) UI_TextColor(vec4) UI_BorderColor(vec4)
+UI_Bg(color) UI_TextColor(vec4) UI_BorderColor(vec4) UI_CornerRadius(px)
 UI_Pad(p) UI_Padding(insets) UI_Gap(gap)
+UI_Border(width) UI_Borders(insets) UI_Width(size) UI_Height(size)
+UI_FlexDirectionStyle(direction) UI_JustifyStyle(justify)
 UI_AlignX(align) UI_AlignY(align)
 UI_Opacity(v) UI_TextScale(s) UI_TextSize(px)
 UI_TextVAlignStyle(v) UI_TextAlignStyle(a) UI_Flags(flags)
-UI_Parent(box) UI_ChildLayoutAxis(axis)
-UI_PrefWidth(size) UI_PrefHeight(size)
-UI_WidthFill UI_HeightFill
+UI_Parent(box)
 ```
 
-`UI_WidthFill` / `UI_HeightFill` son `UI_Pct(1.0f, 0.0f)`.
+Las macros viejas `UI_ChildLayoutAxis`, `UI_PrefWidth`, `UI_PrefHeight`,
+`UI_WidthFill` y `UI_HeightFill` quedaron en `ui_legacy.h`; usan
+`UI_SetNextWidth/Height` y `UI_SetNextFlexDirection` por debajo. `UI_JustifyStyle`
+solo implementa Start/Center/End por ahora (ver §13).
 
 ### Next-box overrides (`UI_SetNext*`)
 
@@ -171,13 +176,19 @@ Afectan solo al próximo box creado:
 
 | Función | Efecto |
 | --- | --- |
-| `UI_SetNextPrefSize(axis, size)` | Tamaño preferido por eje |
+| `UI_SetNextWidth(size)` / `UI_SetNextHeight(size)` | Tamaño preferido por eje (CSS `width`/`height`) |
 | `UI_SetNextFlags(flags)` | OR de flags extra |
-| `UI_SetNextLayoutKind(kind)` / `UI_SetNextChildLayoutAxis(axis)` | Column / Row / Overlay |
+| `UI_SetNextFlexDirection(dir)` | `UI_FlexDirection_Column` / `UI_FlexDirection_Row` |
+| `UI_SetNextOverlay()` | Modo overlay propio (apila todos los hijos) |
+| `UI_SetNextJustify(justify)` | `justify-content` del eje principal: `UI_Justify_Start/Center/End` |
+| `UI_SetNextAlignItems(align)` | `align-items` del eje cruzado |
+| `UI_SetNextAlignSelf(align)` | `align-self` del box dentro de su padre (`UI_Align_*`) |
 | `UI_SetNextPad(px)` / `UI_SetNextPadding(insets)` / `UI_SetNextGap(px)` | Layout interno |
-| `UI_SetNextAlign(axis, align)` / `UI_SetNextSelfAlign(axis, align)` | Alineación de hijos / propio |
+| `UI_SetNextBorder(width)` / `UI_SetNextBorders(insets)` | Anchos de borde por lado (color uniforme) |
 | `UI_SetNextBg(color)` / `UI_SetNextBackground(bg)` / `UI_SetNextImage(image)` | Fondo e imagen |
 | `UI_SetNextTextColor` / `UI_SetNextBorderColor` / `UI_SetNextOpacity` | Colores y opacidad |
+| `UI_SetNextCornerRadius(px)` | Radio de esquinas uniforme (0 = recto) |
+| `UI_SetNextShadow(offset_y, blur, alpha)` | Activa la sombra suave y fija offset, blur y alpha |
 | `UI_SetNextTextSize(px)` / `UI_SetNextTextScale(f)` / `UI_SetNextTextVAlign(v)` | Texto |
 | `UI_SetNextFixedPos(p)` | Posición fija (box flotante) |
 | `UI_SetNextAttach(attach)` / `UI_SetNextAttachViewport(self, parent, offset)` | Anclaje |
@@ -185,15 +196,25 @@ Afectan solo al próximo box creado:
 | `UI_SetNextViewSize(size)` | Extensión de scroll override (listas virtuales) |
 | `UI_SetNextCustomDraw(fn, user)` | Callback de dibujo propio |
 
+Los wrappers de compatibilidad (`UI_SetNextPrefSize`, `UI_SetNextLayoutKind`,
+`UI_SetNextChildLayoutAxis`, `UI_SetNextAlign`, `UI_SetNextSelfAlign`) viven en
+`ui_legacy.h` y mapean a estas propiedades.
+
 ### Flags importantes (`UI_BoxFlags`)
 
-- Pintado: `DrawBackground`, `DrawImage`, `DrawBorder`, `DrawText`, `DrawDropShadow`,
-  `DrawHotEffects`, `DrawActiveEffects`, `Clip`.
-- Interacción: `Clickable`, `Disabled`, `Focusable`, `CapturePointer`,
-  `PointerPassthrough`, `KeepOnScreen`, `ScrollX/Y`, `ScrollbarX/Y`.
-- Layout: `FloatingX/Y` (y `Floating`), `LayoutRow`, `AllowOverflowX/Y`, `SkipViewOffX/Y`.
-- Especiales: `Slider`, `CheckMark`, `TextInput`, `TextMultiline`, `TextCenter`,
-  `TextRight`, `DisableTrunc`, `DrawGrip`, `TableBody`.
+En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layout
+(prefijo `Internal`). Los nombres viejos de presentación (`DrawBackground`,
+`DrawBorder`, `DrawText`, `Clip`, `Scroll*`, `AllowOverflow*`, etc.) están en
+`ui_legacy.h` y se retiran a medida que migramos:
+
+- Comportamiento: `Clickable`, `Disabled`, `Focusable`, `CapturePointer`,
+  `PointerPassthrough`, `KeepOnScreen`, `FloatingX/Y` (y `Floating`),
+  `SkipViewOffX/Y`, `Slider`, `CheckMark`, `TextInput`, `TextMultiline`,
+  `DisableTrunc`, `DrawGrip`, `TableBody`.
+- Internos (no usar en código nuevo): `InternalDraw*`, `InternalClip`,
+  `InternalScroll*`, `InternalAllowOverflow*`, `InternalLayoutRow`,
+  `InternalTextCenter`, `InternalTextRight`, `InternalScrollbar*`,
+  `InternalScrollbarGutter`.
 
 ## 5. Tamaños y layout
 
@@ -217,11 +238,21 @@ Afectan solo al próximo box creado:
 
 ### Layout modes
 
-- `UI_Layout_Column` (eje Y) y `UI_Layout_Row` (eje X): apilan hijos en el eje principal y
-  los alinean en el cruzado con `child_align`.
-- `UI_Layout_Overlay`: todos los hijos se superponen; se alinean con `child_align` o
-  `self_align` por eje. `UI_Align_Stretch` llena el eje.
+- `UI_SetNextFlexDirection(UI_FlexDirection_Column)` (eje Y) y
+  `UI_SetNextFlexDirection(UI_FlexDirection_Row)` (eje X): apilan hijos en el eje
+  principal y los alinean en el cruzado con `align-items` (`child_align`).
+- `UI_SetNextJustify(UI_Justify_Start/Center/End)` controla `justify-content` en el eje
+  principal. `SpaceBetween`/`Around`/`Evenly` están pendientes (ver §13).
+- `UI_SetNextAlignItems(align)` y `UI_SetNextAlignSelf(align)` son los nombres CSS-like
+  para la alineación del eje cruzado; internamente usan `child_align`/`self_align`.
+- `UI_SetNextOverlay()` mantiene `UI_Layout_Overlay`: todos los hijos se superponen y se
+  alinean con `self_align` por eje. `UI_Align_Stretch` llena el eje.
 - `child_gap` separa hijos en el eje de layout (no en overlay).
+- **Modelo de caja:** `border_width` (por lado) y `padding` consumen espacio interior. El
+  rect del box sigue siendo el border-box exterior y el contenido/hijos empiezan después
+  de `border + padding` (`UI_ContentInset`/`UI_PadStart/End`).
+- **No hay `margin`** (ver §13); el espaciado externo se hace con `gap`, `padding` del
+  contenedor o `UI_SetNextFixedPos`/attach.
 - Boxes `Floating` quedan fuera del flujo: usan `fixed_position` relativa al padre, o
   `attach` para anclarse a un punto del padre o del viewport
   (`UI_Anchor_*` + `offset`). `KeepOnScreen` los clampa al viewport.
@@ -260,9 +291,12 @@ Afectan solo al próximo box creado:
 - `R_SetClip` fija el scissor; el fondo se modula por `hot_t`/`active_t` si están los
   flags de efectos, y todo por `opacity`.
 - Drop shadow (si está el flag) se pinta fuera del clip propio pero dentro del del padre.
-- Orden de pintado del box: background → imagen (`DrawImage`) → `custom_draw` →
-  scrollbar/slider/check → borde (4 rects de 1px) → grip → focus ring → texto →
-  hijos.
+- Orden de pintado del box: background → imagen (`InternalDrawImage`) → `custom_draw` →
+  scrollbar/slider/check → borde → grip → focus ring → texto → hijos.
+- Borde: `UI_SetNextBorders(insets)` dibuja tiras por lado con un color uniforme. Si los
+  cuatro anchos son iguales y `corner_radius > 0`, usa el contorno redondeado existente;
+  si los anchos son distintos, se dibuja recto por ahora (ver §13). El borde se dibuja
+  dentro del rect y consume espacio interior en el layout.
 - `custom_draw(dl, box, rect, clip, user)` permite dibujo arbitrario sin salir del
   sistema (lo usan canvas, color picker, scrollbars de canvas, etc.).
 - Texto: `UI_TextLabelDraw` o `UI_TextBoxDraw` si es `TextInput`; usa `box->font`
@@ -329,7 +363,10 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
 
 - `UI_BoxFlag_ScrollX/Y` + `AllowOverflow` + `Clip` hacen scrollable un box. El offset se
   guarda en `view_off` y se mueve hacia `view_off_target` con suavizado exponencial
-  (`f = 1 - exp(-18 * dt)`), clampeado a `[0, view_bounds - content_size]`.
+  (`f = 1 - exp(-18 * dt)`), clampeado a `[0, view_bounds - content_size]`. La rueda es
+  inmediata (actualiza `view_off` y `view_off_target` a la vez); el suavizado queda para
+  el salto de página al hacer clic en el track. `UI_Input.wheel` está en notches `F32`
+  (los touchpads mandan fracciones menores a `WHEEL_DELTA`).
 - La rueda va al scrollable **de más arriba** bajo el puntero que realmente pueda
   scrollear en algún eje y que no esté tapado por un `pointer_owner` pintado después y
   ajeno al box. Shift usa el eje X cuando hay ambos; un box solo-X usa la rueda siempre.
@@ -340,6 +377,12 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
   un box flotante `ScrollbarX/Y`, dibuja el thumb con `UI_ScrollbarThumbDraw` y maneja
   drag/click en track en `UI_ScrollbarHandleInput`. Los estilos globales son
   `g_ui_scrollbar_*` (thickness/min-thumb/margin en em, colores track/thumb/hot/active).
+- Para que la barra no tape el contenido, el scroll box lleva
+  `UI_BoxFlag_ScrollbarGutter`: al construirse (antes de sus hijos) reserva
+  `thickness + margin + gutter_gap` en `padding.r` (eje Y) o `padding.b` (eje X) si el
+  frame anterior desbordaba en ese eje (`g_ui_scrollbar_gutter_gap_em` separa la barra
+  del contenido). La barra queda dentro de ese gutter y los hijos deben usar `UI_Fill`
+  (no `UI_Pct`) para ajustarse al ancho/alto útil.
 - `UI_SetNextViewSize(size)` (o `box->view_size`) sobrescribe `view_bounds` para listas
   virtualizadas: permite calcular la extensión total sin construir todas las filas.
 - `UI_BoxFromKey(key)` devuelve el box cacheado con la geometría/scroll del frame
@@ -445,19 +488,20 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
 
 ```c
 UI_SetNextFixedPos(V2(20.0f, 20.0f));
-UI_SetNextPrefSize(Axis2_X, UI_EmSize(18.0f, 1.0f));
+UI_SetNextWidth(UI_EmSize(18.0f, 1.0f));
 UI_SetNextPad(UI_Em(0.8f));
+UI_SetNextBorder(1.0f);
 UI_SetNextGap(UI_Em(0.4f));
 UI_SetNextBg(V4(0.07f, 0.08f, 0.10f, 0.96f));
 
-UI_Box *panel = UI_BoxMake(UI_BoxFlag_Floating | UI_BoxFlag_DrawBackground |
-                           UI_BoxFlag_DrawBorder | UI_BoxFlag_Clip,
+// UI_BoxFlag_Clip sigue en ui_legacy.h hasta la API de overflow.
+UI_Box *panel = UI_BoxMake(UI_BoxFlag_Floating | UI_BoxFlag_Clip,
                            S("###panel"));
 UI_Parent(panel)
 {
     UI_Text(S("Título"));
 
-    UI_SetNextChildLayoutAxis(Axis2_X);
+    UI_SetNextFlexDirection(UI_FlexDirection_Row);
     UI_SetNextGap(UI_Em(0.5f));
     UI_Box *row = UI_BoxMake(0, S("###row"));
     UI_Parent(row)
@@ -471,11 +515,12 @@ UI_Parent(panel)
 ### Lista con scroll y virtualización básica
 
 ```c
-UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-UI_SetNextPrefSize(Axis2_Y, UI_Px(240.0f, 1.0f));
+UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
+UI_SetNextHeight(UI_Px(240.0f, 1.0f));
 UI_SetNextViewSize(V2(0.0f, (F32)row_count * row_height));
 UI_Box *list = UI_BoxMake(UI_BoxFlag_ScrollY | UI_BoxFlag_AllowOverflowY |
-                          UI_BoxFlag_Clip, S("###list"));
+                          UI_BoxFlag_Clip | UI_BoxFlag_ScrollbarGutter,
+                          S("###list")); // flags de scroll: ui_legacy.h por ahora
 UI_Parent(list)
 {
     // construir solo las filas visibles (UI_BoxFromKey(list_key) da el view_off
@@ -567,6 +612,100 @@ Secciones del archivo, en orden:
 25. Context menus.
 26. Table / data grid.
 27. Scoped style macros.
+
+---
+
+## 13. Refactor CSS-like: estado y pendientes
+
+La API de layout/estilo se está acercando a las opciones principales de CSS mediante
+propiedades nombradas y setters `UI_SetNext*`. Lo ya incorporado en `ui.h`:
+
+- `UI_SetNextWidth` / `UI_SetNextHeight` (reemplazan `UI_SetNextPrefSize`).
+- `UI_SetNextFlexDirection` (`Column`/`Row`) y `UI_SetNextOverlay()`.
+- `UI_SetNextJustify` con `UI_Justify_Start/Center/End`.
+- `UI_SetNextAlignItems` / `UI_SetNextAlignSelf`.
+- `UI_SetNextBorder(width)` / `UI_SetNextBorders(insets)`: ancho por lado con color
+  uniforme; el borde consume espacio interior como `padding`.
+- Macros con scope nuevas: `UI_Width`, `UI_Height`, `UI_Border`, `UI_Borders`,
+  `UI_FlexDirectionStyle`, `UI_JustifyStyle`.
+- Los nombres anteriores y los flags de presentación/scroll están en `ui_legacy.h`.
+
+### Margin: no se va a implementar
+
+**No hay soporte de `margin` y no está en el plan implementarlo.** El modelo de layout es
+flex-like sin márgenes externos: el espacio entre hermanos se maneja con `gap`, el aire
+alrededor del contenido con `padding` del contenedor, y el posicionamiento fuera de flujo
+con `Floating`/`FixedPos`/`attach`. Por lo tanto:
+
+- No existen `UI_SetNextMargin` ni `UI_Margin`.
+- `border_width` y `padding` sí participan del layout interior; no hay caja de margen
+  exterior ni colapso de márgenes.
+- Cualquier helper de la app que calculase espacio exterior a mano debe seguir usando
+  `gap`/padding/posiciones fijas.
+
+### Pendiente para iteraciones siguientes
+
+- **`justify-content`:** faltan `SpaceBetween`, `SpaceAround` y `SpaceEvenly`. Hoy solo
+  `Start`, `Center` y `End` (los que el motor ya resolvía como offset de grupo).
+- **Bordes:** falta color por lado, radio por esquina y bordes redondeados con anchos
+  distintos por lado (requiere extender `render2d.h`; mientras tanto esos casos se
+  dibujan rectos).
+- **`overflow`:** `Clip`, `ScrollX/Y`, `AllowOverflowX/Y` y `ScrollbarGutter` siguen como
+  flags heredados en `ui_legacy.h`; su reemplazo por una API de `overflow` queda para
+  después.
+- **Flex avanzado:** `flex-grow`/`flex-shrink`/`flex-basis` reales y `flex-wrap` no están
+  expuestos como propiedades CSS; hoy se sigue usando `UI_Fill`/`UI_Px`/etc. Tampoco hay
+  `row-gap`/`column-gap` separados: `UI_SetNextGap` usa un único valor en el eje de layout.
+- **Posicionamiento:** `Floating`/`FixedPos`/`attach` siguen siendo la API de posición;
+  no hay `position`/`inset` CSS completos.
+- **Migración:** la app y varios headers todavía usan `ui_legacy.h`; hay que migrarlos a
+  la API canónica y luego retirar los aliases viejos.
+- **Radios:** `corner_radius` sigue siendo un único radio uniforme.
+
+## 14. Módulos de UI sobre `ui.h`
+
+Headers incluidos desde `main.cpp` después de `ui.h` (todos agnósticos de la app):
+
+- `ui_legacy.h`: capa de compatibilidad con la API previa (`UI_SetNextPrefSize`,
+  `UI_SetNextLayoutKind`, `UI_SetNextAlign`, macros `UI_PrefWidth`/`UI_ChildLayoutAxis`,
+  flags `Draw*`/`Clip`/`Scroll*`). Se incluye después de `ui.h` mientras migramos la app
+  y los headers de widgets; el código nuevo no debería depender de él.
+
+Headers de widgets:
+
+- `ui_theme.h`: paleta oscura (`Theme_*`), radios (`Theme_Radius_Sm/Md/Lg`),
+  `Theme_Alpha`, botones y botones chicos (`Theme_Button*`, `Ui_SmallButton*`, variantes
+  `*Toggle`), `Ui_HeaderText`/`Ui_SectionLabel`, `Ui_HintText`, `Ui_WrappedText`,
+  `Ui_AlertBox`, `UI_ImagePanel`, `Ui_ImageThumb` (miniatura enmarcada con fallback),
+  `UI_KeyFromCString`.
+- `ui_form.h`: `UI_FieldOpt`, `UI_LabeledTextInput` (label con marcador de obligatorio,
+  borde de error y `UI_TextInput` asociado). El llamador posee el `UI_TextEdit`, la
+  validación y el sync con el modelo.
+- `ui_select.h`: `UI_SelectOption`, `UI_SelectOpt`, `UI_Select`/`UI_SelectResult`
+  (trigger full-width + popup de opciones con valor seleccionado y cierre de popup).
+- `ui_tabs.h`: `UI_TabStripOpt`, `UI_TabStripBegin`/`UI_TabStripEnd`,
+  `UI_TabStripScrollBegin`/`UI_TabStripScrollEnd`, `UI_TabItem`/`UI_TabItemResult`
+  (pestaña con label, estado activo, punto de estado y botón cerrar). La app provee
+  los datos y acciones; los controles extra van al final del strip.
+- `ui_view2d.h`: `UI_View2D` (cámara scale/offset + `ready`), fit con padding,
+  transformaciones pantalla↔local, zoom anclado, `UI_RectContain` y bandas/etiquetas de
+  overlay sobre imágenes (`UI_PushImageBand`, `UI_PushImageBandLabel`).
+- `ui_modal.h`: `UI_ModalOpt`, `UI_ModalBegin`/`UI_ModalEnd` (scrim + panel centrado
+  con ancho clamp), `UI_ConfirmDialog`, `UI_TextPromptDialog`, resultado
+  `UI_ModalResult`. El contenido de modales de dominio queda en la app.
+- `ui_image_crop.h`: `UI_ImageCropState` + `UI_ImageCropModal` (recorte rectangular de
+  una imagen con arrastre, clamp/redondeo, imagen completa, aceptar/cancelar). El
+  llamador posee bytes, textura de preview, validación y commit.
+- `ui_toast.h`: `UI_ToastKind`, `UI_ToastQueue`, push/prune con duración por tipo y
+  `UI_ToastQueue_Draw` (stack flotante abajo-centro, no captura puntero).
+- `ui_tree.h`: `UI_TreeRow`, `UI_TreeRowDraw`, `UI_TreeAddRow`, `UI_TreeChildrenBegin`
+  y `UI_TreeRename`/`UI_TreeRenameRow` para renombrado inline. El modelo, expansión,
+  selección y menús contextuales quedan en la app.
+
+`image.h` (junto a `base.h`) provee `Image_InfoFromMemory`, `Image_DecodeMemory`,
+`Image_CropRGBA` y `Image_EncodePNG` sobre `stb_image`/`stb_image_write`; requiere que el
+TU haya incluido stb antes. Las dimensiones de assets y el cálculo de UV de recortes y
+miniaturas siguen en la app; el marco/placeholder de miniatura vive en `Ui_ImageThumb`.
 
 Ver también: [`BASE.md`](BASE.md) (tipos, arenas, strings, errores) y
 [`RENDERER.md`](RENDERER.md) (`R_DrawList`, primitivas y fuentes).

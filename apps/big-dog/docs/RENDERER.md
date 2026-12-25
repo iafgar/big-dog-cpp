@@ -41,6 +41,11 @@ struct R_Vertex {
     F32 u, v;          // coordenadas de textura
     F32 r, g, b, a;    // color (interpolado por vértice)
     F32 tex_weight;    // 0 = color sólido (ignora textura), 1 = muestrea textura
+    F32 local_x, local_y; // posición del vértice relativa al centro de la forma (px)
+    F32 shape_hw, shape_hh; // medias extensiones de la forma (px)
+    F32 shape_radius;  // radio de esquina (px)
+    F32 shape_param;   // kind 1: grosor de borde; kind 2: distancia de blur
+    F32 shape_kind;    // 0 = plano, 1 = relleno/borde redondeado, 2 = sombra suave
 };
 ```
 
@@ -48,6 +53,10 @@ struct R_Vertex {
   depth deshabilitado y alpha blending).
 - `tex_weight` permite intercalar rects sólidos y texto/imágenes sin cambiar de textura:
   el pixel shader mezcla color sólido vs. muestra de textura según `tex_weight`.
+- Las primitivas planas dejan los campos de forma en cero (`shape_kind = 0`); el pixel
+  shader toma el camino simple sin SDF. Las formas redondeadas evalúan un SDF de rounded
+  box en píxeles, con cobertura antialias por `fwidth(d)`; las sombras usan el mismo SDF
+  con falloff `smoothstep`. Los datos de forma son `nointerpolation` en el VSOut.
 
 ### `R_Cmd`
 
@@ -106,7 +115,11 @@ alimenta el loop principal desde telemetry (**temporal**, ver nota arriba).
 | `R_PushQuadUV(dl, rect, uv, color, tex_weight)` | Quad como 2 triángulos (6 vértices); ignora rect vacío |
 | `R_PushRect(dl, rect, color)` | Rect sólido (`tex_weight 0`); early-out si `alpha <= 0` o rect vacío |
 | `R_PushRectGradient(dl, rect, tl, tr, bl, br)` | Quad con color por esquina (gradiente por interpolación de vértices) |
+| `R_PushRoundRect(dl, rect, radius, color)` | Rect redondeado antialiasado por SDF (`shape_kind = 1`, `shape_param = 0`); radio 0 delega a `R_PushRect` |
+| `R_PushRoundRectOutline(dl, rect, radius, thickness, color)` | Borde redondeado interior antialiasado (`shape_kind = 1`, `shape_param = thickness`); radio 0 cae a 4 rects |
+| `R_PushSoftShadow(dl, rect, radius, offset_y, blur, color)` | Sombra suave SDF (`shape_kind = 2`); el quad se expande `blur` px alrededor del rect desplazado |
 | `R_PushImage(dl, texture, rect, uv, tint)` | Textura con UV normalizado; cambia textura; early-out si textura null/alpha 0 |
+| `R_PushImageRounded(dl, texture, rect, uv, tint, radius)` | Quad texturizado con máscara SDF redondeada; radio 0 delega a `R_PushQuadUV` |
 | `R_NineSliceMake(l,t,r,b)` + `R_PushNineSlice(dl, texture, rect, uv, slice, tint)` | 9 quads: corners fijos, bordes estirados en un eje, centro en ambos. `slice` en **texels** de la fuente; los dst insets se claman a la mitad del rect |
 | `R_PushTri(dl, a, b, c, color)` | Triángulo sólido en píxeles |
 | `R_PushLine(dl, a, b, thickness, color)` | Segmento como quad con tapas cuadradas; extiende medio grosor en cada punta para solapar juntas |
@@ -167,7 +180,9 @@ Notas:
 
 ### `R_Texture` y ciclo de vida
 
-- `R_Texture { void *srv; void *sampler; U32 width, height; }`. Los crea/libera la app:
+- `R_Texture { void *srv; void *sampler; U32 width, height; }`. La app usa el borde
+  agnóstico `R_TextureFromPixels`, `R_TextureFromImageMemory` y `R_TextureRelease`
+  (declarados en `render2d.h`), implementados sobre el backend en `main.cpp`:
   - `D3D11_TextureFromPixels(pixels, width, height, nearest, &out, &err)`: crea textura
     RGBA8, SRV y sampler (point si `nearest`, linear si no; address CLAMP).
   - `D3D11_TextureLoadImage(path, nearest, &out, &err)`: carga imagen (PNG vía
@@ -179,6 +194,11 @@ Notas:
 - La fuente (`g_font_texture`) es un `R_Texture` especial armado en `main.cpp` a partir
   del atlas; el shader de textura/UI y el pipeline de display son separados (el display
   pasa el render target interno a la swap chain).
+- Con `APP_MSAA_4` activo (default `1`, se puede compilar con `/DAPP_MSAA_4=0`), el
+  render target interno usa **MSAA x4** en color y depth. Al terminar el frame se hace
+  `ResolveSubresource` a una textura RGBA8 no-MSAA con SRV, que es la que se usa para el
+  blit al display y para `D3D11_SaveScreenshot`. Si el dispositivo no soporta 4x, o el
+  macro está en 0, se usa 1x; una falla de creación de MSAA loguea warning y cae a 1x.
 
 ### `D3D11_DrawDrawList(R_DrawList *dl)`
 
@@ -190,7 +210,8 @@ Contrato de consumo (lo que cualquier backend debe replicar):
    distingue **device lost** (`DXGI_ERROR_DEVICE_REMOVED/RESET` →
    `ErrorCode_D3D11_DeviceLost` + `g_app.device_lost = true`) de error normal
    (`ErrorCode_D3D11_Map`); se reporta con `ErrorStatus_Report` y contexto.
-3. Fija input layout (`x,y,z,u,v,r,g,b,a,tex_weight`), vertex buffer, topología
+3. Fija input layout (`x,y,z,u,v,r,g,b,a,tex_weight,local_x,local_y,shape_hw,shape_hh,
+   shape_radius,shape_param,shape_kind`), vertex buffer, topología
    `TRIANGLELIST`, VS/PS de textura, blend alpha, depth-stencil deshabilitado, rasterizer
    con scissor habilitado.
 4. Por cada `R_Cmd`: salta comandos con `vertex_count == 0`; si `cmd->texture` es null o
@@ -207,9 +228,10 @@ Contrato de consumo (lo que cualquier backend debe replicar):
 ## 7. Relación con la UI
 
 - `UI_Draw(&dl)` recorre `root`, `popup_root`, `tooltip_root` y, por cada box, llama a
-  `R_SetClip` (clip acumulado de los `UI_BoxFlag_Clip`), `R_PushRect` (fondo/bordes/
-  efectos), `R_PushImage`/`R_PushNineSlice` (imágenes/fondos), `custom_draw` (recibe el
-  `R_DrawList`) y las funciones de texto de §5.
+  `R_SetClip` (clip acumulado de los `UI_BoxFlag_Clip`), `R_PushRect`/`R_PushRoundRect`/
+  `R_PushRoundRectOutline`/`R_PushSoftShadow` (fondos, bordes, sombra y efectos según
+  `corner_radius`), `R_PushImage`/`R_PushImageRounded`/`R_PushNineSlice` (imágenes/fondos),
+  `custom_draw` (recibe el `R_DrawList`) y las funciones de texto de §5.
 - El mismo draw list lleva el contenido del juego (polígonos, líneas, canvas) y la UI; el
   orden de emisión define la superposición.
 - El renderer no conoce boxes, keys ni layout: solo píxeles, scissor, textura y color.
