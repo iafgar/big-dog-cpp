@@ -348,6 +348,7 @@ typedef enum PlatformFileDialogKind
 {
     PlatformFileDialog_Projects, // *.cbor;*.json
     PlatformFileDialog_Images,   // *.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga
+    PlatformFileDialog_Audio,    // *.mp3;*.wav
 } PlatformFileDialogKind;
 
 typedef struct PlatformPathList
@@ -749,12 +750,17 @@ Platform_DialogOpenFile(Arena *arena, PlatformFileDialogKind kind, B8 multi, Pla
 
     static const WCHAR filter_projects[] = L"Proyectos (*.cbor; *.json)\0*.cbor;*.json\0Todos (*.*)\0*.*\0";
     static const WCHAR filter_images[] = L"Im\u00e1genes (*.png; *.jpg; *.jpeg; *.bmp; *.gif; *.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga\0Todos (*.*)\0*.*\0";
+    static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
+
+    const WCHAR *filter = filter_projects;
+    if(kind == PlatformFileDialog_Images) filter = filter_images;
+    else if(kind == PlatformFileDialog_Audio) filter = filter_audio;
 
     WCHAR file_buf[32768] = {};
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_platform.hwnd;
-    ofn.lpstrFilter = (kind == PlatformFileDialog_Images) ? filter_images : filter_projects;
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
@@ -838,6 +844,12 @@ Platform_DialogSaveFile(Arena *arena, String8 default_name, PlatformFileDialogKi
 
     static const WCHAR filter_projects[] = L"Proyectos (*.cbor)\0*.cbor\0Todos (*.*)\0*.*\0";
     static const WCHAR filter_images[] = L"Im\u00e1genes PNG (*.png)\0*.png\0Todos (*.*)\0*.*\0";
+    static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
+
+    const WCHAR *filter = filter_projects;
+    const WCHAR *def_ext = L"cbor";
+    if(kind == PlatformFileDialog_Images) { filter = filter_images; def_ext = L"png"; }
+    else if(kind == PlatformFileDialog_Audio) { filter = filter_audio; def_ext = L"mp3"; }
 
     WCHAR file_buf[32768] = {};
     if(default_name.len > 0 && default_name.data)
@@ -857,10 +869,10 @@ Platform_DialogSaveFile(Arena *arena, String8 default_name, PlatformFileDialogKi
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_platform.hwnd;
-    ofn.lpstrFilter = (kind == PlatformFileDialog_Images) ? filter_images : filter_projects;
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
-    ofn.lpstrDefExt = (kind == PlatformFileDialog_Images) ? L"png" : L"cbor";
+    ofn.lpstrDefExt = def_ext;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     PlatformDialogDpiScope dpi_scope = Platform_DialogDpiAwarenessBegin();

@@ -93,7 +93,7 @@ App_ProcessInput(const HostInput *input)
 function void
 App_Update(const HostFrame *frame)
 {
-    (void)frame;
+    DemoAudioViz_Update(frame->dt);
     DemoUI_Build();
 }
 
@@ -115,7 +115,16 @@ function U32
 App_NextWakeMs(U64 now_ms)
 {
     (void)now_ms;
-    return UI_NextWakeMs();
+    U32 wake_ms = UI_NextWakeMs();
+    if(DemoAudioViz_IsPlaying())
+    {
+        const U32 viz_frame_ms = 16;
+        if(wake_ms == HOST_WAKE_NEVER_MS || wake_ms > viz_frame_ms)
+        {
+            wake_ms = viz_frame_ms;
+        }
+    }
+    return wake_ms;
 }
 
 function void

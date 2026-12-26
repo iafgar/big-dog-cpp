@@ -3,6 +3,8 @@
 // Demo UI del framework. Se incluye desde main.cpp dentro del único TU, después
 // de los helpers de texturas e iconos que usa.
 
+#include "demo_audio_viz.h"
+
 //
 // PANEL TEMPORAL DE WIDGETS (movido desde main.cpp)
 //
@@ -140,6 +142,7 @@ global_var B8 g_demo_close_hint;
 
 global_var AudioClip g_demo_audio_tone;
 global_var AudioHandle g_demo_audio_loop = AUDIO_HANDLE_INVALID;
+global_var U32 g_demo_main_tab = 0; // 0 = polígonos, 1 = visualizador de audio
 
 function F32
 DemoUI_Cross(Vec2F32 a, Vec2F32 b, Vec2F32 c)
@@ -471,6 +474,7 @@ function void
 DemoUI_Init(Arena *arena)
 {
     DemoUI_InitAudio(arena);
+    DemoAudioViz_Init();
 
     char image_path[MAX_PATH];
     Platform_Path(image_path, sizeof(image_path), "..\\assets\\images\\mc.jpg");
@@ -505,6 +509,7 @@ DemoUI_Init(Arena *arena)
 function void
 DemoUI_Shutdown(void)
 {
+    DemoAudioViz_Shutdown();
     D3D11_TextureRelease(&g_demo_image);
 }
 
@@ -608,9 +613,11 @@ DemoUI_Build(void)
         {
             UI_TextSize(22.0f)
             {
-                UI_Text(S("Polígonos 2D"));
+                UI_Text(g_demo_main_tab == 0 ? S("Polígonos 2D") : S("Audio"));
             }
 
+            if(g_demo_main_tab == 0)
+            {
             UI_ColorPicker(UI_KeyFromString(sidebar->key, S("###color_picker")),
                            &g_demo_color_state, &g_demo_color, true);
 
@@ -707,8 +714,60 @@ DemoUI_Build(void)
             {
                 UI_Text(String8_Format(g_ui.frame_arena, "polígonos: %u", g_demo_poly_count));
             }
+            }
+            else
+            {
+                DemoAudioViz_BuildSidebar();
+            }
         }
 
+        //- columna derecha: pestañas (polígonos / visualizador de audio) + contenido
+        UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
+        UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
+        UI_SetNextPad(0.0f);
+        UI_SetNextGap(0.0f);
+        UI_SetNextLayoutKind(UI_Layout_Column);
+        UI_Box *right = UI_BoxMake(0, S("###demo_right"));
+        UI_Parent(right)
+        {
+            UI_TabStripOpt strip_opt = UI_TabStripOptDefault();
+            UI_Box *strip = UI_TabStripBegin(UI_KeyFromString(right->key, S("###demo_main_tabs")), strip_opt);
+
+            UI_TabItemOpt poly_opt = {};
+            poly_opt.label = S("Polígonos");
+            poly_opt.active = (g_demo_main_tab == 0);
+            UI_TabItemResult poly_tab = UI_TabItem(
+                UI_KeyFromString(strip->key, S("###tab_polygons")), poly_opt);
+            if(UI_SigClicked(poly_tab.sig))
+            {
+                g_demo_main_tab = 0;
+            }
+
+            UI_TabItemOpt audio_opt = {};
+            audio_opt.label = S("Visualizador MP3");
+            audio_opt.active = (g_demo_main_tab == 1);
+            UI_TabItemResult audio_tab = UI_TabItem(
+                UI_KeyFromString(strip->key, S("###tab_audio")), audio_opt);
+            if(UI_SigClicked(audio_tab.sig))
+            {
+                g_demo_main_tab = 1;
+            }
+            UI_TabStripEnd();
+
+            UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_Fill(1.0f, 1.0f));
+            UI_SetNextPad(0.0f);
+            UI_SetNextGap(0.0f);
+            UI_SetNextLayoutKind(UI_Layout_Column);
+            UI_Box *content = UI_BoxMake(0, S("###demo_tab_content"));
+            UI_Parent(content)
+            {
+            if(g_demo_main_tab == 1)
+            {
+                DemoAudioViz_BuildMain();
+            }
+            else
+            {
         //- área principal: canvas con la imagen como fondo en espacio del mundo
         UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
         UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
@@ -833,12 +892,18 @@ DemoUI_Build(void)
                 }
             }
         }
+            }
+            }
+        }
     }
 
-    DemoUI_BuildTypePanel();
-
-    if(g_demo_show_legacy)
+    if(g_demo_main_tab == 0)
     {
-        DemoUI_BuildLegacyPanel();
+        DemoUI_BuildTypePanel();
+
+        if(g_demo_show_legacy)
+        {
+            DemoUI_BuildLegacyPanel();
+        }
     }
 }

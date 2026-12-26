@@ -7,6 +7,15 @@
 #include "base.h"
 #include "platform.h"
 
+#ifndef DR_MP3_NO_STDIO
+#define DR_MP3_NO_STDIO
+#endif
+#ifndef DR_MP3_IMPLEMENTATION
+#define DR_MP3_IMPLEMENTATION
+#endif
+#include "deps/dr_mp3/dr_mp3.h"
+#undef DR_MP3_IMPLEMENTATION
+
 #define AUDIO_CLIP_MAX_CHANNELS 2
 
 #define AUDIO_HANDLE_INVALID 0u
@@ -234,6 +243,90 @@ Audio_WavDecode(Arena *arena, const void *bytes, USize size, AudioClip *out, Err
 }
 
 function B8
+Audio_Mp3Decode(Arena *arena, const void *bytes, USize size, AudioClip *out, ErrorStatus *err)
+{
+    if(out) *out = {};
+    if(!arena || !out || !bytes || size < 4)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Audio_Mp3Decode: invalid argument or truncated data");
+        return false;
+    }
+
+    drmp3 mp3 = {};
+    if(!drmp3_init_memory(&mp3, bytes, (size_t)size, null))
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode, "MP3 data is malformed or has no decodable frames");
+        return false;
+    }
+
+    B8 ok = false;
+    if(mp3.channels == 0 || mp3.channels > AUDIO_CLIP_MAX_CHANNELS)
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_UnsupportedFormat,
+                        "Unsupported MP3 channel count %u; only mono and stereo are supported",
+                        (unsigned)mp3.channels);
+        goto cleanup;
+    }
+    if(mp3.sampleRate == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode, "MP3 sample rate is zero");
+        goto cleanup;
+    }
+
+    drmp3_uint64 frame_count_64 = drmp3_get_pcm_frame_count(&mp3);
+    if(frame_count_64 == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode, "MP3 stream has no PCM frames");
+        goto cleanup;
+    }
+    if(frame_count_64 > U32_Max)
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode,
+                        "MP3 frame count %llu is out of range", (unsigned long long)frame_count_64);
+        goto cleanup;
+    }
+
+    U32 channels = (U32)mp3.channels;
+    U64 sample_count_64 = frame_count_64 * (U64)channels;
+    if(sample_count_64 > (U64)USize_Max / sizeof(S16))
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode, "MP3 sample data is too large");
+        goto cleanup;
+    }
+
+    S16 *samples = PushArray(arena, S16, (USize)sample_count_64);
+    U64 frames_read = 0;
+    while(frames_read < frame_count_64)
+    {
+        drmp3_uint64 remaining = frame_count_64 - frames_read;
+        drmp3_uint64 got = drmp3_read_pcm_frames_s16(
+            &mp3, remaining, samples + (USize)(frames_read * channels));
+        if(got == 0)
+        {
+            break;
+        }
+        frames_read += got;
+    }
+
+    if(frames_read == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_Audio_Decode, "MP3 stream produced no PCM frames");
+        goto cleanup;
+    }
+
+    out->samples = samples;
+    out->frame_count = (U32)frames_read;
+    out->sample_rate = (U32)mp3.sampleRate;
+    out->channels = channels;
+    ok = true;
+
+cleanup:
+    drmp3_uninit(&mp3);
+    if(!ok) *out = {};
+    return ok;
+}
+
+function B8
 Audio_LoadClip(Arena *arena, String8 path, AudioClip *out, ErrorStatus *err)
 {
     if(out) *out = {};
@@ -256,9 +349,16 @@ Audio_LoadClip(Arena *arena, String8 path, AudioClip *out, ErrorStatus *err)
                  data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
                  data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E';
     B8 is_ogg = file.size >= 4 && data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S';
+    B8 has_id3 = file.size >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3';
+    B8 has_mpeg_sync = file.size >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0;
+    B8 is_mp3 = has_id3 || has_mpeg_sync;
     if(is_riff)
     {
         ok = Audio_WavDecode(arena, data, file.size, out, err);
+    }
+    else if(is_mp3)
+    {
+        ok = Audio_Mp3Decode(arena, data, file.size, out, err);
     }
     else if(is_ogg)
     {
@@ -293,3 +393,6 @@ function void Audio_SetVolumeDb(AudioHandle handle, F32 volume_db);
 function void Audio_SetPitchSemitones(AudioHandle handle, F32 semitones);
 function void Audio_SetMasterVolumeDb(F32 volume_db);
 function B8 Audio_IsPlaying(AudioHandle handle);
+// Presentation-only query: source sample frames played since the voice started
+// (approximate; for syncing visualizers, not simulation logic).
+function U64 Audio_GetPlaybackFrames(AudioHandle handle);

@@ -408,6 +408,46 @@ TestLoadClip(Arena *arena)
 }
 
 function void
+TestMp3Errors(Arena *arena)
+{
+    AudioClip clip = {};
+    ErrorStatus err = {};
+
+    // Too small for a header.
+    U8 tiny[3] = { 'I', 'D', '3' };
+    err = {};
+    Check(!Audio_Mp3Decode(arena, tiny, sizeof(tiny), &clip, &err));
+    Check(ErrorStatus_IsNone(&err) == false);
+
+    // ID3 magic followed by garbage must fail as a decode error, not crash.
+    U8 id3_junk[256] = {};
+    id3_junk[0] = 'I'; id3_junk[1] = 'D'; id3_junk[2] = '3';
+    id3_junk[3] = 4; id3_junk[4] = 0; id3_junk[5] = 0;
+    id3_junk[6] = 0; id3_junk[7] = 0; id3_junk[8] = 0x20;
+    Platform_MemSet(id3_junk + 10, 0x5A, sizeof(id3_junk) - 10);
+    err = {};
+    Check(!Audio_Mp3Decode(arena, id3_junk, sizeof(id3_junk), &clip, &err));
+    Check(err.code == ErrorCode_Audio_Decode);
+    Check(clip.samples == null);
+
+    // MPEG sync magic with garbage payload also fails cleanly.
+    U8 sync_junk[128] = {};
+    sync_junk[0] = 0xFF; sync_junk[1] = 0xFB; sync_junk[2] = 0x90; sync_junk[3] = 0x00;
+    err = {};
+    Check(!Audio_Mp3Decode(arena, sync_junk, sizeof(sync_junk), &clip, &err));
+    Check(err.code == ErrorCode_Audio_Decode || err.code == ErrorCode_Audio_UnsupportedFormat);
+    Check(clip.samples == null);
+
+    // Audio_LoadClip dispatches MP3 magic to the MP3 decoder.
+    err = {};
+    Check(Platform_FileWriteAtomic(S("audio_test_tmp.mp3"), id3_junk, sizeof(id3_junk), &err));
+    err = {};
+    Check(!Audio_LoadClip(arena, S("audio_test_tmp.mp3"), &clip, &err));
+    Check(err.code == ErrorCode_Audio_Decode);
+    remove("audio_test_tmp.mp3");
+}
+
+function void
 TestAssetFiles(Arena *arena)
 {
     static const char *files[] =
@@ -415,6 +455,7 @@ TestAssetFiles(Arena *arena)
         "assets/audio/kenney_ui_click1.wav",
         "assets/audio/kenney_interface_confirmation_001.wav",
         "assets/audio/bb_nice_arp_loop.wav",
+        "assets/audio/bb_moist_alleyway_dampstep.mp3",
     };
     for(U32 i = 0; i < ArrayCount(files); i += 1)
     {
@@ -442,6 +483,7 @@ int main(void)
     TestWavChunksAndExtensible(&arena);
     TestWavErrors(&arena);
     TestLoadClip(&arena);
+    TestMp3Errors(&arena);
     TestAssetFiles(&arena);
 
     Arena_Release(&arena);

@@ -474,3 +474,17 @@ Audio_IsPlaying(AudioHandle handle)
     voice->source->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
     return state.BuffersQueued > 0;
 }
+
+function U64
+Audio_GetPlaybackFrames(AudioHandle handle)
+{
+    AudioVoice *voice = Audio_VoiceFromHandle(handle);
+    if(!voice)
+    {
+        return 0;
+    }
+
+    XAUDIO2_VOICE_STATE state = {};
+    voice->source->GetState(&state, 0);
+    return (U64)state.SamplesPlayed;
+}

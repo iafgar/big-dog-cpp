@@ -45,10 +45,11 @@ Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
 
 ## 4. Audio
 
-No usa dependencias vendorizadas para reproducir: `audio.h` implementa el decode
-WAV en memoria y `audio_xaudio2.h` reproduce con XAudio2 (`xaudio2.lib` y
-`ole32.lib` declaradas en el header). OGG Vorbis (fase 2) agregará
-`deps/stb/stb_vorbis.c`. Detalle en `AUDIO.md`.
+`audio.h` implementa el decode WAV en memoria e incluye `deps/dr_mp3/dr_mp3.h`
+(single-header, `DR_MP3_IMPLEMENTATION` + `DR_MP3_NO_STDIO`) para MP3;
+`audio_xaudio2.h` reproduce con XAudio2 (`xaudio2.lib` y `ole32.lib` declaradas en
+el header). OGG Vorbis (fase 2) agregará `deps/stb/stb_vorbis.c`. Detalle en
+`AUDIO.md`.
 
 Pasos para integrar un backend/módulo nuevo:
 
