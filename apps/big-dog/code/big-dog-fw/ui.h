@@ -796,6 +796,7 @@ typedef struct UI_State
     UI_Key next_hot_key;
     UI_Key active_key;
     UI_Key focus_key;
+    B8 focus_visible; // draw focus ring only for keyboard/accessibility focus
     Vec2F32 drag_start;
     UI_Box *pointer_owner; // topmost painted box under the pointer (last frame)
     B32 pointer_captured;  // cached UI_PointerCaptured() result for the frame
@@ -851,6 +852,20 @@ global_var UI_State g_ui;
 global_var Arena g_ui_arena;
 global_var Arena g_ui_frame_arena;
 global_var U64 g_ui_generation = 0;
+
+function void
+UI_FocusSet(UI_Key key, B8 visible)
+{
+    g_ui.focus_key = key;
+    g_ui.focus_visible = (B8)(visible && key.v != 0);
+}
+
+function void
+UI_FocusClear(void)
+{
+    g_ui.focus_key = UI_KeyZero();
+    g_ui.focus_visible = false;
+}
 
 function Font *
 UI_FontAtSize(Font_Atlas *atlas, U32 size)
@@ -1899,7 +1914,7 @@ UI_SignalFromBox(UI_Box *box)
 
         if(box->flags & UI_BoxFlag_Focusable)
         {
-            ui->focus_key = box->key;
+            UI_FocusSet(box->key, false);
         }
     }
 
@@ -2916,7 +2931,7 @@ UI_FocusUpdate(void)
 
     if(focusable_count == 0)
     {
-        ui->focus_key = UI_KeyZero();
+        UI_FocusClear();
         return;
     }
 
@@ -2938,7 +2953,7 @@ UI_FocusUpdate(void)
         if(box->flags & UI_BoxFlag_Disabled) continue;
         if(seen == next_index)
         {
-            ui->focus_key = box->key;
+            UI_FocusSet(box->key, true);
             break;
         }
         seen += 1;
@@ -3094,7 +3109,7 @@ UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Inp
 
     if(input.focus_lost)
     {
-        ui->focus_key = UI_KeyZero();
+        UI_FocusClear();
         ui->active_key = UI_KeyZero();
     }
 
@@ -3632,32 +3647,6 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
         }
     }
 
-    //- focus ring (keyboard focus)
-    if((box->flags & UI_BoxFlag_Focusable) && UI_KeyMatch(box->key, g_ui.focus_key))
-    {
-        Vec4F32 focus_color = UI_ColorOpacity(g_ui_accent, box->opacity);
-        Rng2F32 inner = Rng2F32_Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
-                                    V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
-
-        if(!Rng2F32_IsEmpty(inner))
-        {
-            if(box->corner_radius > 0.0f)
-            {
-                R_PushRoundRectOutline(dl, inner, Max(0.0f, box->corner_radius - 1.0f), 1.0f,
-                                       focus_color);
-            }
-            else
-            {
-                F32 iw = Rng2F32_Width(inner);
-                F32 ih = Rng2F32_Height(inner);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, iw, 1.0f), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p1.y - 1.0f, iw, 1.0f), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, 1.0f, ih), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p1.x - 1.0f, inner.p0.y, 1.0f, ih), focus_color);
-            }
-        }
-    }
-
     //- text
     if(box->flags & UI_BoxFlag_InternalDrawText)
     {
@@ -3675,6 +3664,31 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     for(UI_Box *child = box->first; child; child = child->next)
     {
         UI_DrawBox(dl, child, child_clip);
+    }
+
+    //- focus ring (keyboard/accessibility focus only; drawn last on the box's
+    //  own bounds so it matches the box size and is not hidden by children)
+    B8 draw_focus_ring = (box->flags & UI_BoxFlag_Focusable) &&
+                         UI_KeyMatch(box->key, g_ui.focus_key) &&
+                         g_ui.focus_visible;
+    if(draw_focus_ring)
+    {
+        R_SetClip(dl, child_clip);
+        Vec4F32 focus_color = UI_ColorOpacity(g_ui_accent, box->opacity);
+
+        if(box->corner_radius > 0.0f)
+        {
+            R_PushRoundRectOutline(dl, rect, box->corner_radius, 1.0f, focus_color);
+        }
+        else
+        {
+            F32 w = Rng2F32_Width(rect);
+            F32 h = Rng2F32_Height(rect);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, w, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p1.y - 1.0f, w, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, 1.0f, h), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p1.x - 1.0f, rect.p0.y, 1.0f, h), focus_color);
+        }
     }
 }
 
@@ -4441,7 +4455,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                 String8Buffer_Copy(&edit->text, &edit->original);
                 edit->cursor = edit->mark = edit->text.len;
                 UI_TextUpdatePreferredColumn(edit);
-                ui->focus_key = UI_KeyZero();
+                UI_FocusClear();
                 if(restored) changed = true;
             } break;
 
@@ -4508,7 +4522,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     //- mouse: click positions the caret, drag selects, double click a word
     if(UI_SigPressed(sig))
     {
-        ui->focus_key = box->key;
+        UI_FocusSet(box->key, false);
         focused = true;
         String8Buffer_Copy(&edit->original, &edit->text);
 
@@ -5145,7 +5159,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
 
                 if(enter_pressed)
                 {
-                    g_ui.focus_key = UI_KeyZero();
+                    UI_FocusClear();
                 }
                 now_focused = false;
             }
@@ -5765,25 +5779,16 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
                 UI_Signal minus_sig = UI_Button(S("-"));
                 UI_Signal plus_sig = UI_Button(S("+"));
 
-                B8 zoomed = false;
                 Vec2F32 view_center = Rng2F32_Center(viewport->rect);
                 if(UI_SigClicked(minus_sig))
                 {
                     UI_CanvasZoomAt(state, viewport->rect, view_center,
                                     1.0f / UI_CANVAS_ZOOM_STEP);
-                    zoomed = true;
                 }
                 if(UI_SigClicked(plus_sig))
                 {
                     UI_CanvasZoomAt(state, viewport->rect, view_center,
                                     UI_CANVAS_ZOOM_STEP);
-                    zoomed = true;
-                }
-
-                // zoom buttons must not steal keyboard focus from the canvas
-                if(zoomed)
-                {
-                    g_ui.focus_key = viewport->key;
                 }
 
                 UI_SetNextWidth(UI_EmSize(4.0f, 0.0f));

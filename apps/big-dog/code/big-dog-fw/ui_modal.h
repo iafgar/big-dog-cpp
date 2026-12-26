@@ -155,7 +155,7 @@ UI_TextPromptDialog(UI_Key key, String8 title, String8 label, UI_TextEdit *edit,
                                          UI_Fill(1.0f, 0.0f), UI_Px(34.0f, 0.0f));
             if(focus_pending && *focus_pending && sig.box)
             {
-                g_ui.focus_key = sig.box->key;
+                UI_FocusSet(sig.box->key, false);
                 *focus_pending = false;
             }
         }

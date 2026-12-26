@@ -292,7 +292,11 @@ En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layo
   flags de efectos, y todo por `opacity`.
 - Drop shadow (si está el flag) se pinta fuera del clip propio pero dentro del del padre.
 - Orden de pintado del box: background → imagen (`InternalDrawImage`) → `custom_draw` →
-  scrollbar/slider/check → borde → grip → focus ring → texto → hijos.
+  scrollbar/slider/check → borde → grip → texto → hijos → focus ring.
+- Focus ring: solo se dibuja para foco de teclado/accesibilidad (`focus_key` +
+  `focus_visible`). Se pinta al final, después de los hijos, sobre el `rect` exterior del
+  box (mismo radio y grosor), para que coincida con su tamaño y no quede tapado ni
+  atravesando el contenido. Un click de mouse enfoca el box pero no activa el anillo.
 - Borde: `UI_SetNextBorders(insets)` dibuja tiras por lado con un color uniforme. Si los
   cuatro anchos son iguales y `corner_radius > 0`, usa el contorno redondeado existente;
   si los anchos son distintos, se dibuja recto por ahora (ver §13). El borde se dibuja
@@ -315,7 +319,8 @@ Las capas se pintan completas en orden: `root`, `popup_root`, `tooltip_root`.
 - Eventos de teclado/texto: `events` / `event_count` (`UI_Event`: `Key` con virtual key y
   mods, o `Text` con codepoint), up to `UI_MAX_EVENTS` (256). Se marcan como consumidos
   en `event_eaten[]`; `key_events_eaten` y `accept_eaten` avisan que un widget ya los usó.
-- `time`, `dt`, `focus_lost` (si se pierde foco, se limpian `focus_key` y `active_key`).
+- `time`, `dt`, `focus_lost` (si se pierde foco, se limpian `focus_key`,
+  `focus_visible` y `active_key`).
 
 ### Occlusión: `UI_PointerOwnerResolve` (en `UI_Begin`)
 
@@ -338,9 +343,11 @@ transparente. `UI_WantsKeyboard()` indica si la UI ya consumió teclado o hay un
   el orden de pintado (el de más arriba gana).
 - **Active**: si hay `left_pressed` y `hot_key` no es cero, `active_key = hot_key` y se
   guarda `drag_start`; se limpia en `left_released`.
-- **Focus**: click sobre un box `Focusable` lo enfoca. Tab/flechas mueven el foco entre
-  boxes focusable en orden de build (salvo que un widget haya comido teclas). Enter/space
-  sobre un focusable no-TextInput emite `Pressed | Clicked`.
+- **Focus**: click sobre un box `Focusable` lo enfoca sin mostrar focus ring; Tab/flechas
+  mueven el foco entre boxes focusable en orden de build (salvo que un widget haya comido
+  teclas) y activan `focus_visible` para dibujar el anillo de foco por teclado. Enter/space
+  sobre un focusable no-TextInput emite `Pressed | Clicked`. Los botones `-`/`+` del canvas
+  conservan el foco al ser clickeados (no lo devuelven al viewport).
 
 ### Señales (`UI_Signal`)
 
