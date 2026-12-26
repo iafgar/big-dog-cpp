@@ -64,6 +64,8 @@ typedef struct AppConfig
     ThemeMode theme;        // 0 = ThemeMode_Light (default)
     HostToggle vsync;       // 0 = APP_CONF_VSYNC_DEFAULT
     HostToggle console;     // 0 = APP_CONF_CONSOLE_DEFAULT
+    HostToggle audio;       // 0 = APP_CONF_AUDIO_DEFAULT; failure degrades with warning
+    U32 audio_voice_cap;    // 0 = APP_CONF_AUDIO_VOICES_DEFAULT_CAP
 
     U32 msaa_samples;       // 0 = APP_CONF_MSAA_DEFAULT
     F32 virtual_aspect_ratio; // 0 = APP_CONF_VIRTUAL_ASPECT_DEFAULT

@@ -1846,6 +1846,7 @@ typedef enum ErrorFacility
     ErrorFacility_D3D11,
     ErrorFacility_UI,
     ErrorFacility_Image,
+    ErrorFacility_Audio,
     ErrorFacility_App,
 } ErrorFacility;
 
@@ -1873,6 +1874,10 @@ global_var const ErrorCode ErrorCode_Text_AmbiguousEncoding = ErrorCode_Make(Err
 global_var const ErrorCode ErrorCode_Image_Decode = ErrorCode_Make(ErrorFacility_Image, 1);
 global_var const ErrorCode ErrorCode_Image_Encode = ErrorCode_Make(ErrorFacility_Image, 2);
 global_var const ErrorCode ErrorCode_Image_Invalid = ErrorCode_Make(ErrorFacility_Image, 3);
+
+global_var const ErrorCode ErrorCode_Audio_Device = ErrorCode_Make(ErrorFacility_Audio, 1);
+global_var const ErrorCode ErrorCode_Audio_Decode = ErrorCode_Make(ErrorFacility_Audio, 2);
+global_var const ErrorCode ErrorCode_Audio_UnsupportedFormat = ErrorCode_Make(ErrorFacility_Audio, 3);
 
 global_var const ErrorCode ErrorCode_D3D11_CreateDevice = ErrorCode_Make(ErrorFacility_D3D11, 1);
 global_var const ErrorCode ErrorCode_D3D11_CreateSwapChain = ErrorCode_Make(ErrorFacility_D3D11, 2);

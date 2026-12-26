@@ -32,12 +32,14 @@
 #undef STB_IMAGE_WRITE_IMPLEMENTATION
 
 #include "image.h"
+#include "audio.h"
 #include "font.h"
 #include "render2d.h"
 #include "ui.h"
 #include "ui_legacy.h"
 #include "icons.h"
 #include "render_d3d11.h"
+#include "audio_xaudio2.h"
 #include "ui_theme.h"
 #include "ui_form.h"
 #include "ui_select.h"

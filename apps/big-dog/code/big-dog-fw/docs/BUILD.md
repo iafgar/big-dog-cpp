@@ -43,11 +43,19 @@ Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
   `APP_CONF_*_{MIN,MAX,DEFAULT,DEFAULT_CAP}`. La configuración efectiva es runtime
   (`AppConfig`, ver `HOST.md`).
 
-## 4. Agregar audio (ejemplo futuro)
+## 4. Audio
 
-1. Copiar la dependencia en `big-dog-fw/deps/audio/`.
-2. Crear `audio.h` con `#pragma comment(lib, "...")` para las libs del sistema.
-3. Incluir su implementación y el header en `fw.h` (orden de dependencias).
+No usa dependencias vendorizadas para reproducir: `audio.h` implementa el decode
+WAV en memoria y `audio_xaudio2.h` reproduce con XAudio2 (`xaudio2.lib` y
+`ole32.lib` declaradas en el header). OGG Vorbis (fase 2) agregará
+`deps/stb/stb_vorbis.c`. Detalle en `AUDIO.md`.
+
+Pasos para integrar un backend/módulo nuevo:
+
+1. Copiar la dependencia en `big-dog-fw/deps/` si hace falta.
+2. Crear el header con sus `#pragma comment(lib, "...")` del sistema.
+3. Incluir su implementación (si es deps) y el header en `fw.h` en orden de
+   dependencias.
 4. Si necesita headers con `/I`, agregar el include dir en `big-dog-fw/build.bat`.
 5. Documentar en `docs/`.
 

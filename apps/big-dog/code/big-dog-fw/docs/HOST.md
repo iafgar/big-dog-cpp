@@ -39,20 +39,25 @@ prototipo en `host.h` y los llama en el orden del ciclo de vida.
 1. `App_Config()` se llama antes de crear la ventana o el device. Devuelve un `AppConfig`
    por valor (normalmente zero-inicializado y con algunos campos seteados).
 2. El host resuelve la configuración, crea la ventana y el device D3D11, inicializa
-   fuente/iconos (con la lista de fuentes y tamaños de `AppConfig`) y llama a
-   `App_Init(&err)`. Si devuelve `false`, el host reporta el error y sale.
+   fuente/iconos (con la lista de fuentes y tamaños de `AppConfig`), inicializa el
+   audio (`Audio_Init`) y llama a `App_Init(&err)`. Si un fallo de audio impide
+   inicializarlo, se registra un warning y se continúa con el audio deshabilitado
+   (`Audio_IsAvailable() == false`); si `App_Init` devuelve `false`, el host reporta
+   el error y sale.
 3. Por frame:
    - el host arma el snapshot de input y llama a `App_ProcessInput(&input)`;
    - construye `UI_Input` y llama a `UI_Begin`;
    - llama a `App_Update(&frame)` dentro del frame de UI (`now_ms`, `dt`,
      `elapsed_seconds`, `focus_lost`);
+   - llama a `Audio_Update()` para reciclar voces terminadas;
    - llama a `UI_End`, emite la UI y llama a `App_DrawFrame(&draw_list, &frame)`;
    - presenta el frame.
 4. `App_OnCloseRequest()` puede vetar `WM_CLOSE` (por ejemplo para forzar guardado).
    Devuelve `true` para permitir el cierre.
 5. En modo APP el host duerme hasta el próximo evento o `App_NextWakeMs(now_ms)`
    (`HOST_WAKE_NEVER_MS` si no hay timers pendientes).
-6. `App_Shutdown()` se llama al salir y el host libera recursos del framework.
+6. `App_Shutdown()` se llama al salir; después el host apaga el audio
+   (`Audio_Shutdown`) y libera los recursos del framework.
 
 `Host_RequestFrame()`, `Host_RequestQuit()` y `Host_TakeQuitRequest()` controlan el loop.
 El timestamp del loop está en `g_host_loop.now_ms`.
@@ -70,6 +75,9 @@ Regla general: **cero significa default**. Un `AppConfig config = {};` es válid
   para que el cero siga significando default.
 - `mode` usa `HostMode` (`Default = 0`, `App`, `Game`).
 - `theme` usa `ThemeMode` (`ThemeMode_Light = 0` default, `ThemeMode_Dark`).
+- `audio` usa `HostToggle` (`Default = 0` = on) y `audio_voice_cap` es la capacidad
+  del pool de voces (`0` = `APP_CONF_AUDIO_VOICES_DEFAULT_CAP`). Un fallo al abrir
+  el dispositivo degrada con warning y deja el audio deshabilitado; ver `AUDIO.md`.
 - Títulos y paths son `String8`; si están vacíos se usa el default.
 
 ### Fuentes y tamaños

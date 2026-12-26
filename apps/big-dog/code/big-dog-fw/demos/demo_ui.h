@@ -138,6 +138,9 @@ global_var Vec2F32 g_demo_mouse_world;
 global_var B8 g_demo_mouse_over;
 global_var B8 g_demo_close_hint;
 
+global_var AudioClip g_demo_audio_tone;
+global_var AudioHandle g_demo_audio_loop = AUDIO_HANDLE_INVALID;
+
 function F32
 DemoUI_Cross(Vec2F32 a, Vec2F32 b, Vec2F32 c)
 {
@@ -438,8 +441,37 @@ DemoUI_DrawCanvas(R_DrawList *dl, UI_CanvasView view, Rng2F32 clip, void *user)
 }
 
 function void
+DemoUI_InitAudio(Arena *arena)
+{
+    const U32 sample_rate = 44100;
+    const U32 frame_count = sample_rate;
+    S16 *samples = PushArray(arena, S16, frame_count * 2);
+    const F32 two_pi = 6.28318530718f;
+    for(U32 i = 0; i < frame_count; i += 1)
+    {
+        F32 t = (F32)i / (F32)sample_rate;
+        F32 envelope = 1.0f;
+        U32 fade = sample_rate / 100; // 10 ms anti-click fade
+        if(i < fade) envelope = (F32)i / (F32)fade;
+        if(i + fade > frame_count) envelope = (F32)(frame_count - 1 - i) / (F32)fade;
+        F32 value = (sinf(two_pi * 440.0f * t) * 0.22f +
+                     sinf(two_pi * 660.0f * t) * 0.10f) * envelope;
+        S16 sample = (S16)(value * 32767.0f);
+        samples[i * 2 + 0] = sample;
+        samples[i * 2 + 1] = sample;
+    }
+    g_demo_audio_tone.samples = samples;
+    g_demo_audio_tone.frame_count = frame_count;
+    g_demo_audio_tone.sample_rate = sample_rate;
+    g_demo_audio_tone.channels = 2;
+    g_demo_audio_loop = AUDIO_HANDLE_INVALID;
+}
+
+function void
 DemoUI_Init(Arena *arena)
 {
+    DemoUI_InitAudio(arena);
+
     char image_path[MAX_PATH];
     Platform_Path(image_path, sizeof(image_path), "..\\assets\\images\\mc.jpg");
     String8 image_path8 = String8_FromCString(image_path);
@@ -587,6 +619,42 @@ DemoUI_Build(void)
             UI_SetNextPad(0.0f);
             UI_SetNextBackground(UI_BackgroundColor(g_demo_color));
             UI_BoxMake(UI_BoxFlag_DrawBorder, S("###current_color"));
+
+            UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 0.0f));
+            UI_SetNextPad(0.0f);
+            UI_SetNextGap(UI_Em(0.5f));
+            UI_Box *audio_row = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###demo_audio"));
+            UI_Parent(audio_row)
+            {
+                if(UI_SigClicked(UI_Button(S("Play"))))
+                {
+                    AudioPlayDesc desc = {};
+                    Audio_Play(&g_demo_audio_tone, desc);
+                }
+                if(UI_SigClicked(UI_Button(S("Loop"))))
+                {
+                    B8 loop_playing = Audio_IsPlaying(g_demo_audio_loop);
+                    if(!loop_playing)
+                    {
+                        AudioPlayDesc desc = {};
+                        desc.loop = true;
+                        desc.volume_db = -6.0f;
+                        g_demo_audio_loop = Audio_Play(&g_demo_audio_tone, desc);
+                    }
+                }
+                if(UI_SigClicked(UI_Button(S("Stop"))))
+                {
+                    Audio_Stop(g_demo_audio_loop);
+                    g_demo_audio_loop = AUDIO_HANDLE_INVALID;
+                    Audio_StopAll();
+                }
+            }
+            UI_TextSize(13.0f)
+            {
+                B8 audio_available = Audio_IsAvailable();
+                UI_Text(audio_available ? S("audio: on") : S("audio: off"));
+            }
 
             UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
             UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 0.0f));

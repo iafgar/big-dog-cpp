@@ -35,6 +35,8 @@ typedef struct HostSettings
     ThemeMode theme;
     B8 vsync;
     B8 console;
+    B8 audio;
+    U32 audio_voice_cap;
     U32 msaa_samples;
     F32 virtual_aspect_ratio;
     U32 virtual_reference_height;
@@ -185,6 +187,12 @@ Host_ResolveConfig(const AppConfig *cfg, HostSettings *out)
 
     out->vsync = Host_ResolveToggle(cfg->vsync, (B8)APP_CONF_VSYNC_DEFAULT);
     out->console = Host_ResolveToggle(cfg->console, (B8)APP_CONF_CONSOLE_DEFAULT);
+    out->audio = Host_ResolveToggle(cfg->audio, (B8)APP_CONF_AUDIO_DEFAULT);
+    out->audio_voice_cap = Host_ResolveU32(cfg->audio_voice_cap,
+                                           APP_CONF_AUDIO_VOICES_DEFAULT_CAP,
+                                           APP_CONF_AUDIO_VOICES_MIN,
+                                           APP_CONF_AUDIO_VOICES_MAX,
+                                           "audio_voice_cap");
 
     out->msaa_samples = Host_ResolveU32(cfg->msaa_samples, APP_CONF_MSAA_DEFAULT,
                                         APP_CONF_MSAA_MIN, APP_CONF_MSAA_MAX, "msaa_samples");
@@ -686,6 +694,7 @@ cleanup:
 function void
 Host_ShutdownResources(void)
 {
+    Audio_Shutdown();
     D3D11_FontRelease(&g_font);
     TT_FontAtlasShutdown(&g_font.data);
     D3D11_TextureRelease(&g_icon_texture);
@@ -887,6 +896,10 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
     App_Update(&frame);
     Tele_PopScope();
 
+    Tele_PushScope("Audio.Update");
+    Audio_Update();
+    Tele_PopScope();
+
     Tele_PushScope("UI.End");
     UI_End();
     Tele_PopScope();
@@ -1055,6 +1068,24 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             Platform_Shutdown();
             DestroyWindow(hwnd);
             return 1;
+        }
+    }
+
+    if(g_host.settings.audio)
+    {
+        ErrorStatus audio_err = {};
+        if(!Audio_Init(&g_host.persist, g_host.settings.audio_voice_cap, &audio_err))
+        {
+            String8 audio_msg = ErrorStatus_Message(&audio_err);
+            Log_WriteF(LogLevel_Warn,
+                       "[audio] initialization failed; audio disabled: %.*s (native=0x%08X)",
+                       (int)audio_msg.len, (char *)audio_msg.data,
+                       (unsigned)audio_err.native_code);
+        }
+        else
+        {
+            Log_WriteF(LogLevel_Info, "[audio] XAudio2 ready, voices=%u",
+                       (unsigned)g_host.settings.audio_voice_cap);
         }
     }
 

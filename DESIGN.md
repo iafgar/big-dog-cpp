@@ -83,6 +83,7 @@ zero-inicializado (`Struct s = {};`) es el estado default válido.
 app / game
     ui          -> apps/big-dog/code/big-dog-fw/docs/UI.md
     render2d    -> apps/big-dog/code/big-dog-fw/docs/RENDERER.md
+    audio       -> apps/big-dog/code/big-dog-fw/docs/AUDIO.md
 gfx        (backend gráfico)
 platform   (os, ventana, input, tiempo, archivos, clipboard)
 base       (tipos, math, arena, strings, arrays) -> apps/big-dog/code/big-dog-fw/docs/BASE.md
@@ -112,6 +113,8 @@ Es requisito del modo agéntico, no un extra.
 - La simulación no lee reloj, input del OS ni RNG global: recibe input y estado.
 - RNG sembrado y explícito (`GameRng`).
 - Input como datos: grabar/rebobinar eventos de teclado, texto y ratón.
+- El audio es solo un sink de salida: la simulación emite reproducciones y no
+  lee estado del dispositivo ni relojes de audio.
 - Toda salida no determinista (tiempos, telemetría) vive fuera de la simulación.
 
 ## 8. Modo agéntico
@@ -170,7 +173,7 @@ El framework debe poder ejecutarse y verificarse sin un humano delante:
 - ECS genérico o framework de entidades.
 - Editor visual.
 - Multiplataforma inmediata.
-- Audio (mientras no se pida).
+- Audio avanzado (OGG/streaming/captura/DSP) mientras no se pida; ver `AUDIO.md`.
 
 ## 13. Decisiones abiertas
 
@@ -254,6 +257,8 @@ Documentación detallada de los módulos del framework (en `apps/big-dog/code/bi
   (`R_DrawList`), primitivas, fuentes/atlas y backend D3D11.
 - [`apps/big-dog/code/big-dog-fw/docs/HOST.md`](apps/big-dog/code/big-dog-fw/docs/HOST.md) — host del framework,
   hooks `App_*`, ciclo de vida y configuración runtime.
+- [`apps/big-dog/code/big-dog-fw/docs/AUDIO.md`](apps/big-dog/code/big-dog-fw/docs/AUDIO.md) — audio: clips PCM,
+  decode WAV, reproducción XAudio2, voces y configuración.
 - [`apps/big-dog/code/big-dog-fw/docs/BUILD.md`](apps/big-dog/code/big-dog-fw/docs/BUILD.md) — build propio del framework,
   dependencias vendorizadas y agregado de módulos.
 
