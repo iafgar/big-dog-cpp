@@ -6,7 +6,6 @@
 //   small software rasterizer (linear-light blending, same coverage math as
 //   the D3D11 text pipeline), for JetBrains Mono and system fonts.
 
-#define APP_CONSOLE 1
 #include "../code/big-dog-fw/base.h"
 #define PLATFORM_CUSTOM_LOG
 #include "../code/big-dog-fw/platform.h"

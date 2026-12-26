@@ -31,13 +31,13 @@ etc.).
 
 `Assertion(expr)` y `Assertion_Msg(expr, ...)`:
 
-- Con `APP_CONSOLE` a 1: imprimen `archivo:funcion:linea [ASSERTION FAILED]` y hacen
+- Con `g_assert_console` a 1: imprimen `archivo:funcion:linea [ASSERTION FAILED]` y hacen
   `__debugbreak()`.
-- Con `APP_CONSOLE` a 0: muestran un diálogo modal de Windows (`Assertion_ShowDialog*`),
+- Con `g_assert_console` a 0: muestran un diálogo modal de Windows (`Assertion_ShowDialog*`),
   copian el texto al log/stderr y hacen `__debugbreak()`.
 
-La configuración `APP_CONSOLE` debe definirse antes de incluir `base.h` (lo hace
-`main.cpp`).
+`g_assert_console` se inicializa con `APP_CONF_CONSOLE_DEFAULT` y el host lo ajusta
+según `AppConfig.console`; no es una configuración de compilación.
 
 ## 2. Tipos básicos y magnitudes
 
@@ -206,7 +206,7 @@ typedef struct ErrorStatus {
 - `Log_Write(level, String8)` y `Log_WriteF(level, fmt, ...)` (formatea en arena temporal
   y llama a `Log_Write`).
 - `Platform_LogWrite` y `Platform_ErrorDialog` **los implementa la capa de plataforma**
-  (`main.cpp`); `base.h` solo declara.
+  (`fw_host.h`); `base.h` solo declara.
 - Política (ver `DESIGN.md §10`): bug de contrato → assertion; fallo esperado/de usuario →
   `ErrorStatus`; fallo de inicialización → log + reporte + exit; capacidad opcional que
   falla → warning explícito.
@@ -238,7 +238,7 @@ typedef struct ErrorStatus {
 - `Platform_TextFileLoad` está implementada en `base.h` sobre `Platform_FileLoad`; los
   validadores (`String8_ValidateUTF8`, `String16_Validate`) también viven en `base.h`.
 
-### Portapapeles (declarado en base.h, implementado en main.cpp)
+### Portapapeles (declarado en base.h, implementado en platform.h)
 
 - `Platform_ClipboardGetText(arena, &err)` → `String8` (vacío/null en error).
 - `Platform_ClipboardSetText(arena, text, &err)` → `B8`.
@@ -282,13 +282,15 @@ Array_Push(&arena, a, 3.6f);
 
 ## 11. Relación con el resto del framework
 
-- Orden típico en el unity build (`main.cpp`): configuración (`APP_CONSOLE`, etc.) →
-  `base.h` → `font.h` → `render2d.h` → `ui.h`, más `telemetry.h` como módulo
-  independiente; el orden exacto está en `main.cpp`.
+- El unity build del framework se arma desde `fw.h` (implementaciones de deps y módulos
+  en orden de dependencia) y `fw_host.h` (host Win32/D3D11/input/loop). El entry de la
+  aplicación solo define los hooks `App_*` (ver `HOST.md`).
+- `base.h` incluye `config.h`, que define los macros `APP_CONF_*_{MIN,MAX,DEFAULT,DEFAULT_CAP}`
+  usados como defaults/límites runtime.
 - `font.h`, `render2d.h` y `ui.h` incluyen `base.h`; nunca al revés.
-- `main.cpp` implementa las funciones de plataforma declaradas en `base.h`
+- `platform.h` implementa las funciones de plataforma declaradas en `base.h`
   (`Platform_LogWrite`, `Platform_ErrorDialog`, `Platform_ClipboardGetText/SetText`) y las
-  de `telemetry.h`. `Platform_FileLoad` y `Platform_TextFileLoad` sí están implementadas
+  de `telemetry.h`. `Platform_FileLoad` y `Platform_TextFileLoad` están implementadas
   en `base.h` (usan Win32 directamente).
 - Nada de `base.h` toca D3D ni el estado de UI.
 

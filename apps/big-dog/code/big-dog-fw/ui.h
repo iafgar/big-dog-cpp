@@ -349,16 +349,15 @@ UI_AnchorFactor(UI_AnchorPoint point, Axis2 axis)
 //  so paddings and control heights follow whatever text size is in effect.
 //  UI_Em is defined after UI_State, where the active style/next box is known.
 
-#define UI_FONT_SIZE_DEFAULT 17.0f
-global_var F32 g_ui_default_font_size = UI_FONT_SIZE_DEFAULT;
+global_var F32 g_ui_default_font_size = APP_CONF_FONT_SIZE_DEFAULT;
 
 // Logical text size in pixels, clamped to the supported range. Keeps the
 // fractional part: glyphs are rasterized at the resulting device pixel size.
 function F32
 UI_FontSizeClamp(F32 size)
 {
-    if(size < FONT_SIZE_MIN) return FONT_SIZE_MIN;
-    if(size > FONT_SIZE_MAX) return FONT_SIZE_MAX;
+    if(size < APP_CONF_FONT_SIZE_MIN) return APP_CONF_FONT_SIZE_MIN;
+    if(size > APP_CONF_FONT_SIZE_MAX) return APP_CONF_FONT_SIZE_MAX;
     return size;
 }
 
@@ -553,7 +552,7 @@ struct UI_Box
     UI_TextAlign text_align;
     UI_VAlign text_valign;
     F32 text_scale;
-    F32 font_size; // requested rasterized size in pixels (FONT_SIZE_MIN..FONT_SIZE_MAX)
+    F32 font_size; // requested rasterized size in pixels (APP_CONF_FONT_SIZE_MIN..APP_CONF_FONT_SIZE_MAX)
     U32 font_face; // face index inside the font atlas
     Font *font;    // resolved from (font_face, font_size) at box creation
     F32 opacity;

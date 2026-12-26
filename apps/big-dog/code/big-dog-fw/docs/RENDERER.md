@@ -1,7 +1,7 @@
 # Renderer 2D (`render2d.h` + backend D3D11)
 
 Documenta cómo funciona la capa de render 2D: `render2d.h` construye una lista de
-geometría (`R_DrawList`) en CPU y el backend D3D11 de `main.cpp`
+geometría (`R_DrawList`) en CPU y el backend D3D11 de `render_d3d11.h`
 (`D3D11_DrawDrawList`) la consume. La carga/medición de fuentes vive en `font.h`.
 
 > **Nota sobre telemetry:** `telemetry.h` y las métricas que dependen de él (`R_Metrics`,
@@ -15,7 +15,7 @@ ui.h / canvas / game          emiten primitivas en píxeles
         │
 render2d.h (R_Push*)          batchea vértices + comandos en R_DrawList
         │
-main.cpp (D3D11_*)            sube vértices, bindea shader/textura/scissor y dibuja
+render_d3d11.h (D3D11_*)            sube vértices, bindea shader/textura/scissor y dibuja
         │
 D3D11 / swap chain            present
 ```
@@ -24,12 +24,12 @@ D3D11 / swap chain            present
   `R_Texture` es opaca para el renderer (`void *srv`, `void *sampler`) más `width/height`;
   el backend es quien la interpreta (`ID3D11ShaderResourceView*`, `ID3D11SamplerState*`).
 - Un único `R_DrawList` por frame sirve para todo: mundo 2D + HUD/UI se emiten juntos en
-  orden de pintado (lo último queda encima). En `main.cpp`, `App_DrawFrame` hace
-  `R_Begin(&ui_list, &g_app.frame, w, h, &g_font_texture)`, `UI_Draw(&ui_list)` y luego
+  orden de pintado (lo último queda encima). En `fw_host.h`, `Host_DrawFrame` hace
+  `R_Begin(&ui_list, &g_host.frame, w, h, &g_font_texture)`, `UI_Draw(&ui_list)` y luego
   `D3D11_DrawDrawList(&ui_list)`. El mundo (canvas/polygon demo) se emite en la misma
   lista antes/mezclado con la UI.
 - `font.h` no tiene dependencia D3D: rasteriza el atlas con `stb_truetype` y da métricas
-  y glifos; `main.cpp` sube el bitmap a una textura (`g_font_texture`).
+  y glifos; `fw_host.h` sube el bitmap a una textura (`g_font_texture`).
 
 ## 2. Modelo de datos
 
@@ -136,7 +136,7 @@ Notas:
 ## 5. Texto y fuentes (`font.h`)
 
 FreeType 2.13.3 vendorizado en `code/big-dog-fw/deps/freetype/` (ver su `README.md`):
-amalgamado en el mismo TU (`ft_impl.h` incluido desde `main.cpp`), con `build.bat`
+amalgamado en el mismo TU (`ft_impl.h` incluido desde `fw.h`), con el build del framework
 solo añadiendo el `/I` de sus cabeceras. La memoria interna de FreeType vive en un
 pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por frame.
 
@@ -164,7 +164,7 @@ pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por fra
 - Cachés en tablas open-addressing con tope (`metrics`, `rasters`, `kerns`,
   `codepoints`); se vacían al llenarse sin invalidar la página. Si se acaba el espacio
   de la página se marca `overflow` y `TT_FontAtlasBeginFrame` (llamado una vez por frame
-  en `main.cpp`) resetea página y cachés antes de construir el frame siguiente.
+  en `fw_host.h`) resetea página y cachés antes de construir el frame siguiente.
 - Resolución de codepoint: primero la cara primaria del `Font`; si no tiene el
   glifo se prueban las demás caras de la cadena y, si ninguna lo tiene, se usa el
   glifo 0 (`.notdef`) de la cara primaria. `TT_FontMeasureText`,
@@ -188,16 +188,16 @@ pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por fra
 - Variantes con truncado por ancho: `R_PushTextLineClipped` (una línea, agrega `...`
   si no entra), `R_PushTextClippedScaled` (multi-línea, corta cada línea con `...` y
   escala) y `R_PushTextClipped` (wrapper sin escala). El truncado es geométrico.
-- En `main.cpp` `g_font_texture` es un `R_Texture` con el SRV de la página y el sampler
+- En `fw_host.h`/`render_d3d11.h` `g_font_texture` es un `R_Texture` con el SRV de la página y el sampler
   linear de `blit_sampler`.
 
-## 6. Texturas y backend D3D11 (`main.cpp`)
+## 6. Texturas y backend D3D11 (`render_d3d11.h`)
 
 ### `R_Texture` y ciclo de vida
 
 - `R_Texture { void *srv; void *sampler; U32 width, height; }`. La app usa el borde
   agnóstico `R_TextureFromPixels`, `R_TextureFromImageMemory` y `R_TextureRelease`
-  (declarados en `render2d.h`), implementados sobre el backend en `main.cpp`:
+  (declarados en `render2d.h`), implementados sobre el backend en `render_d3d11.h`:
   - `D3D11_TextureFromPixels(pixels, width, height, nearest, &out, &err)`: crea textura
     RGBA8, SRV y sampler (point si `nearest`, linear si no; address CLAMP).
   - `D3D11_TextureLoadImage(path, nearest, &out, &err)`: carga imagen (PNG vía
@@ -206,13 +206,13 @@ pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por fra
 - El sampler viaja **dentro** de `R_Texture`: la UI usa linear y los sprites pixel art
   pueden usar nearest sin cambiar el pipeline. El backend bindea `srv` + `sampler` por
   comando cuando cambia la textura.
-- La fuente (`g_font_texture`) es un `R_Texture` especial armado en `main.cpp` a partir
+- La fuente (`g_font_texture`) es un `R_Texture` especial armado en `fw_host.h` a partir
   del atlas R8 (`D3D11_FontUpload` crea la textura `R8_UNORM`; `D3D11_FontSync` sube el
   bbox sucio con `UpdateSubresource` antes de dibujar el draw list). El shader de
   textura/UI y el pipeline de display son separados (el display pasa el render target
   interno a la swap chain).
 - Escalado DPI: el proceso es per-monitor DPI aware (`Platform_EnableDpiAwareness`,
-  `WM_DPICHANGED` en `main.cpp`). En APP mode el render target y la swap chain usan
+  `WM_DPICHANGED` en `fw_host.h`). En APP mode el render target y la swap chain usan
   píxeles físicos del cliente; la UI trabaja en unidades lógicas (`render_size /
   Render_UiScale()`) y `R_DrawList.pixel_scale` escala el scissor en el backend. El
   ratón se convierte a lógico con `Render_DisplayToRender`. Al cambiar de DPI se
@@ -222,11 +222,12 @@ pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por fra
   en lineal y el hardware escribe sRGB. El blit convierte lineal→sRGB antes de escribir
   en el back buffer UNORM. Los glifos son cobertura pura (`tex_weight = 2`), así que su
   alpha se compone en lineal sin parches de contraste.
-- Con `APP_MSAA_4` activo (default `1`, se puede compilar con `/DAPP_MSAA_4=0`), el
-  render target interno usa **MSAA x4** en color y depth. Al terminar el frame se hace
+- Con `msaa_samples` configurado en `AppConfig` (default `APP_CONF_MSAA_DEFAULT=1`), el
+  render target interno usa MSAA en color y depth. Al terminar el frame se hace
   `ResolveSubresource` a una textura RGBA8 no-MSAA con SRV, que es la que se usa para el
-  blit al display y para `D3D11_SaveScreenshot`. Si el dispositivo no soporta 4x, o el
-  macro está en 0, se usa 1x; una falla de creación de MSAA loguea warning y cae a 1x.
+  blit al display y para `D3D11_SaveScreenshot`. Si el dispositivo no soporta el conteo
+  pedido, se prueban conteos menores hasta 1x; una falla de creación de MSAA loguea
+  warning y cae a 1x.
 
 ### `D3D11_DrawDrawList(R_DrawList *dl)`
 
@@ -236,7 +237,7 @@ Contrato de consumo (lo que cualquier backend debe replicar):
 2. Asegura capacidad del vertex buffer dinámico D3D11 y sube `dl->v`
    (`vertex_count * sizeof(R_Vertex)`) con `Map(WRITE_DISCARD)`. Un fallo de `Map`
    distingue **device lost** (`DXGI_ERROR_DEVICE_REMOVED/RESET` →
-   `ErrorCode_D3D11_DeviceLost` + `g_app.device_lost = true`) de error normal
+   `ErrorCode_D3D11_DeviceLost` + `g_render.device_lost = true`) de error normal
    (`ErrorCode_D3D11_Map`); se reporta con `ErrorStatus_Report` y contexto.
 3. Fija input layout (`x,y,z,u,v,r,g,b,a,tex_weight,local_x,local_y,shape_hw,shape_hh,
    shape_radius,shape_param,shape_kind`), vertex buffer, topología

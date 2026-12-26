@@ -1,7 +1,7 @@
 # Sistema de UI (`ui.h`)
 
 Documenta cómo funciona el sistema de UI immediate-mode de `apps/big-dog/code/big-dog-fw/ui.h`.
-El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración en `main.cpp`.
+El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración en `fw_host.h`.
 
 > **Nota sobre telemetry:** `telemetry.h` es una solución **temporal** y en breve se va a
 > reemplazar. Los `Tele_PushFunc` / `Tele_PushScope` que aparecen en `ui.h` y en el loop
@@ -33,17 +33,18 @@ El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración
 
 ## 2. Ciclo de un frame
 
-En `main.cpp` el orden es:
+El host (`fw_host.h`, `Host_RenderFrame`/`Host_DrawFrame`) ejecuta este orden:
 
 ```c
-R_Begin(&ui_list, &g_app.frame, w, h, &g_font_texture);
+R_Begin(&ui_list, &g_host.frame, w, h, &g_font_texture);
 
-UI_Begin(&g_font.data, UI_FONT_SIZE_DEFAULT, viewport, ui_input, dt);
-DemoUI_Build();      // builder: UI_BoxMake / widgets / UI_SetNext*
+UI_Begin(&g_font.data, default_font_size, viewport, ui_input, dt_real, dt_anim);
+App_Update(&frame);  // builder: UI_BoxMake / widgets / UI_SetNext*
 UI_End();            // scroll, tooltips, layout, hot/active, foco, animación, prune
 
 UI_Draw(&ui_list);   // emite geometría con los rects ya actualizados
-D3D11_DrawDrawList(&ui_list);
+App_DrawFrame(&ui_list, &frame); // hook opcional de dibujo propio
+D3D11_DrawAndPresent(&ui_list, sync_present);
 ```
 
 ### `UI_Begin`
@@ -239,7 +240,7 @@ En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layo
   `min = strictness * computed_size` (salvo `min` explícito).
 - `UI_SizeMinMax(size, min, max)` fija cotas explícitas; `weight` solo aplica a `Fill`.
 - `UI_Em(factor)` se evalúa con la fuente activa: next-box override > style actual >
-  default (`UI_FONT_SIZE_DEFAULT = 17`, clamp 10..26).
+  default (`APP_CONF_FONT_SIZE_DEFAULT = 17`, clamp `APP_CONF_FONT_SIZE_MIN..MAX`).
 
 ### Layout modes
 
@@ -689,7 +690,7 @@ con `Floating`/`FixedPos`/`attach`. Por lo tanto:
 
 ## 14. Módulos de UI sobre `ui.h`
 
-Headers incluidos desde `main.cpp` después de `ui.h` (todos agnósticos de la app):
+Headers incluidos desde `fw.h` después de `ui.h` (todos agnósticos de la app):
 
 - `ui_legacy.h`: capa de compatibilidad con la API previa (`UI_SetNextPrefSize`,
   `UI_SetNextLayoutKind`, `UI_SetNextAlign`, macros `UI_PrefWidth`/`UI_ChildLayoutAxis`,

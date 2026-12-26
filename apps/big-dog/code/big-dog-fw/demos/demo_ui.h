@@ -108,7 +108,7 @@ typedef enum DemoNotice
 global_var B32 g_demo_show_legacy = false;
 global_var B32 g_demo_dark_mode = false;
 
-// Fonts available to the type panel dropdown (filled by App_LoadAssets).
+// Fonts available to the type panel dropdown (filled by the app entry).
 typedef struct DemoFontChoice
 {
     const char *name;
@@ -604,7 +604,7 @@ DemoUI_Build(void)
             if(g_demo_dark_mode != was_dark)
             {
                 Theme_SetMode(g_demo_dark_mode ? ThemeMode_Dark : ThemeMode_Light);
-                App_RequestFrame();
+                Host_RequestFrame();
             }
 
             UI_TextSize(15.0f)

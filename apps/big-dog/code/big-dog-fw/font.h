@@ -29,9 +29,6 @@
 // Limits / configuration
 //
 
-#define FONT_SIZE_MIN 6.0f
-#define FONT_SIZE_MAX 128.0f
-#define FONT_SIZE_DEFAULT 17.0f
 
 // Atlas page is a single R8 texture (4 MiB at 2048). Overflow resets the
 // cache at the next frame boundary.
@@ -618,8 +615,8 @@ TT_FontAtSizeFace(Font_Atlas *atlas, U32 face_index, F32 size)
     }
 
     if(face_index >= atlas->face_count) face_index = 0;
-    if(size < FONT_SIZE_MIN) size = FONT_SIZE_MIN;
-    if(size > FONT_SIZE_MAX) size = FONT_SIZE_MAX;
+    if(size < APP_CONF_FONT_SIZE_MIN) size = APP_CONF_FONT_SIZE_MIN;
+    if(size > APP_CONF_FONT_SIZE_MAX) size = APP_CONF_FONT_SIZE_MAX;
 
     for(U32 i = 0; i < atlas->record_count; i += 1)
     {

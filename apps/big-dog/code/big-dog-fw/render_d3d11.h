@@ -25,26 +25,16 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "dxguid.lib")
 
-#ifndef APP_IS_APP
-#error "render_d3d11.h requires APP_MODE/APP_IS_APP defined before including it"
-#endif
-
-static const F32 R_DEFAULT_ASPECT_RATIO = 16.0f / 9.0f;
-static const U32 R_DEFAULT_REFERENCE_HEIGHT = 720;
-static const bool R_USE_VSYNC = true;
-
-#if APP_MSAA_4
-#define R_MSAA_SAMPLE_COUNT 4
-#endif
-
 typedef struct RenderD3D11State
 {
+    HostMode mode;         // HostMode_App (or zero) / HostMode_Game
+    B8 vsync;              // vsync pacing on continuous frames
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     IDXGISwapChain *swap_chain;
     ID3D11RenderTargetView *display_rtv;
     HANDLE frame_latency_waitable; // owned by the swap chain; do not close it
-    ID3D11Texture2D *msaa_texture; // multisampled target (only when APP_MSAA_4)
+    ID3D11Texture2D *msaa_texture; // multisampled target when msaa_samples > 1
     ID3D11Texture2D *internal_texture; // resolved non-MSAA target (blit/screenshot)
     ID3D11RenderTargetView *internal_rtv; // msaa_texture RTV when MSAA is active
     ID3D11ShaderResourceView *internal_srv;
@@ -71,7 +61,8 @@ typedef struct RenderD3D11State
     U32 reference_height;
     UINT pending_width;
     UINT pending_height;
-    U32 msaa_samples;
+    U32 requested_msaa_samples;
+    U32 msaa_samples; // active sample count on the current internal target
     B8 has_pending_resize;
     B8 device_lost;
 
@@ -84,21 +75,48 @@ global_var RenderD3D11State g_render;
 // DISPLAY MODE
 //
 
+function void Render_UpdateSize(void);
+
+// Runtime display/render configuration. Called by the host before D3D init.
+// Zero-initialized RenderD3D11State behaves as APP mode without vsync and
+// without MSAA until configured.
+function void
+Render_Configure(HostMode mode, B8 vsync, U32 msaa_samples,
+                 F32 aspect_ratio, U32 reference_height)
+{
+    g_render.mode = (mode == HostMode_Game) ? HostMode_Game : HostMode_App;
+    g_render.vsync = vsync;
+    g_render.requested_msaa_samples = msaa_samples;
+    g_render.aspect_ratio = aspect_ratio > 0.0f ? aspect_ratio : APP_CONF_VIRTUAL_ASPECT_DEFAULT;
+    g_render.reference_height = reference_height ? reference_height : APP_CONF_VIRTUAL_HEIGHT_DEFAULT;
+    Render_UpdateSize();
+}
+
+function B8
+Render_IsApp(void)
+{
+    return g_render.mode != HostMode_Game;
+}
+
 // Recomputes the internal target size: the window size in APP mode, the
 // configured virtual resolution in GAME mode.
 function void
 Render_UpdateSize(void)
 {
-#if APP_IS_APP
-    g_render.render_width = (U32)g_render.display_width;
-    g_render.render_height = (U32)g_render.display_height;
-#else
-    F32 ar = (g_render.aspect_ratio > 0.0f) ? g_render.aspect_ratio : R_DEFAULT_ASPECT_RATIO;
-    U32 height = g_render.reference_height ? g_render.reference_height : R_DEFAULT_REFERENCE_HEIGHT;
+    B8 app_mode = Render_IsApp();
+    if(app_mode)
+    {
+        g_render.render_width = (U32)g_render.display_width;
+        g_render.render_height = (U32)g_render.display_height;
+    }
+    else
+    {
+        F32 ar = (g_render.aspect_ratio > 0.0f) ? g_render.aspect_ratio : APP_CONF_VIRTUAL_ASPECT_DEFAULT;
+        U32 height = g_render.reference_height ? g_render.reference_height : APP_CONF_VIRTUAL_HEIGHT_DEFAULT;
 
-    g_render.render_height = height;
-    g_render.render_width = (U32)((F32)height * ar + 0.5f);
-#endif
+        g_render.render_height = height;
+        g_render.render_width = (U32)((F32)height * ar + 0.5f);
+    }
 
     if(g_render.render_width == 0) g_render.render_width = 1;
     if(g_render.render_height == 0) g_render.render_height = 1;
@@ -110,25 +128,27 @@ Render_UpdateSize(void)
 function F32
 Render_UiScale(void)
 {
-#if APP_IS_APP
-    return g_render.ui_scale > 0.0f ? g_render.ui_scale : 1.0f;
-#else
+    B8 app_mode = Render_IsApp();
+    if(app_mode)
+    {
+        return g_render.ui_scale > 0.0f ? g_render.ui_scale : 1.0f;
+    }
     return 1.0f;
-#endif
 }
 
 // Mouse position from window pixels to UI logical space.
 function Vec2F32
 Render_DisplayToRender(Vec2F32 p)
 {
-#if APP_IS_APP
-    F32 s = Render_UiScale();
-    return V2(p.x / s, p.y / s);
-#else
+    B8 app_mode = Render_IsApp();
+    if(app_mode)
+    {
+        F32 s = Render_UiScale();
+        return V2(p.x / s, p.y / s);
+    }
     F32 sx = (F32)g_render.render_width / Max(1.0f, (F32)g_render.display_width);
     F32 sy = (F32)g_render.render_height / Max(1.0f, (F32)g_render.display_height);
     return V2(p.x * sx, p.y * sy);
-#endif
 }
 
 
@@ -407,16 +427,18 @@ D3D11_ApplyPendingResize(void)
             ErrorStatus_Report(&display_err);
         }
 
-#if APP_IS_APP
-        // APP mode: the internal target follows the window.
-        Render_UpdateSize();
-        ErrorStatus internal_err = {};
-        if(!D3D11_CreateInternalTarget(&internal_err))
+        B8 app_mode = Render_IsApp();
+        if(app_mode)
         {
-            ErrorStatus_AddContext(&internal_err, "D3D11_ApplyPendingResize");
-            ErrorStatus_Report(&internal_err);
+            // APP mode: the internal target follows the window.
+            Render_UpdateSize();
+            ErrorStatus internal_err = {};
+            if(!D3D11_CreateInternalTarget(&internal_err))
+            {
+                ErrorStatus_AddContext(&internal_err, "D3D11_ApplyPendingResize");
+                ErrorStatus_Report(&internal_err);
+            }
         }
-#endif
     }
     else
     {
@@ -506,23 +528,32 @@ D3D11_CreateInternalTarget(ErrorStatus *err)
     D3D11_ReleaseInternalTarget();
 
     U32 sample_count = 1;
-#if APP_MSAA_4
-    UINT color_quality_levels = 0;
-    UINT depth_quality_levels = 0;
-    if(SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(g_render.device,
-                                                           DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                                                           R_MSAA_SAMPLE_COUNT,
-                                                           &color_quality_levels)) &&
-       color_quality_levels > 0 &&
-       SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(g_render.device,
-                                                           DXGI_FORMAT_D24_UNORM_S8_UINT,
-                                                           R_MSAA_SAMPLE_COUNT,
-                                                           &depth_quality_levels)) &&
-       depth_quality_levels > 0)
+    U32 requested_samples = g_render.requested_msaa_samples;
+    if(requested_samples > APP_CONF_MSAA_MAX) requested_samples = APP_CONF_MSAA_MAX;
+    if(requested_samples < APP_CONF_MSAA_MIN) requested_samples = APP_CONF_MSAA_MIN;
+    if(requested_samples > 1)
     {
-        sample_count = R_MSAA_SAMPLE_COUNT;
+        // Walk the requested count down through power-of-two candidates until
+        // the device accepts both the color and depth formats. Falls back to 1.
+        for(U32 candidate = requested_samples; candidate > 1; candidate /= 2)
+        {
+            UINT color_quality_levels = 0;
+            UINT depth_quality_levels = 0;
+            HRESULT color_hr = ID3D11Device_CheckMultisampleQualityLevels(
+                g_render.device, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                candidate, &color_quality_levels);
+            HRESULT depth_hr = ID3D11Device_CheckMultisampleQualityLevels(
+                g_render.device, DXGI_FORMAT_D24_UNORM_S8_UINT,
+                candidate, &depth_quality_levels);
+            B8 supported = SUCCEEDED(color_hr) && color_quality_levels > 0 &&
+                           SUCCEEDED(depth_hr) && depth_quality_levels > 0;
+            if(supported)
+            {
+                sample_count = candidate;
+                break;
+            }
+        }
     }
-#endif
 
     // Resolved target: always non-MSAA, used as blit/screenshot SRV and as the
     // render target directly when MSAA is disabled or unavailable. sRGB so UI
@@ -638,19 +669,21 @@ Render_SetVirtualResolution(F32 aspect_ratio, U32 reference_height)
     if(aspect_ratio > 0.0f) g_render.aspect_ratio = aspect_ratio;
     if(reference_height > 0) g_render.reference_height = reference_height;
 
-#if APP_IS_GAME
-    Render_UpdateSize();
-
-    if(g_render.internal_texture)
+    B8 game_mode = (g_render.mode == HostMode_Game);
+    if(game_mode)
     {
-        ErrorStatus err = {};
-        if(!D3D11_CreateInternalTarget(&err))
+        Render_UpdateSize();
+
+        if(g_render.internal_texture)
         {
-            ErrorStatus_AddContext(&err, "Render_SetVirtualResolution");
-            ErrorStatus_Report(&err);
+            ErrorStatus err = {};
+            if(!D3D11_CreateInternalTarget(&err))
+            {
+                ErrorStatus_AddContext(&err, "Render_SetVirtualResolution");
+                ErrorStatus_Report(&err);
+            }
         }
     }
-#endif
 }
 
 function void
@@ -1924,7 +1957,7 @@ D3D11_DrawAndPresent(R_DrawList *dl, B8 sync_present)
     Tele_PushScope("D3D.Present");
     // Event-triggered and live-resize frames present immediately (no vblank
     // wait); only continuous animations/telemetry capture keep vsync pacing.
-    UINT sync_interval = (R_USE_VSYNC && sync_present) ? 1 : 0;
+    UINT sync_interval = (g_render.vsync && sync_present) ? 1 : 0;
     HRESULT present_hr = IDXGISwapChain_Present(g_render.swap_chain, sync_interval, 0);
     Tele_PopScope();
 

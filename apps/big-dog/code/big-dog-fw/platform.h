@@ -8,6 +8,7 @@
 #include <commdlg.h>
 #include "base.h"
 
+#pragma comment(lib, "user32.lib")
 #pragma comment(lib, "comdlg32.lib")
 
 typedef struct PlatformState

@@ -1,7 +1,10 @@
 #pragma once
 
+#include "config.h"
+
 #include <windows.h> // VirtualAlloc(), VirtualFree()
 #include <stdio.h>   // printf()
+#include <stdlib.h>  // qsort()
 #include <stdarg.h>  // va_list
 #include <math.h>    // floorf(), expf()
 
@@ -57,61 +60,27 @@
 #define FlagIntersects(n, f) (((n) & (f)) > 0)  // checks if any bits in 'f' are set in 'n'.
 
 
-#if APP_CONSOLE
+function void Assertion_Fail(const char *file, const char *func, int line, const char *expr);
+function void Assertion_FailMsg(const char *file, const char *func, int line, const char *expr, const char *fmt, ...);
 
-#define Assertion_L(__file, __func, __line, expr)                                                 \
-    do {                                                                                    \
-        if (!(expr)) {                                                                      \
-            printf("%s:%s:%d [ASSERTION FAILED] %s\n", __file, __func, __line, Stringify(expr));  \
-            fflush(stdout);                                                                 \
-            __debugbreak();                                                                 \
-        }                                                                                   \
+#define Assertion_L(__file, __func, __line, expr)                                         \
+    do {                                                                                \
+        if (!(expr)) {                                                                  \
+            Assertion_Fail(__file, __func, __line, Stringify(expr));                    \
+            __debugbreak();                                                             \
+        }                                                                               \
     } while (false)
 
-#define Assertion_MsgL(__file, __func, __line, expr, ...)                                         \
-    do {                                                                                    \
-        if (!(expr)) {                                                                        \
-            printf("%s:%s:%d [ASSERTION FAILED] %s\n", __file, __func, __line, Stringify(expr));  \
-            printf("%s:%s:%d [ASSERTION FAILED] ", __file, __func, __line);                       \
-            printf(__VA_ARGS__);                                                            \
-            printf("\n");                                                                   \
-            fflush(stdout);                                                                 \
-            __debugbreak();                                                                 \
-        }                                                                                   \
-    } while (false)
-
-#define Assertion(expr) Assertion_L(__FILE__, __FUNCTION__, __LINE__, expr)
-#define Assertion_Msg(expr) Assertion_MsgL(__FILE__, __FUNCTION__, __LINE__, expr)
-
-#else
-
-// Assertion failures are shown in a modal Windows dialog so they are impossible
-// to miss when running without a console. The same text is copied to stderr
-// (which main.cpp redirects to app_log.txt) and to the debugger output.
-// Definitions live after the string buffer implementation (they use PushV).
-function void Assertion_ShowDialog(const char *file, const char *func, int line, const char *expr);
-function void Assertion_ShowDialogF(const char *file, const char *func, int line, const char *expr, const char *fmt, ...);
-
-#define Assertion_L(__file, __func, __line, expr)                                                 \
-    do {                                                                                    \
-        if (!(expr)) {                                                                      \
-            Assertion_ShowDialog(__file, __func, __line, Stringify(expr));                   \
-            __debugbreak();                                                                 \
-        }                                                                                   \
-    } while (false)
-
-#define Assertion_MsgL(__file, __func, __line, expr, ...)                                         \
-    do {                                                                                    \
-        if (!(expr)) {                                                                      \
-            Assertion_ShowDialogF(__file, __func, __line, Stringify(expr), __VA_ARGS__);     \
-            __debugbreak();                                                                 \
-        }                                                                                   \
+#define Assertion_MsgL(__file, __func, __line, expr, ...)                                 \
+    do {                                                                                \
+        if (!(expr)) {                                                                  \
+            Assertion_FailMsg(__file, __func, __line, Stringify(expr), __VA_ARGS__);    \
+            __debugbreak();                                                             \
+        }                                                                               \
     } while (false)
 
 #define Assertion(expr) Assertion_L(__FILE__, __FUNCTION__, __LINE__, expr)
 #define Assertion_Msg(expr, ...) Assertion_MsgL(__FILE__, __FUNCTION__, __LINE__, expr, __VA_ARGS__)
-
-#endif
 
 //
 //
@@ -134,6 +103,10 @@ typedef U32 B32;
 
 typedef float F32;
 typedef double F64;
+
+// Runtime assertion sink mode. Host configuration can switch it before the
+// first frame; zero-initialized configuration uses APP_CONF_CONSOLE_DEFAULT.
+global_var B8 g_assert_console = APP_CONF_CONSOLE_DEFAULT;
 
 typedef U64 USize;
 typedef U64 UIntPtr;
@@ -2139,8 +2112,6 @@ ErrorStatus_Report(ErrorStatus *err)
     Log_Write(LogLevel_Error, String8{buf.data, buf.len});
 }
 
-#if !APP_CONSOLE
-
 function void
 Assertion_ShowDialogV(const char *file, const char *func, int line, const char *expr, const char *detail)
 {
@@ -2171,20 +2142,43 @@ Assertion_ShowDialog(const char *file, const char *func, int line, const char *e
 }
 
 function void
-Assertion_ShowDialogF(const char *file, const char *func, int line, const char *expr, const char *fmt, ...)
+Assertion_Fail(const char *file, const char *func, int line, const char *expr)
 {
-    char detail[2048];
-    String8Buffer buf = String8Buffer_Fixed(detail, sizeof(detail) - 1);
-
-    va_list args;
-    va_start(args, fmt);
-    String8Buffer_PushVList(null, &buf, fmt, args);
-    va_end(args);
-
-    Assertion_ShowDialogV(file, func, line, expr, detail);
+    if(g_assert_console)
+    {
+        printf("%s:%s:%d [ASSERTION FAILED] %s\n", file, func, line, expr);
+        fflush(stdout);
+    }
+    else
+    {
+        Assertion_ShowDialog(file, func, line, expr);
+    }
 }
 
-#endif
+function void
+Assertion_FailMsg(const char *file, const char *func, int line, const char *expr, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+
+    if(g_assert_console)
+    {
+        printf("%s:%s:%d [ASSERTION FAILED] %s\n", file, func, line, expr);
+        printf("%s:%s:%d [ASSERTION FAILED] ", file, func, line);
+        vprintf(fmt, args);
+        printf("\n");
+        fflush(stdout);
+    }
+    else
+    {
+        char detail[2048];
+        String8Buffer buf = String8Buffer_Fixed(detail, sizeof(detail) - 1);
+        String8Buffer_PushVList(null, &buf, fmt, args);
+        Assertion_ShowDialogV(file, func, line, expr, detail);
+    }
+
+    va_end(args);
+}
 
 //
 //
