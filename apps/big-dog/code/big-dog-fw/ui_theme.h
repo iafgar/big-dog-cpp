@@ -1,33 +1,16 @@
 #pragma once
 
-// Dark theme tokens and small reusable styled controls (PLAN.md §8.4).
+// Theme-aware styled controls (PLAN.md §8.4). Palette tokens live in
+// ui_palette.h and are switched at runtime with Theme_SetMode / Theme_Toggle.
 
 #include "base.h"
 #include "ui_legacy.h"
-
-global_var const Vec4F32 Theme_Bg     = {0.027451f, 0.047059f, 0.086275f, 1.0f}; // #070c16
-global_var const Vec4F32 Theme_Panel  = {0.043137f, 0.070588f, 0.125490f, 1.0f}; // #0b1220
-global_var const Vec4F32 Theme_Panel2 = {0.058824f, 0.098039f, 0.168627f, 1.0f}; // #0f192b
-global_var const Vec4F32 Theme_Line   = {0.133333f, 0.200000f, 0.329412f, 1.0f}; // #223354
-global_var const Vec4F32 Theme_Text   = {0.909804f, 0.933333f, 0.976471f, 1.0f}; // #e8eef9
-global_var const Vec4F32 Theme_Muted  = {0.560784f, 0.635294f, 0.768627f, 1.0f}; // #8fa2c4
-global_var const Vec4F32 Theme_Accent = {0.219608f, 0.741176f, 0.972549f, 1.0f}; // #38bdf8
-global_var const Vec4F32 Theme_Ok     = {0.203922f, 0.827451f, 0.600000f, 1.0f}; // #34d399
-global_var const Vec4F32 Theme_Amber  = {0.984314f, 0.749020f, 0.141176f, 1.0f}; // #fbbf24
-global_var const Vec4F32 Theme_Danger = {0.984314f, 0.443137f, 0.521569f, 1.0f}; // #fb7185
-global_var const Vec4F32 Theme_Page   = {1.0f, 1.0f, 1.0f, 1.0f};               // #ffffff
+#include "ui_palette.h"
 
 // Rounded corner tokens (kept subtle on purpose).
 global_var const F32 Theme_Radius_Sm = 4.0f;
 global_var const F32 Theme_Radius_Md = 6.0f;
 global_var const F32 Theme_Radius_Lg = 8.0f;
-
-function Vec4F32
-Theme_Alpha(Vec4F32 color, F32 alpha)
-{
-    color.a = alpha;
-    return color;
-}
 
 function UI_Signal
 Theme_Button(String8 label, Vec4F32 bg, Vec4F32 border, Vec4F32 text_color, B8 disabled)
@@ -205,6 +188,8 @@ Ui_FullSelectButton(String8 label, B8 disabled)
     {
         if(disabled) UI_SetNextFlags(UI_BoxFlag_Disabled);
         UI_Box *box = UI_BoxMake(UI_BoxFlag_Clickable | UI_BoxFlag_Focusable |
+                                 UI_BoxFlag_FocusOnClick |
+                                 UI_BoxFlag_FocusRingOnClick |
                                  UI_BoxFlag_DrawBackground | UI_BoxFlag_DrawBorder |
                                  UI_BoxFlag_DrawText | UI_BoxFlag_DrawHotEffects |
                                  UI_BoxFlag_DrawActiveEffects | UI_BoxFlag_Clip,
@@ -245,7 +230,7 @@ Ui_SectionLabel(String8 text)
 function F32
 Ui_TextWidthAt(String8 text, F32 font_size)
 {
-    Font *font = UI_FontAtSize(g_ui.font_atlas, (U32)font_size);
+    Font *font = UI_FontAtSize(g_ui.font_atlas, font_size);
     if(!font || text.len == 0) return 0.0f;
     return TT_FontMeasureText(font, text).x;
 }

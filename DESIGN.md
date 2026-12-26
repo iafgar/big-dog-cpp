@@ -110,7 +110,8 @@ El framework debe poder ejecutarse y verificarse sin un humano delante:
 - Immediate mode con cache de cajas por key.
 - La interacción usa la geometría del frame anterior; el dibujo usa la actual.
 - Layout propio (column/row/overlay, tamaños pixel/texto/porcentaje/fill).
-- Texto con atlas de fuente + fila blanca para geometría sólida.
+- Texto con caché dinámica de glifos FreeType sobre una página R8 (tamaños `F32`,
+  subpixel horizontal, fallback de caras y composición en lineal).
 
 ## 10. Errores y logging
 

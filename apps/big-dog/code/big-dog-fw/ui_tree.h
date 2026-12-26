@@ -117,7 +117,7 @@ UI_TreeRenameRow(UI_TreeRename *state, UI_Key input_key, F32 pad_left, F32 font_
                                              UI_Fill(1.0f, 0.0f), UI_Px(28.0f, 0.0f));
                 if(state->focus_pending && sig.box)
                 {
-                    UI_FocusSet(sig.box->key, false);
+                    UI_FocusSet(sig.box->key);
                     state->focus_pending = false;
                 }
                 if(sig.box && (UI_SigPressed(sig) ||

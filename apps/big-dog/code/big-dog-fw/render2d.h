@@ -65,6 +65,7 @@ struct R_DrawList
     U64 cmd_cap;
 
     F32 width, height;
+    F32 pixel_scale; // logical -> device pixel factor for backend scissor/output
     S32 clip[4];
     R_Texture *font_texture; // default texture for text
     R_Texture *texture;      // texture of the command being filled
@@ -114,6 +115,7 @@ R_Begin(R_DrawList *dl, Arena *arena, F32 width, F32 height, R_Texture *font_tex
     dl->arena = arena;
     dl->width = width;
     dl->height = height;
+    dl->pixel_scale = 1.0f;
     dl->font_texture = font_texture;
     dl->texture = font_texture;
     dl->white_uv = Rng2F32_Make(V2(0.0f, 0.0f), V2(0.0f, 0.0f));
@@ -730,6 +732,85 @@ R_PushPolygonFill(R_DrawList *dl, Vec2F32 *points, U32 count, Vec4F32 color)
     return true;
 }
 
+// Core text emission shared by the native and scaled variants. `text` must be
+// a complete UTF-8 slice (callers slice max_bytes before calling).
+function F32
+R_PushTextEx(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, F32 scale, Vec4F32 color)
+{
+    if(!font || !font->atlas || text.len == 0 || color.a <= 0.0f || scale <= 0.0f)
+    {
+        return x;
+    }
+
+    R_SetTexture(dl, dl->font_texture);
+
+    Font_TextIter it;
+    Font_TextIterInit(&it, font, text, scale);
+
+    Font_Atlas *atlas = font->atlas;
+    F32 inv_w = 1.0f / (F32)atlas->width;
+    F32 inv_h = 1.0f / (F32)atlas->height;
+    F32 ui_scale = atlas->ui_scale;
+    F32 inv_ui_scale = 1.0f / ui_scale;
+    F32 pen_x = x;
+    F32 pen_y = baseline_y;
+
+    Font_TextItem item;
+    while(Font_TextIterNext(&it, &item))
+    {
+        if(item.flags & FONT_ITEM_NEWLINE)
+        {
+            pen_x = x;
+            pen_y += font->line_height * scale;
+            continue;
+        }
+
+        // Pen position after kerning. The subpixel bucket and the quad origin
+        // are computed in device pixels so glyph bitmaps land 1:1 on the
+        // physical pixel grid; quads are emitted back in logical units.
+        F32 glyph_pen_x = pen_x + item.kern;
+        F32 dev_pen_x = glyph_pen_x * ui_scale;
+        F32 floor_x = Floor(dev_pen_x);
+        F32 frac = dev_pen_x - floor_x;
+        U32 bucket = (U32)Floor(frac * 4.0f + 0.5f);
+        F32 base_x = floor_x;
+        if(bucket >= 4u)
+        {
+            bucket = 0u;
+            base_x += 1.0f;
+        }
+
+        Font_RasterEntry *raster = Font_GetRaster(atlas, item.face_index, item.glyph_id,
+                                                  it.px64, (U8)bucket);
+        if(raster && raster->w > 0 && raster->h > 0)
+        {
+            // Snap the baseline to the device pixel grid vertically.
+            F32 base_y = Floor(pen_y * ui_scale + 0.5f);
+            F32 dev_qx0 = base_x + (F32)raster->offset_x;
+            F32 dev_qy0 = base_y - (F32)raster->offset_y;
+
+            F32 qx0 = dev_qx0 * inv_ui_scale;
+            F32 qy0 = dev_qy0 * inv_ui_scale;
+            F32 qx1 = (dev_qx0 + (F32)raster->w) * inv_ui_scale;
+            F32 qy1 = (dev_qy0 + (F32)raster->h) * inv_ui_scale;
+
+            Rng2F32 rect = Rng2F32_Make(V2(qx0, qy0), V2(qx1, qy1));
+            Rng2F32 uv = Rng2F32_Make(
+                V2((F32)raster->x * inv_w, (F32)raster->y * inv_h),
+                V2((F32)(raster->x + raster->w) * inv_w,
+                   (F32)(raster->y + raster->h) * inv_h));
+
+            // tex_weight 2 = single-channel coverage sampled from the font page
+            R_PushQuadUV(dl, rect, uv, color, 2.0f);
+        }
+
+        // advance already includes kerning
+        pen_x += item.advance;
+    }
+
+    return pen_x;
+}
+
 // draws text[0..max_bytes) and returns the final pen x. '\n' starts a new line.
 function F32
 R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, USize max_bytes, Vec4F32 color)
@@ -744,84 +825,7 @@ R_PushTextRange(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text,
         max_bytes = text.len;
     }
 
-    R_SetTexture(dl, dl->font_texture);
-
-    F32 pen_x = x;
-    F32 pen_y = baseline_y;
-    U32 previous = 0;
-
-    USize i = 0;
-    while(i < max_bytes)
-    {
-        if(text.data[i] == '\n')
-        {
-            i += 1;
-            pen_x = x;
-            pen_y += font->line_height;
-            previous = 0;
-            continue;
-        }
-
-        if(text.data[i] == '\r')
-        {
-            i += 1;
-            continue;
-        }
-
-        USize size = 0;
-        Codepoint cp = String8_DecodeAt(text, i, &size);
-        i += size;
-
-        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
-        if(!glyph)
-        {
-            cp = '?';
-            glyph = TT_FontGetGlyph(font, cp);
-        }
-
-        if(!glyph)
-        {
-            previous = 0;
-            continue;
-        }
-
-        if(previous)
-        {
-            pen_x += TT_FontGetKerning(font, previous, cp);
-        }
-
-        F32 draw_x = pen_x;
-        F32 draw_y = pen_y;
-        stbtt_aligned_quad q = {};
-
-        stbtt_GetPackedQuad(
-            &glyph->packed,
-            (int)font->atlas_width,
-            (int)font->atlas_height,
-            0,
-            &draw_x,
-            &draw_y,
-            &q,
-            1);
-
-        // advance deterministically (same math as TT_FontMeasureText and
-        // R_TextXFromIndex) so carets and selections line up with the glyphs.
-        pen_x += glyph->advance;
-        previous = cp;
-
-        // empty glyphs (e.g. spaces) still advance the pen, but need no quad.
-        if(glyph->packed.x1 == glyph->packed.x0 ||
-           glyph->packed.y1 == glyph->packed.y0)
-        {
-            continue;
-        }
-
-        Rng2F32 rect = Rng2F32_Make(V2(q.x0, q.y0), V2(q.x1, q.y1));
-        Rng2F32 uv = Rng2F32_Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
-        R_PushQuadUV(dl, rect, uv, color, 1.0f);
-    }
-
-    return pen_x;
+    return R_PushTextEx(dl, font, x, baseline_y, String8_Prefix(text, max_bytes), 1.0f, color);
 }
 
 // x is the left edge, baseline_y is the text baseline. '\n' starts a new line.
@@ -831,229 +835,96 @@ R_PushText(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, Vec4
     R_PushTextRange(dl, font, x, baseline_y, text, text.len, color);
 }
 
-// Same as R_PushText but scales the glyph quads around the pen/baseline. Used
-// for world text (building labels) that must follow the camera zoom. The atlas
-// stays at its native size; only the emitted geometry changes.
+// Same as R_PushText but scales the layout and rasterizes glyphs at the
+// effective pixel size (font->size * scale) instead of magnifying a baked
+// bitmap. Used for world text that follows camera zoom.
 function F32
 R_PushTextScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 text, F32 scale, Vec4F32 color)
 {
-    if(!font || text.len == 0 || color.a <= 0.0f || scale <= 0.0f)
-    {
-        return x;
-    }
-
-    R_SetTexture(dl, dl->font_texture);
-
-    F32 pen_x = x;
-    F32 pen_y = baseline_y;
-    U32 previous = 0;
-
-    USize i = 0;
-    while(i < text.len)
-    {
-        if(text.data[i] == '\n')
-        {
-            i += 1;
-            pen_x = x;
-            pen_y += font->line_height * scale;
-            previous = 0;
-            continue;
-        }
-
-        if(text.data[i] == '\r')
-        {
-            i += 1;
-            continue;
-        }
-
-        USize size = 0;
-        Codepoint cp = String8_DecodeAt(text, i, &size);
-        i += size;
-
-        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
-        if(!glyph)
-        {
-            cp = '?';
-            glyph = TT_FontGetGlyph(font, cp);
-        }
-
-        if(!glyph)
-        {
-            previous = 0;
-            continue;
-        }
-
-        if(previous)
-        {
-            pen_x += TT_FontGetKerning(font, previous, cp) * scale;
-        }
-
-        F32 draw_x = pen_x;
-        F32 draw_y = pen_y;
-        stbtt_aligned_quad q = {};
-
-        // align_to_integer = 0: with a scale the rounding would add jitter.
-        stbtt_GetPackedQuad(
-            &glyph->packed,
-            (int)font->atlas_width,
-            (int)font->atlas_height,
-            0,
-            &draw_x,
-            &draw_y,
-            &q,
-            0);
-
-        F32 qx0 = pen_x + (q.x0 - pen_x) * scale;
-        F32 qx1 = pen_x + (q.x1 - pen_x) * scale;
-        F32 qy0 = pen_y + (q.y0 - pen_y) * scale;
-        F32 qy1 = pen_y + (q.y1 - pen_y) * scale;
-
-        pen_x += glyph->advance * scale;
-        previous = cp;
-
-        if(glyph->packed.x1 == glyph->packed.x0 ||
-           glyph->packed.y1 == glyph->packed.y0)
-        {
-            continue;
-        }
-
-        Rng2F32 rect = Rng2F32_Make(V2(qx0, qy0), V2(qx1, qy1));
-        Rng2F32 uv = Rng2F32_Make(V2(q.s0, q.t0), V2(q.s1, q.t1));
-        R_PushQuadUV(dl, rect, uv, color, 1.0f);
-    }
-
-    return pen_x;
+    return R_PushTextEx(dl, font, x, baseline_y, text, scale, color);
 }
 
 // x position reached after laying out text[0..byte_index). stops at '\n'.
 function F32
 R_TextXFromIndex(Font *font, F32 x, String8 text, USize byte_index)
 {
-    F32 pen_x = x;
-    U32 previous = 0;
+    if(!font || text.len == 0 || byte_index == 0)
+    {
+        return x;
+    }
 
     if(byte_index > text.len) byte_index = text.len;
 
-    USize i = 0;
-    while(i < byte_index)
+    Font_TextIter it;
+    Font_TextIterInit(&it, font, text, 1.0f);
+
+    Font_TextItem item;
+    F32 pen_x = x;
+    while(Font_TextIterNext(&it, &item))
     {
-        if(text.data[i] == '\n' || text.data[i] == '\r') break;
-
-        USize size = 0;
-        Codepoint cp = String8_DecodeAt(text, i, &size);
-        i += size;
-
-        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
-        if(!glyph)
+        if(item.flags & FONT_ITEM_NEWLINE)
         {
-            cp = '?';
-            glyph = TT_FontGetGlyph(font, cp);
+            break;
         }
-        if(!glyph)
+        if(item.byte_start >= byte_index)
         {
-            previous = 0;
-            continue;
+            break;
         }
-
-        if(previous)
-        {
-            pen_x += TT_FontGetKerning(font, previous, cp);
-        }
-
-        pen_x += glyph->advance;
-        previous = cp;
+        pen_x += item.advance;
     }
 
     return pen_x;
 }
 
 // draws one line (no '\n') with "..." when it exceeds max_width. scale is the
-// text scale (1 = native glyph size, rounded like R_PushTextRange).
+// text scale (1 = native glyph size).
 function void
 R_PushTextLineClipped(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, String8 line, F32 max_width, F32 scale, Vec4F32 color)
 {
-    F32 line_width = TT_FontMeasureText(font, line).x * scale;
-    if(line_width <= max_width)
+    if(!font)
     {
-        if(scale == 1.0f)
-        {
-            R_PushTextRange(dl, font, x, baseline_y, line, line.len, color);
-        }
-        else
-        {
-            R_PushTextScaled(dl, font, x, baseline_y, line, scale, color);
-        }
         return;
     }
 
-    F32 ellipsis_width = TT_FontGetStringWidth(font, "...") * scale;
+    F32 line_width = TT_FontMeasureText(font, line).x * scale;
+    if(line_width <= max_width)
+    {
+        R_PushTextEx(dl, font, x, baseline_y, line, scale, color);
+        return;
+    }
+
+    F32 ellipsis_width = TT_FontMeasureText(font, S("...")).x * scale;
 
     if(max_width <= ellipsis_width)
     {
-        if(scale == 1.0f)
-        {
-            R_PushTextRange(dl, font, x, baseline_y, S("..."), 3, color);
-        }
-        else
-        {
-            R_PushTextScaled(dl, font, x, baseline_y, S("..."), scale, color);
-        }
+        R_PushTextEx(dl, font, x, baseline_y, S("..."), scale, color);
         return;
     }
 
     F32 limit = max_width - ellipsis_width;
     F32 pen = 0.0f;
     USize cut = 0;
-    U32 previous = 0;
 
-    while(cut < line.len)
+    Font_TextIter it;
+    Font_TextIterInit(&it, font, line, scale);
+
+    Font_TextItem item;
+    while(Font_TextIterNext(&it, &item))
     {
-        if(line.data[cut] == '\n' || line.data[cut] == '\r')
+        if(item.flags & FONT_ITEM_NEWLINE)
         {
             break;
         }
-
-        USize size = 0;
-        Codepoint cp = String8_DecodeAt(line, cut, &size);
-        USize next = cut + size;
-
-        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
-        if(!glyph)
-        {
-            cp = '?';
-            glyph = TT_FontGetGlyph(font, cp);
-        }
-
-        if(!glyph)
-        {
-            cut = next;
-            previous = 0;
-            continue;
-        }
-
-        F32 advance = (glyph->advance + (previous ? TT_FontGetKerning(font, previous, cp) : 0.0f)) * scale;
-
-        if(pen + advance > limit)
+        if(pen + item.advance > limit)
         {
             break;
         }
-
-        pen += advance;
-        previous = cp;
-        cut = next;
+        pen += item.advance;
+        cut = item.byte_start + item.byte_len;
     }
 
-    F32 end_x;
-    if(scale == 1.0f)
-    {
-        end_x = R_PushTextRange(dl, font, x, baseline_y, line, cut, color);
-        R_PushTextRange(dl, font, end_x, baseline_y, S("..."), 3, color);
-    }
-    else
-    {
-        end_x = R_PushTextScaled(dl, font, x, baseline_y, String8_Prefix(line, cut), scale, color);
-        R_PushTextScaled(dl, font, end_x, baseline_y, S("..."), scale, color);
-    }
+    F32 end_x = R_PushTextEx(dl, font, x, baseline_y, String8_Prefix(line, cut), scale, color);
+    R_PushTextEx(dl, font, end_x, baseline_y, S("..."), scale, color);
 }
 
 // same as R_PushText, but cuts each line with "..." when it does not fit in
@@ -1068,14 +939,7 @@ R_PushTextClippedScaled(R_DrawList *dl, Font *font, F32 x, F32 baseline_y, Strin
 
     if(TT_FontMeasureText(font, text).x * scale <= max_width)
     {
-        if(scale == 1.0f)
-        {
-            R_PushTextRange(dl, font, x, baseline_y, text, text.len, color);
-        }
-        else
-        {
-            R_PushTextScaled(dl, font, x, baseline_y, text, scale, color);
-        }
+        R_PushTextEx(dl, font, x, baseline_y, text, scale, color);
         return;
     }
 

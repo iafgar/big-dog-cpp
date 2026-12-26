@@ -114,7 +114,7 @@ UI_PushImageBandLabel(R_DrawList *dl, Rng2F32 bounds, Rng2F32 band, String8 labe
     F32 x = Clamp(bounds.p0.x + 4.0f, band.p0.x, Max(bounds.p0.x + 4.0f, bounds.p1.x - w - 4.0f));
     F32 y = band.p0.y > bounds.p0.y + 22.0f ? band.p0.y - h - 3.0f : Min(bounds.p1.y - h - 3.0f, band.p1.y + 3.0f);
     Rng2F32 pill = Rng2F32_FromXYWH(x, y, w, h);
-    R_PushRoundRect(dl, pill, 3.0f, V4(0.04f, 0.07f, 0.13f, 0.88f));
+    R_PushRoundRect(dl, pill, 3.0f, Theme_Alpha(Theme_Panel, 0.90f));
     R_PushRect(dl, Rng2F32_FromXYWH(x, y, 3.0f, h), color);
     F32 baseline = y + (h + (font->ascent - font->descent)) * 0.5f - 1.0f;
     R_PushTextClipped(dl, font, x + 6.0f, baseline, label, w - 9.0f, Theme_Text);

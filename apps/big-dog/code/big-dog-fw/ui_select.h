@@ -53,8 +53,65 @@ UI_Select(UI_Key key, String8 trigger_label, const UI_SelectOption *options,
                                          (int)trigger_label.len, (char *)trigger_label.data,
                                          (unsigned long long)key.v);
     UI_Signal trigger = Ui_FullSelectButton(trigger_key, false);
-    if(!trigger.box || !UI_DropdownToggle(trigger)) return result;
+    if(!trigger.box) return result;
 
+    // Up/down changes the selected option while the trigger keeps focus. The
+    // key events are consumed so focus navigation does not also move away.
+    B8 trigger_focused = (B8)UI_KeyMatch(trigger.box->key, g_ui.focus_key);
+    if(trigger_focused && option_count > 0)
+    {
+        S32 current_index = -1;
+        for(U32 i = 0; i < option_count; i += 1)
+        {
+            if(options[i].value == selected_value)
+            {
+                current_index = (S32)i;
+                break;
+            }
+        }
+
+        S32 max_index = (S32)option_count - 1;
+        for(U32 i = 0; i < g_ui.event_count; i += 1)
+        {
+            if(g_ui.event_eaten[i]) continue;
+
+            UI_Event *ev = &g_ui.events[i];
+            if(ev->kind != UI_EventKind_Key) continue;
+
+            S32 step = 0;
+            if(ev->key == VK_UP) step = -1;
+            else if(ev->key == VK_DOWN) step = 1;
+            B8 arrow_key = step != 0;
+            if(!arrow_key) continue;
+
+            S32 next_index = current_index;
+            if(current_index < 0)
+            {
+                next_index = (step > 0) ? 0 : max_index;
+            }
+            else
+            {
+                next_index = current_index + step;
+                if(next_index < 0) next_index = 0;
+                if(next_index > max_index) next_index = max_index;
+            }
+
+            if(next_index != current_index)
+            {
+                current_index = next_index;
+                result.changed = true;
+                result.value = options[next_index].value;
+                result.index = next_index;
+            }
+
+            g_ui.event_eaten[i] = true;
+            g_ui.key_events_eaten += 1;
+        }
+    }
+
+    if(!UI_DropdownToggle(trigger)) return result;
+
+    U64 effective_selected = result.changed ? result.value : selected_value;
     Vec2F32 anchor = V2(trigger.box->rect.p0.x, trigger.box->rect.p1.y + 2.0f);
     UI_Key popup_key = UI_KeyFromString(trigger.box->key, S("###popup"));
     UI_Box *popup = UI_PopupBegin(popup_key, anchor);
@@ -71,7 +128,7 @@ UI_Select(UI_Key key, String8 trigger_label, const UI_SelectOption *options,
             for(U32 i = 0; i < option_count; i += 1)
             {
                 UI_SelectOption option = options[i];
-                B8 selected = (option.value == selected_value);
+                B8 selected = (option.value == effective_selected);
 
                 UI_SetNextPrefSize(Axis2_X, UI_Px(opt.width, 0.0f));
                 UI_SetNextPrefSize(Axis2_Y, UI_SizeAuto());
@@ -98,6 +155,7 @@ UI_Select(UI_Key key, String8 trigger_label, const UI_SelectOption *options,
                         result.changed = true;
                         result.value = option.value;
                         result.index = (S32)i;
+                        UI_FocusSet(trigger.box->key);
                         g_ui.open_popup_key = UI_KeyZero();
                     }
                 }

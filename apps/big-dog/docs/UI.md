@@ -10,6 +10,11 @@ El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración
 
 ## 1. Idea general
 
+- **Tema en runtime** (`ui_palette.h`): los tokens `Theme_*` son estado mutable;
+  `Theme_SetMode(ThemeMode_Light/Dark)` o `Theme_Toggle()` cambian la paleta y el
+  clear color del renderer. El modo claro es el default y el modo oscuro se activa
+  desde el checkbox "Modo oscuro" del demo. `UI_FontFace`/`UI_TextSize` y el resto de
+  estilos se reconstruyen cada frame con los tokens vigentes.
 - **Immediate mode + cache por key.** Cada frame el código de la aplicación ("builder")
   vuelve a declarar el árbol de cajas llamando a `UI_BoxMake` y a los helpers de widgets.
   Las cajas no se guardan en variables globales: se buscan en una tabla `key -> UI_Box`.
@@ -207,10 +212,10 @@ En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layo
 `DrawBorder`, `DrawText`, `Clip`, `Scroll*`, `AllowOverflow*`, etc.) están en
 `ui_legacy.h` y se retiran a medida que migramos:
 
-- Comportamiento: `Clickable`, `Disabled`, `Focusable`, `CapturePointer`,
-  `PointerPassthrough`, `KeepOnScreen`, `FloatingX/Y` (y `Floating`),
-  `SkipViewOffX/Y`, `Slider`, `CheckMark`, `TextInput`, `TextMultiline`,
-  `DisableTrunc`, `DrawGrip`, `TableBody`.
+- Comportamiento: `Clickable`, `Disabled`, `Focusable`, `FocusOnClick`,
+  `FocusRingOnClick`, `CapturePointer`, `PointerPassthrough`, `KeepOnScreen`,
+  `FloatingX/Y` (y `Floating`), `SkipViewOffX/Y`, `Slider`, `CheckMark`, `TextInput`,
+  `TextMultiline`, `DisableTrunc`, `DrawGrip`, `TableBody`.
 - Internos (no usar en código nuevo): `InternalDraw*`, `InternalClip`,
   `InternalScroll*`, `InternalAllowOverflow*`, `InternalLayoutRow`,
   `InternalTextCenter`, `InternalTextRight`, `InternalScrollbar*`,
@@ -293,10 +298,12 @@ En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layo
 - Drop shadow (si está el flag) se pinta fuera del clip propio pero dentro del del padre.
 - Orden de pintado del box: background → imagen (`InternalDrawImage`) → `custom_draw` →
   scrollbar/slider/check → borde → grip → texto → hijos → focus ring.
-- Focus ring: solo se dibuja para foco de teclado/accesibilidad (`focus_key` +
-  `focus_visible`). Se pinta al final, después de los hijos, sobre el `rect` exterior del
-  box (mismo radio y grosor), para que coincida con su tamaño y no quede tapado ni
-  atravesando el contenido. Un click de mouse enfoca el box pero no activa el anillo.
+- Focus ring: se dibuja para foco de teclado/accesibilidad (`focus_key` +
+  `accessibility_mode`), o para widgets con `FocusRingOnClick` desde que tienen foco.
+  Se pinta al final, después de los hijos, sobre el `rect` exterior del box (mismo radio
+  y grosor), para que coincida con su tamaño y no quede tapado ni atravesando el
+  contenido. Un click de mouse solo activa el anillo si el widget tiene
+  `FocusRingOnClick`.
 - Borde: `UI_SetNextBorders(insets)` dibuja tiras por lado con un color uniforme. Si los
   cuatro anchos son iguales y `corner_radius > 0`, usa el contorno redondeado existente;
   si los anchos son distintos, se dibuja recto por ahora (ver §13). El borde se dibuja
@@ -304,7 +311,12 @@ En `ui.h` quedan los flags de comportamiento y los bits internos de pintado/layo
 - `custom_draw(dl, box, rect, clip, user)` permite dibujo arbitrario sin salir del
   sistema (lo usan canvas, color picker, scrollbars de canvas, etc.).
 - Texto: `UI_TextLabelDraw` o `UI_TextBoxDraw` si es `TextInput`; usa `box->font`
-  resuelto por `font_size`.
+  resuelto por `(font_face, font_size)` (`F32` en píxeles lógicos 6..128; FreeType
+  rasteriza al tamaño efectivo de dispositivo `size * ui_scale`). `UI_FontFace(idx)` /
+  `UI_SetNextFontFace(idx)` eligen la cara primaria dentro del `Font_Atlas` (el panel de
+  textos del demo carga varias fuentes del sistema y las ofrece en un `UI_Select`). El
+  caret y el hit-test usan `R_TextXFromIndex` / `Font_TextIter`, la misma matemática que
+  el dibujo.
 
 Las capas se pintan completas en orden: `root`, `popup_root`, `tooltip_root`.
 
@@ -320,7 +332,7 @@ Las capas se pintan completas en orden: `root`, `popup_root`, `tooltip_root`.
   mods, o `Text` con codepoint), up to `UI_MAX_EVENTS` (256). Se marcan como consumidos
   en `event_eaten[]`; `key_events_eaten` y `accept_eaten` avisan que un widget ya los usó.
 - `time`, `dt`, `focus_lost` (si se pierde foco, se limpian `focus_key`,
-  `focus_visible` y `active_key`).
+  `accessibility_mode` y `active_key`).
 
 ### Occlusión: `UI_PointerOwnerResolve` (en `UI_Begin`)
 
@@ -343,11 +355,13 @@ transparente. `UI_WantsKeyboard()` indica si la UI ya consumió teclado o hay un
   el orden de pintado (el de más arriba gana).
 - **Active**: si hay `left_pressed` y `hot_key` no es cero, `active_key = hot_key` y se
   guarda `drag_start`; se limpia en `left_released`.
-- **Focus**: click sobre un box `Focusable` lo enfoca sin mostrar focus ring; Tab/flechas
-  mueven el foco entre boxes focusable en orden de build (salvo que un widget haya comido
-  teclas) y activan `focus_visible` para dibujar el anillo de foco por teclado. Enter/space
-  sobre un focusable no-TextInput emite `Pressed | Clicked`. Los botones `-`/`+` del canvas
-  conservan el foco al ser clickeados (no lo devuelven al viewport).
+- **Focus**: `focus_key` es el foco de teclado/edición. Un click de mouse limpia el foco
+  previo y solo lo asigna a widgets con `FocusOnClick` (text inputs, slider, color picker,
+  canvas, tabla); botones, checkboxes y similares no retienen foco tras click. Tab/flechas
+  recorren los boxes `Focusable` en orden de build (salvo que un widget haya comido teclas)
+  y activan `accessibility_mode` para dibujar el anillo por teclado; Enter/space sobre un
+  focusable no-TextInput emite `Pressed | Clicked` solo en ese modo. Los botones `-`/`+`
+  del canvas devuelven el foco al viewport al activarse (por mouse o teclado).
 
 ### Señales (`UI_Signal`)
 
@@ -438,12 +452,16 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
 - Superficie interactiva con cámara propia: `UI_CanvasState` guarda `view_origin`,
   `zoom` y estado de gestos (click vs pan, drag de scrollbar).
 - `UI_Canvas(key, &state, opt, draw_cb, user)` construye el box con `custom_draw`, maneja
-  zoom (rueda, `UI_CANVAS_ZOOM_STEP`), pan (drag con umbral), scrollbars y llama al
-  callback de dibujo con `UI_CanvasView` y `clip`. Coordenadas de usuario en unidades de
-  mundo; helpers `UI_CanvasWorldToScreen`, `UI_CanvasScreenToWorld`,
-  `UI_CanvasWorldRectToScreen`, `UI_CanvasViewMake`.
+  pan (drag con umbral), scrollbars y llama al callback de dibujo con `UI_CanvasView` y
+  `clip`. Coordenadas de usuario en unidades de mundo; helpers
+  `UI_CanvasWorldToScreen`, `UI_CanvasScreenToWorld`, `UI_CanvasWorldRectToScreen`,
+  `UI_CanvasViewMake`.
 - `UI_CanvasOpt`: `world_bounds`, `background` (`UI_Background` con color/imagen),
-  `fit_on_init`.
+  `fit_on_init`, `zoom_enabled`. Si `zoom_enabled` está activo, el canvas habilita zoom
+  con rueda, teclado (`-`/`+` y menos/más del teclado numérico) cuando tiene foco, y el
+  overlay de controles `-`/`+`/porcentaje; si está apagado, todo eso queda deshabilitado
+  (el canvas puede seguir usando el zoom fijo del fit y el pan). Los botones del overlay
+  devuelven el foco al viewport al activarse.
 - `UI_CanvasInput` informa `hovered`, `focused`, `clicked`, `panning`, mouse en pantalla.
 
 ### Popups y tooltips
@@ -689,7 +707,9 @@ Headers de widgets:
   borde de error y `UI_TextInput` asociado). El llamador posee el `UI_TextEdit`, la
   validación y el sync con el modelo.
 - `ui_select.h`: `UI_SelectOption`, `UI_SelectOpt`, `UI_Select`/`UI_SelectResult`
-  (trigger full-width + popup de opciones con valor seleccionado y cierre de popup).
+  (trigger full-width + popup de opciones con valor seleccionado y cierre de popup). El
+  trigger conserva foco y anillo (`FocusRingOnClick`) al clickearse o al elegir una
+  opción, y `↑`/`↓` cambian la opción manteniendo el foco (sin moverlo a otro widget).
 - `ui_tabs.h`: `UI_TabStripOpt`, `UI_TabStripBegin`/`UI_TabStripEnd`,
   `UI_TabStripScrollBegin`/`UI_TabStripScrollEnd`, `UI_TabItem`/`UI_TabItemResult`
   (pestaña con label, estado activo, punto de estado y botón cerrar). La app provee

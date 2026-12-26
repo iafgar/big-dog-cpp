@@ -11,7 +11,7 @@ Nunca llevar a cabo operaciones destructivas como `git reset --hard` sin aprovac
 ```c
 B8 draw_focus_ring = (box->flags & UI_BoxFlag_Focusable) &&
                      UI_KeyMatch(box->key, g_ui.focus_key) &&
-                     g_ui.focus_visible;
+                     g_ui.accessibility_mode;
 if(draw_focus_ring)
 {
     // ...

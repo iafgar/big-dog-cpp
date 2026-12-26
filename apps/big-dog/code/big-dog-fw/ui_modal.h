@@ -35,7 +35,7 @@ UI_ModalOptDefault(void)
     opt.pad_x = 18.0f;
     opt.pad_y = 16.0f;
     opt.gap = 8.0f;
-    opt.dim_color = Theme_Alpha(Theme_Bg, 0.74f);
+    opt.dim_color = Theme_Dim;
     return opt;
 }
 
@@ -66,8 +66,8 @@ UI_ModalBegin(UI_Key key, UI_ModalOpt opt)
         UI_SetNextLayoutKind(UI_Layout_Column);
         UI_SetNextGap(opt.gap);
         UI_SetNextCornerRadius(Theme_Radius_Lg);
-        UI_SetNextShadow(6.0f, 20.0f, 0.36f);
-        UI_SetNextBg(Theme_Panel2);
+        UI_SetNextShadow(6.0f, 20.0f, 0.30f);
+        UI_SetNextBg(Theme_Panel);
         UI_SetNextBorderColor(Theme_Line);
         UI_Box *panel = UI_BoxMakeFromKey(UI_BoxFlag_DrawBackground | UI_BoxFlag_DrawBorder |
                                               UI_BoxFlag_Clip,
@@ -92,7 +92,7 @@ UI_ConfirmDialog(UI_Key key, String8 title, String8 message, String8 confirm_lab
     opt.min_width = 400.0f;
     opt.max_width = 680.0f;
     opt.side_margin = 80.0f;
-    opt.dim_color = Theme_Alpha(Theme_Bg, 0.72f);
+    opt.dim_color = Theme_Dim;
     UI_ModalBegin(key, opt);
     UI_ModalResult result = UI_ModalResult_None;
 
@@ -155,7 +155,7 @@ UI_TextPromptDialog(UI_Key key, String8 title, String8 label, UI_TextEdit *edit,
                                          UI_Fill(1.0f, 0.0f), UI_Px(34.0f, 0.0f));
             if(focus_pending && *focus_pending && sig.box)
             {
-                UI_FocusSet(sig.box->key, false);
+                UI_FocusSet(sig.box->key);
                 *focus_pending = false;
             }
         }
