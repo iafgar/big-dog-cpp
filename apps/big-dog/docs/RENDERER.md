@@ -135,46 +135,61 @@ Notas:
 
 ## 5. Texto y fuentes (`font.h`)
 
-### Atlas y `Font`
+FreeType 2.13.3 vendorizado en `code/big-dog-fw/deps/freetype/` (ver su `README.md`):
+amalgamado en el mismo TU (`ft_impl.h` incluido desde `main.cpp`), con `build.bat`
+solo añadiendo el `/I` de sus cabeceras. La memoria interna de FreeType vive en un
+pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por frame.
 
-- `Font_Atlas` contiene el bitmap de todas las tallas soportadas (`FONT_SIZE_MIN = 10` a
-  `FONT_SIZE_MAX = 26`) en un único atlas `1024 x 2048` (RGB/gris). Cada `Font` (uno por
-  tamaño, `atlas->fonts[size - FONT_SIZE_MIN]`) guarda métricas (`ascent`, `descent`,
-  `line_gap`, `line_height`, `scale`, `size`) y la tabla de `Font_Glyph` con el
-  `stbtt_packedchar` + avances/coordenadas.
-- Las `FONT_ATLAS_WHITE_ROWS` (4) filas inferiores del atlas se rellenan de blanco sólido
-  para dibujar geometría sólida por el pipeline de texto (compatibilidad con `white_uv`);
-  la UI actual usa `tex_weight = 0` para rects.
-- `TT_FontAtlasLoad(arena, filepath, &atlas, &err)` carga con `stb_truetype`, aplica
-  contraste de alpha (`FONT_ALPHA_CONTRAST`) y empaqueta. **Importante:** `Font.info`
-  apunta al blob de la fuente, así que el arena dueño del archivo debe sobrevivir al
-  atlas (la función deja la arena temporal abierta a propósito).
-- `TT_FontAtSize(atlas, size)` devuelve el `Font*` clampeado al rango válido;
-  `TT_FontGetGlyph(font, codepoint)`; `TT_FontGetKerning(font, left, right)`.
-- Medición: `TT_FontMeasureString`, `TT_FontMeasureText(font, String8)` (multi-línea,
-  length-bounded, sin `\0`), `TT_FontGetStringWidth`, `TT_FontGetTextWidth`.
-- En `main.cpp` el atlas se sube como `g_font_texture` (mismo `srv` que `g_font.srv`, con
-  sampler linear de `blit_sampler`). No se re-sube por frame.
+### Atlas, caras y caché
 
-### Emisión de texto
+- `Font_Atlas` es la biblioteca (`FT_Library`) más una cadena de hasta
+  `FONT_MAX_FACES` caras (face 0 = primaria; `TT_FontAtlasAddFace` añade fallbacks).
+  Los blobs se cargan con `Platform_FileLoad` y `FT_New_Memory_Face` (soporta `.ttc`).
+- Una única página R8 (`FONT_ATLAS_PAGE_SIZE = 2048`, `bitmap/width/height`) con packer
+  shelf y 1 px de padding por glifo. No hay filas blancas: la geometría sólida usa
+  `tex_weight = 0`.
+- `TT_FontAtSize(atlas, size)` / `TT_FontAtSizeFace(atlas, face, size)` crean o
+  retornan un `Font` por (cara primaria, tamaño lógico pedido `F32`, 6..128) con
+  métricas `F32` en píxeles lógicos (`ascent`, `descent` negativo, `line_gap`,
+  `line_height`). El raster usa `px64 = size * ui_scale * 64` (tamaño exacto 26.6
+  en píxeles de dispositivo); `TT_FontAtlasSetScale` fija `ui_scale` (DPI/96) y
+  resetea página, cachés y records.
+- Rasterizado: `FT_Load_Glyph` + `FT_Render_Glyph(NORMAL)` con `FT_LOAD_TARGET_LIGHT`;
+  el pen horizontal se cuantiza a buckets de 1/4 px **en píxeles de dispositivo** y
+  ese offset se hornea con `FT_Set_Transform` en el bitmap. Se cachea por
+  `(face, px64, glyph_id, bucket)`. Los avances y el kerning (`FT_Get_Kerning`,
+  `kern` legacy + GPOS básico TrueType vía `TT_CONFIG_OPTION_GPOS_KERNING`) se
+  consultan sin hint en píxeles de dispositivo y se convierten a lógicos con
+  `1 / ui_scale`.
+- Cachés en tablas open-addressing con tope (`metrics`, `rasters`, `kerns`,
+  `codepoints`); se vacían al llenarse sin invalidar la página. Si se acaba el espacio
+  de la página se marca `overflow` y `TT_FontAtlasBeginFrame` (llamado una vez por frame
+  en `main.cpp`) resetea página y cachés antes de construir el frame siguiente.
+- Resolución de codepoint: primero la cara primaria del `Font`; si no tiene el
+  glifo se prueban las demás caras de la cadena y, si ninguna lo tiene, se usa el
+  glifo 0 (`.notdef`) de la cara primaria. `TT_FontMeasureText`,
+  `TT_FontGetStringWidth` y `TT_FontGetTextWidth` miden con el mismo iterador.
 
-- `R_PushTextRange(dl, font, x, baseline_y, text, max_bytes, color)` → devuelve la pen x
-  final. `\n` salta de línea (suma `line_height`), `\r` se ignora, decodifica UTF-8 con
-  `String8_DecodeAt`, busca glifo (fallback `'?'`), aplica kerning entre glifos y avanza
-  la pen con `glyph->advance` (misma matemática que `TT_FontMeasureText` y
-  `R_TextXFromIndex` para que caret/selección coincidan con los glifos). Los glifos
-  vacíos (espacios) avanzan sin emitir quad. Cada glifo es un quad texturizado con
-  `tex_weight = 1` usando `dl->font_texture`.
-- `R_PushText(dl, font, x, baseline_y, text, color)`: wrapper de `Range` con
-  `max_bytes = text.len`. `x` es el borde izquierdo; `baseline_y` la línea base.
-- `R_PushTextScaled(...)`: igual pero escala los quads alrededor de la pen/línea base
-  (texto del mundo que sigue el zoom de la cámara) sin re-rasterizar el atlas.
-- `R_TextXFromIndex(font, x, text, byte_index)`: x alcanzada tras maquetar el prefijo
-  (se detiene en `\n`). Sirve para caret/selección.
-- Variantes con truncado por ancho: `R_PushTextLineClipped` (una línea, agrega `...` si no
-  entra), `R_PushTextClippedScaled` (multi-línea, corta cada línea con `...` y escala) y
-  `R_PushTextClipped` (wrapper sin escala). El truncado es geométrico (no usa scissor
-  aparte).
+### Layout y emisión
+
+- `Font_TextIterInit` / `Font_TextIterNext` es el único camino de layout: devuelve
+  `Font_TextItem` (codepoint, `glyph_id`, cara, bytes, `advance` y `kern` en px de
+  destino, o `FONT_ITEM_NEWLINE`). Lo usan medición, dibujo, `R_TextXFromIndex`,
+  truncado y el hit-test de caret de `UI_TextIndexFromPos`.
+- `R_PushTextRange(dl, font, x, baseline_y, text, max_bytes, color)` y
+  `R_PushTextScaled(..., scale, ...)` comparten `R_PushTextEx`: `\n` salta de línea
+  (`line_height * scale`), `\r` se ignora. `R_PushTextScaled` pide los glifos al tamaño
+  efectivo `font->size * scale` (no magnifica un bitmap horneado). El bucket de
+  subpíxel y el origen del quad se calculan en píxeles de dispositivo (base en x
+  fraccionaria cuantizada a 1/4 px, baseline redondeada a píxel de dispositivo) y el
+  quad se emite en unidades lógicas; a 1.25×/1.5× el bitmap cae 1:1 sobre el píxel físico.
+- Cada glifo es un quad con UVs a la página R8 y `tex_weight = 2` (modo cobertura:
+  el pixel shader usa `.r` como alpha). Glifos vacíos (espacios) avanzan sin quad.
+- Variantes con truncado por ancho: `R_PushTextLineClipped` (una línea, agrega `...`
+  si no entra), `R_PushTextClippedScaled` (multi-línea, corta cada línea con `...` y
+  escala) y `R_PushTextClipped` (wrapper sin escala). El truncado es geométrico.
+- En `main.cpp` `g_font_texture` es un `R_Texture` con el SRV de la página y el sampler
+  linear de `blit_sampler`.
 
 ## 6. Texturas y backend D3D11 (`main.cpp`)
 
@@ -192,8 +207,21 @@ Notas:
   pueden usar nearest sin cambiar el pipeline. El backend bindea `srv` + `sampler` por
   comando cuando cambia la textura.
 - La fuente (`g_font_texture`) es un `R_Texture` especial armado en `main.cpp` a partir
-  del atlas; el shader de textura/UI y el pipeline de display son separados (el display
-  pasa el render target interno a la swap chain).
+  del atlas R8 (`D3D11_FontUpload` crea la textura `R8_UNORM`; `D3D11_FontSync` sube el
+  bbox sucio con `UpdateSubresource` antes de dibujar el draw list). El shader de
+  textura/UI y el pipeline de display son separados (el display pasa el render target
+  interno a la swap chain).
+- Escalado DPI: el proceso es per-monitor DPI aware (`Platform_EnableDpiAwareness`,
+  `WM_DPICHANGED` en `main.cpp`). En APP mode el render target y la swap chain usan
+  píxeles físicos del cliente; la UI trabaja en unidades lógicas (`render_size /
+  Render_UiScale()`) y `R_DrawList.pixel_scale` escala el scissor en el backend. El
+  ratón se convierte a lógico con `Render_DisplayToRender`. Al cambiar de DPI se
+  actualiza `g_render.ui_scale` y `TT_FontAtlasSetScale` (resetea caché de glifos).
+- El target interno es `R8G8B8A8_UNORM_SRGB`: el shader de UI convierte colores sRGB a
+  lineal en el vertex shader y las muestras de textura en el pixel shader; el blend ocurre
+  en lineal y el hardware escribe sRGB. El blit convierte lineal→sRGB antes de escribir
+  en el back buffer UNORM. Los glifos son cobertura pura (`tex_weight = 2`), así que su
+  alpha se compone en lineal sin parches de contraste.
 - Con `APP_MSAA_4` activo (default `1`, se puede compilar con `/DAPP_MSAA_4=0`), el
   render target interno usa **MSAA x4** en color y depth. Al terminar el frame se hace
   `ResolveSubresource` a una textura RGBA8 no-MSAA con SRV, que es la que se usa para el

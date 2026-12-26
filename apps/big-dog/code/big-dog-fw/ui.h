@@ -16,6 +16,7 @@
 #include "base.h"
 #include "font.h"
 #include "render2d.h"
+#include "ui_palette.h"
 
 //
 // KEYS
@@ -348,15 +349,17 @@ UI_AnchorFactor(UI_AnchorPoint point, Axis2 axis)
 //  so paddings and control heights follow whatever text size is in effect.
 //  UI_Em is defined after UI_State, where the active style/next box is known.
 
-#define UI_FONT_SIZE_DEFAULT 17
-global_var U32 g_ui_default_font_size = UI_FONT_SIZE_DEFAULT;
+#define UI_FONT_SIZE_DEFAULT 17.0f
+global_var F32 g_ui_default_font_size = UI_FONT_SIZE_DEFAULT;
 
-function U32
+// Logical text size in pixels, clamped to the supported range. Keeps the
+// fractional part: glyphs are rasterized at the resulting device pixel size.
+function F32
 UI_FontSizeClamp(F32 size)
 {
-    if(size < (F32)FONT_SIZE_MIN) return FONT_SIZE_MIN;
-    if(size > (F32)FONT_SIZE_MAX) return FONT_SIZE_MAX;
-    return (U32)(size + 0.5f);
+    if(size < FONT_SIZE_MIN) return FONT_SIZE_MIN;
+    if(size > FONT_SIZE_MAX) return FONT_SIZE_MAX;
+    return size;
 }
 
 function F32 UI_Em(F32 factor);
@@ -430,6 +433,13 @@ enum
 // on the box, so bars never overlap the content. Applied when the box is built
 // (before its children), using the previous frame's overflow to decide.
 #define UI_BoxFlag_InternalScrollbarGutter (1ull << 34)
+// Mouse click transfers focus to this box. Used by widgets whose keyboard
+// behavior depends on focus (text inputs, sliders, color picker, canvas, table).
+// Focusable alone only participates in TAB/accessibility focus.
+#define UI_BoxFlag_FocusOnClick            (1ull << 35)
+// Draw the focus ring whenever this box has focus, even if the focus came from
+// a mouse click (used by dropdown/select triggers to advertise keyboard nav).
+#define UI_BoxFlag_FocusRingOnClick        (1ull << 36)
 
 #define UI_BoxFlag_Floating        (UI_BoxFlag_FloatingX|UI_BoxFlag_FloatingY)
 #define UI_BoxFlag_InternalScroll  (UI_BoxFlag_InternalScrollX|UI_BoxFlag_InternalScrollY)
@@ -543,8 +553,9 @@ struct UI_Box
     UI_TextAlign text_align;
     UI_VAlign text_valign;
     F32 text_scale;
-    U32 font_size; // chosen rasterized size (FONT_SIZE_MIN..FONT_SIZE_MAX)
-    Font *font;    // resolved from font_size at box creation
+    F32 font_size; // requested rasterized size in pixels (FONT_SIZE_MIN..FONT_SIZE_MAX)
+    U32 font_face; // face index inside the font atlas
+    Font *font;    // resolved from (font_face, font_size) at box creation
     F32 opacity;
     F32 value; // slider/checkbox fastpath payload, only used by drawing
 
@@ -594,7 +605,8 @@ typedef struct UI_Style
     UI_TextAlign text_align;
     UI_VAlign text_valign;
     F32 text_scale;
-    U32 font_size;
+    F32 font_size;
+    U32 font_face; // face index inside Font_Atlas (0 = primary font)
     F32 opacity;
     F32 corner_radius;
 } UI_Style;
@@ -615,12 +627,13 @@ UI_StyleDefault(void)
     s.border_width = UI_PaddingAll(0.0f);
     s.child_gap = 0.0f;
     s.bg = V4(0.0f, 0.0f, 0.0f, 0.0f);
-    s.text_color = V4(0.90f, 0.92f, 0.95f, 1.0f);
-    s.border_color = V4(0.30f, 0.34f, 0.40f, 1.0f);
+    s.text_color = Theme_Text;
+    s.border_color = Theme_Line;
     s.text_align = UI_TextAlign_Left;
     s.text_valign = UI_VAlign_Center;
     s.text_scale = 1.0f;
     s.font_size = g_ui_default_font_size;
+    s.font_face = 0;
     s.opacity = 1.0f;
     s.corner_radius = 0.0f;
     return s;
@@ -669,8 +682,10 @@ typedef struct UI_BoxOpt
     B32 has_text_valign;
     F32 text_scale;
     B32 has_text_scale;
-    U32 font_size;
+    F32 font_size;
     B32 has_font_size;
+    U32 font_face;
+    B32 has_font_face;
     F32 opacity;
     B32 has_opacity;
     F32 corner_radius;
@@ -765,7 +780,7 @@ typedef struct UI_State
     Arena *arena;
     Arena *frame_arena;
     Font_Atlas *font_atlas;
-    U32 default_font_size;
+    F32 default_font_size;
 
     U64 build_index;
     UI_Box *root;
@@ -796,6 +811,7 @@ typedef struct UI_State
     UI_Key next_hot_key;
     UI_Key active_key;
     UI_Key focus_key;
+    B8 accessibility_mode; // keyboard/accessibility focus mode (Tab/arrows)
     Vec2F32 drag_start;
     UI_Box *pointer_owner; // topmost painted box under the pointer (last frame)
     B32 pointer_captured;  // cached UI_PointerCaptured() result for the frame
@@ -852,10 +868,28 @@ global_var Arena g_ui_arena;
 global_var Arena g_ui_frame_arena;
 global_var U64 g_ui_generation = 0;
 
-function Font *
-UI_FontAtSize(Font_Atlas *atlas, U32 size)
+function void
+UI_FocusSet(UI_Key key)
 {
-    return TT_FontAtSize(atlas, UI_FontSizeClamp((F32)size));
+    g_ui.focus_key = key;
+}
+
+function void
+UI_FocusClear(void)
+{
+    g_ui.focus_key = UI_KeyZero();
+}
+
+function Font *
+UI_FontAtSizeFace(Font_Atlas *atlas, U32 face_index, F32 size)
+{
+    return TT_FontAtSizeFace(atlas, face_index, UI_FontSizeClamp(size));
+}
+
+function Font *
+UI_FontAtSize(Font_Atlas *atlas, F32 size)
+{
+    return UI_FontAtSizeFace(atlas, 0, size);
 }
 
 function F32
@@ -870,19 +904,25 @@ function Font *
 UI_ActiveEmFont(void)
 {
     UI_State *ui = &g_ui;
-    U32 size = ui->default_font_size ? ui->default_font_size : g_ui_default_font_size;
+    F32 size = ui->default_font_size ? ui->default_font_size : g_ui_default_font_size;
+    U32 face = 0;
 
     if(ui->style_stack_top >= 0)
     {
         size = ui->style_stack[ui->style_stack_top].font_size;
+        face = ui->style_stack[ui->style_stack_top].font_face;
     }
 
     if(ui->next.has_font_size)
     {
         size = ui->next.font_size;
     }
+    if(ui->next.has_font_face)
+    {
+        face = ui->next.font_face;
+    }
 
-    return UI_FontAtSize(ui->font_atlas, size);
+    return UI_FontAtSizeFace(ui->font_atlas, face, size);
 }
 
 function F32
@@ -892,7 +932,7 @@ UI_Em(F32 factor)
 }
 
 // accent color used by the slider/checkbox fastpaths and by builder code.
-global_var Vec4F32 g_ui_accent = {0.28f, 0.58f, 0.95f, 1.0f};
+// g_ui_accent lives in ui_palette.h and follows Theme_Accent.
 
 // scrollbar styling (em-based sizes follow the UI font)
 global_var F32 g_ui_scrollbar_thickness_em = 0.45f;
@@ -1483,6 +1523,7 @@ UI_SetNextShadow(F32 offset_y, F32 blur, F32 alpha)
 function void UI_SetNextOpacity(F32 opacity)               { g_ui.next.opacity = opacity; g_ui.next.has_opacity = true; }
 function void UI_SetNextTextScale(F32 scale)               { g_ui.next.text_scale = scale; g_ui.next.has_text_scale = true; }
 function void UI_SetNextTextSize(F32 size)                { g_ui.next.font_size = UI_FontSizeClamp(size); g_ui.next.has_font_size = true; }
+function void UI_SetNextFontFace(U32 face)                { g_ui.next.font_face = face; g_ui.next.has_font_face = true; }
 function void UI_SetNextTextVAlign(UI_VAlign align)        { g_ui.next.text_valign = align; g_ui.next.has_text_valign = true; }
 function void UI_SetNextHoverText(String8 text)       { g_ui.next.hover_text = text; }
 
@@ -1653,7 +1694,8 @@ UI_BoxMakeFromKey(UI_BoxFlags flags, UI_Key key)
     box->opacity = ui->next.has_opacity ? ui->next.opacity : style->opacity;
     box->text_scale = ui->next.has_text_scale ? ui->next.text_scale : style->text_scale;
     box->font_size = ui->next.has_font_size ? ui->next.font_size : style->font_size;
-    box->font = UI_FontAtSize(ui->font_atlas, box->font_size);
+    box->font_face = ui->next.has_font_face ? ui->next.font_face : style->font_face;
+    box->font = UI_FontAtSizeFace(ui->font_atlas, box->font_face, box->font_size);
     UI_BoxReserveScrollbarGutter(box);
     box->text_valign = ui->next.has_text_valign ? ui->next.text_valign : style->text_valign;
     box->fixed_position = ui->next.fixed_position;
@@ -1882,11 +1924,13 @@ UI_SignalFromBox(UI_Box *box)
     {
         sig.f |= UI_SignalFlag_Focused;
 
-        // keyboard activation behaves like a click (text inputs handle their
-        // own keys, so they are excluded)
-        if((box->flags & UI_BoxFlag_Focusable) &&
-           !(box->flags & UI_BoxFlag_TextInput) &&
-           ui->input.accept_pressed)
+        // keyboard activation behaves like a click only in accessibility mode
+        // (text inputs handle their own keys, so they are excluded)
+        B8 keyboard_activate = (box->flags & UI_BoxFlag_Focusable) &&
+                               !(box->flags & UI_BoxFlag_TextInput) &&
+                               ui->accessibility_mode &&
+                               ui->input.accept_pressed;
+        if(keyboard_activate)
         {
             sig.f |= UI_SignalFlag_Pressed | UI_SignalFlag_Clicked;
             ui->accept_eaten = true;
@@ -1897,9 +1941,10 @@ UI_SignalFromBox(UI_Box *box)
     {
         sig.f |= UI_SignalFlag_Pressed;
 
-        if(box->flags & UI_BoxFlag_Focusable)
+        B8 focus_on_click = (box->flags & UI_BoxFlag_FocusOnClick) != 0;
+        if(focus_on_click)
         {
-            ui->focus_key = box->key;
+            UI_FocusSet(box->key);
         }
     }
 
@@ -2916,7 +2961,8 @@ UI_FocusUpdate(void)
 
     if(focusable_count == 0)
     {
-        ui->focus_key = UI_KeyZero();
+        UI_FocusClear();
+        ui->accessibility_mode = false;
         return;
     }
 
@@ -2938,7 +2984,8 @@ UI_FocusUpdate(void)
         if(box->flags & UI_BoxFlag_Disabled) continue;
         if(seen == next_index)
         {
-            ui->focus_key = box->key;
+            ui->accessibility_mode = true;
+            UI_FocusSet(box->key);
             break;
         }
         seen += 1;
@@ -3031,7 +3078,8 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
     box->opacity = 1.0f;
     box->text_scale = 1.0f;
     box->font_size = ui->default_font_size ? ui->default_font_size : g_ui_default_font_size;
-    box->font = UI_FontAtSize(ui->font_atlas, box->font_size);
+    box->font_face = 0;
+    box->font = UI_FontAtSizeFace(ui->font_atlas, 0, box->font_size);
     box->text_valign = UI_VAlign_Center;
     for(S32 axis = 0; axis < Axis2_COUNT; axis += 1)
     {
@@ -3039,8 +3087,8 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
         box->self_align[axis] = UI_Align_Start;
     }
     box->background = UI_BackgroundColor(V4(0.0f, 0.0f, 0.0f, 0.0f));
-    box->text_color = V4(0.90f, 0.92f, 0.95f, 1.0f);
-    box->border_color = V4(0.30f, 0.34f, 0.40f, 1.0f);
+    box->text_color = Theme_Text;
+    box->border_color = Theme_Line;
 
     UI_PushBuildBox(box);
 
@@ -3048,7 +3096,7 @@ UI_MakeRoot(UI_Key key, Rng2F32 viewport)
 }
 
 function void
-UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Input input,
+UI_Begin(Font_Atlas *font_atlas, F32 default_font_size, Rng2F32 viewport, UI_Input input,
          F32 dt_real, F32 dt_anim)
 {
     UI_State *ui = &g_ui;
@@ -3064,7 +3112,7 @@ UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Inp
     // into it until the next UI_Begin.
     Arena_SetPos(ui->frame_arena, 0);
 
-    g_ui_default_font_size = UI_FontSizeClamp((F32)default_font_size);
+    g_ui_default_font_size = UI_FontSizeClamp(default_font_size);
     ui->default_font_size = g_ui_default_font_size;
     ui->font_atlas = font_atlas;
     ui->viewport = viewport;
@@ -3094,8 +3142,17 @@ UI_Begin(Font_Atlas *font_atlas, U32 default_font_size, Rng2F32 viewport, UI_Inp
 
     if(input.focus_lost)
     {
-        ui->focus_key = UI_KeyZero();
+        UI_FocusClear();
+        ui->accessibility_mode = false;
         ui->active_key = UI_KeyZero();
+    }
+
+    // a mouse press switches to pointer mode: blur the previous control. The
+    // clicked box re-focuses during build only if it has FocusOnClick.
+    if(input.left_pressed)
+    {
+        UI_FocusClear();
+        ui->accessibility_mode = false;
     }
 
 
@@ -3171,10 +3228,10 @@ UI_HoverTextFlush(void)
         UI_SetNextFixedPos(V2(ui->input.mouse.x + UI_Em(0.8f),
                               ui->input.mouse.y + UI_Em(1.0f)));
         UI_SetNextPad(UI_Em(0.3f));
-        UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 0.98f));
-        UI_SetNextBorderColor(V4(0.35f, 0.40f, 0.50f, 1.0f));
+        UI_SetNextBg(Theme_Alpha(Theme_Surface, 0.98f));
+        UI_SetNextBorderColor(Theme_Line);
         UI_SetNextCornerRadius(4.0f);
-        UI_SetNextShadow(3.0f, 10.0f, 0.28f);
+        UI_SetNextShadow(3.0f, 10.0f, 0.20f);
 
         UI_Box *panel = UI_BoxMakeFromKey(0, UI_KeyFromString(ui->tooltip_root->key, S("###hover_text")));
         UI_PushParent(panel);
@@ -3560,7 +3617,7 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
         R_PushRect(dl, Rng2F32_FromXYWH(thumb_x - thumb_half, rect.p0.y + UI_EmFromFont(box->font, 0.1f),
                                        thumb_half * 2.0f,
                                        Rng2F32_Height(rect) - UI_EmFromFont(box->font, 0.2f)),
-                   UI_ColorOpacity(V4(0.95f, 0.97f, 1.0f, 1.0f), box->opacity));
+                   UI_ColorOpacity(Theme_SliderThumb, box->opacity));
     }
 
     //- checkbox mark
@@ -3632,32 +3689,6 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
         }
     }
 
-    //- focus ring (keyboard focus)
-    if((box->flags & UI_BoxFlag_Focusable) && UI_KeyMatch(box->key, g_ui.focus_key))
-    {
-        Vec4F32 focus_color = UI_ColorOpacity(g_ui_accent, box->opacity);
-        Rng2F32 inner = Rng2F32_Make(V2(rect.p0.x + 1.0f, rect.p0.y + 1.0f),
-                                    V2(rect.p1.x - 1.0f, rect.p1.y - 1.0f));
-
-        if(!Rng2F32_IsEmpty(inner))
-        {
-            if(box->corner_radius > 0.0f)
-            {
-                R_PushRoundRectOutline(dl, inner, Max(0.0f, box->corner_radius - 1.0f), 1.0f,
-                                       focus_color);
-            }
-            else
-            {
-                F32 iw = Rng2F32_Width(inner);
-                F32 ih = Rng2F32_Height(inner);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, iw, 1.0f), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p1.y - 1.0f, iw, 1.0f), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p0.x, inner.p0.y, 1.0f, ih), focus_color);
-                R_PushRect(dl, Rng2F32_FromXYWH(inner.p1.x - 1.0f, inner.p0.y, 1.0f, ih), focus_color);
-            }
-        }
-    }
-
     //- text
     if(box->flags & UI_BoxFlag_InternalDrawText)
     {
@@ -3675,6 +3706,33 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     for(UI_Box *child = box->first; child; child = child->next)
     {
         UI_DrawBox(dl, child, child_clip);
+    }
+
+    //- focus ring (keyboard/accessibility focus only; drawn last on the box's
+    //  own bounds so it matches the box size and is not hidden by children)
+    B8 focus_ring_visible = (g_ui.accessibility_mode ||
+                             (box->flags & UI_BoxFlag_FocusRingOnClick) != 0);
+    B8 draw_focus_ring = (box->flags & UI_BoxFlag_Focusable) &&
+                         UI_KeyMatch(box->key, g_ui.focus_key) &&
+                         focus_ring_visible;
+    if(draw_focus_ring)
+    {
+        R_SetClip(dl, child_clip);
+        Vec4F32 focus_color = UI_ColorOpacity(g_ui_accent, box->opacity);
+
+        if(box->corner_radius > 0.0f)
+        {
+            R_PushRoundRectOutline(dl, rect, box->corner_radius, 1.0f, focus_color);
+        }
+        else
+        {
+            F32 w = Rng2F32_Width(rect);
+            F32 h = Rng2F32_Height(rect);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, w, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p1.y - 1.0f, w, 1.0f), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p0.x, rect.p0.y, 1.0f, h), focus_color);
+            R_PushRect(dl, Rng2F32_FromXYWH(rect.p1.x - 1.0f, rect.p0.y, 1.0f, h), focus_color);
+        }
     }
 }
 
@@ -3862,9 +3920,11 @@ UI_Slider(F32 *value, F32 vmin, F32 vmax, String8 label)
     UI_SetNextWidth(UI_EmSize(8.0f, 0.0f));
     UI_SetNextHeight(UI_EmSize(1.1f, 0.0f));
     UI_SetNextPad(0.0f);
+    UI_SetNextBg(Theme_SliderTrack);
 
     UI_Box *box = UI_BoxMake(UI_BoxFlag_Clickable |
                              UI_BoxFlag_Focusable |
+                             UI_BoxFlag_FocusOnClick |
                              UI_BoxFlag_InternalDrawBackground |
                              UI_BoxFlag_InternalDrawBorder |
                              UI_BoxFlag_Slider |
@@ -4143,38 +4203,26 @@ UI_TextIndexFromPos(UI_Box *box, UI_TextEdit *edit, Font *font, Vec2F32 mouse, B
 
     USize line_end = String8_LineEnd(text, line_start);
 
-    USize i = line_start;
+    String8 line_text = {};
+    line_text.data = text.data + line_start;
+    line_text.len = line_end - line_start;
+
+    Font_TextIter it;
+    Font_TextIterInit(&it, font, line_text, 1.0f);
+
+    Font_TextItem item;
     F32 pen = 0.0f;
-    U32 previous = 0;
-
-    while(i < line_end)
+    while(Font_TextIterNext(&it, &item))
     {
-        USize size = 0;
-        Codepoint cp = String8_DecodeAt(text, i, &size);
-        Font_Glyph *glyph = TT_FontGetGlyph(font, cp);
-        if(!glyph)
+        if(item.flags & FONT_ITEM_NEWLINE)
         {
-            cp = '?';
-            glyph = TT_FontGetGlyph(font, cp);
+            break;
         }
-
-        if(!glyph)
+        if(local_x < pen + item.advance * 0.5f)
         {
-            i += size;
-            previous = 0;
-            continue;
+            return line_start + item.byte_start;
         }
-
-        F32 advance = glyph->advance + (previous ? TT_FontGetKerning(font, previous, cp) : 0.0f);
-
-        if(local_x < pen + advance * 0.5f)
-        {
-            return i;
-        }
-
-        pen += advance;
-        previous = cp;
-        i += size;
+        pen += item.advance;
     }
 
     return line_end;
@@ -4441,7 +4489,7 @@ UI_TextEditProcess(UI_TextEdit *edit, B8 multiline)
                 String8Buffer_Copy(&edit->text, &edit->original);
                 edit->cursor = edit->mark = edit->text.len;
                 UI_TextUpdatePreferredColumn(edit);
-                ui->focus_key = UI_KeyZero();
+                UI_FocusClear();
                 if(restored) changed = true;
             } break;
 
@@ -4480,10 +4528,11 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     UI_SetNextWidth(width);
     UI_SetNextHeight(height);
     UI_SetNextPad(UI_Em(0.3f));
-    UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 1.0f));
+    UI_SetNextBg(Theme_InputBg);
 
     UI_Box *box = UI_BoxMakeFromKey(UI_BoxFlag_Clickable |
                                     UI_BoxFlag_Focusable |
+                                    UI_BoxFlag_FocusOnClick |
                                     UI_BoxFlag_TextInput |
                                     UI_BoxFlag_InternalDrawBackground |
                                     UI_BoxFlag_InternalDrawBorder |
@@ -4508,7 +4557,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     //- mouse: click positions the caret, drag selects, double click a word
     if(UI_SigPressed(sig))
     {
-        ui->focus_key = box->key;
+        UI_FocusSet(box->key);
         focused = true;
         String8Buffer_Copy(&edit->original, &edit->text);
 
@@ -4960,6 +5009,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
         UI_SetNextPad(0.0f);
         UI_Box *sv = UI_BoxMake(UI_BoxFlag_Clickable |
                                 UI_BoxFlag_Focusable |
+                                UI_BoxFlag_FocusOnClick |
                                 UI_BoxFlag_InternalClip,
                                 S("###sv"));
         sv->custom_draw = UI_ColorPickerDrawSV;
@@ -5020,6 +5070,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
         UI_SetNextPad(0.0f);
         UI_Box *hue = UI_BoxMake(UI_BoxFlag_Clickable |
                                  UI_BoxFlag_Focusable |
+                                 UI_BoxFlag_FocusOnClick |
                                  UI_BoxFlag_InternalClip,
                                  S("###hue"));
         hue->custom_draw = UI_ColorPickerDrawHue;
@@ -5058,6 +5109,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
             UI_SetNextPad(0.0f);
             UI_Box *alpha = UI_BoxMake(UI_BoxFlag_Clickable |
                                        UI_BoxFlag_Focusable |
+                                       UI_BoxFlag_FocusOnClick |
                                        UI_BoxFlag_InternalClip,
                                        S("###alpha"));
             alpha->custom_draw = UI_ColorPickerDrawAlpha;
@@ -5145,7 +5197,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
 
                 if(enter_pressed)
                 {
-                    g_ui.focus_key = UI_KeyZero();
+                    UI_FocusClear();
                 }
                 now_focused = false;
             }
@@ -5257,6 +5309,7 @@ typedef struct UI_CanvasOpt
     Rng2F32 world_bounds;
     UI_Background background;
     B8 fit_on_init;
+    B8 zoom_enabled; // enables wheel/keyboard zoom and the -/+ overlay
 } UI_CanvasOpt;
 
 typedef struct UI_CanvasInput
@@ -5634,6 +5687,7 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         UI_SetNextPad(0.0f);
         UI_Box *viewport = UI_BoxMake(UI_BoxFlag_Clickable |
                                       UI_BoxFlag_Focusable |
+                                      UI_BoxFlag_FocusOnClick |
                                       UI_BoxFlag_InternalClip,
                                       S("###viewport"));
         viewport->custom_draw = UI_CanvasDrawInternal;
@@ -5731,7 +5785,8 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
         }
 
         //- wheel zoom around the cursor
-        if(state->inited && viewport->hovered && !state->panning && g_ui.input.wheel != 0.0f)
+        if(opt.zoom_enabled && state->inited && viewport->hovered && !state->panning &&
+           g_ui.input.wheel != 0.0f)
         {
             F32 wheel = g_ui.input.wheel;
             if(wheel > 12.0f) wheel = 12.0f;
@@ -5741,8 +5796,47 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
             UI_CanvasZoomAt(state, viewport->rect, g_ui.input.mouse, factor);
         }
 
+        //- keyboard zoom when the canvas has focus (- / +)
+        if(opt.zoom_enabled && state->inited &&
+           UI_KeyMatch(viewport->key, g_ui.focus_key))
+        {
+            Vec2F32 view_center = Rng2F32_Center(viewport->rect);
+            for(U32 i = 0; i < g_ui.event_count; i += 1)
+            {
+                if(g_ui.event_eaten[i]) continue;
+
+                UI_Event *ev = &g_ui.events[i];
+                if(ev->kind != UI_EventKind_Key) continue;
+
+                F32 factor = 0.0f;
+                switch(ev->key)
+                {
+                    case VK_OEM_MINUS:
+                    case VK_SUBTRACT:
+                    {
+                        factor = 1.0f / UI_CANVAS_ZOOM_STEP;
+                    } break;
+
+                    case VK_OEM_PLUS:
+                    case VK_ADD:
+                    {
+                        factor = UI_CANVAS_ZOOM_STEP;
+                    } break;
+
+                    default: break;
+                }
+
+                if(factor != 0.0f)
+                {
+                    UI_CanvasZoomAt(state, viewport->rect, view_center, factor);
+                    g_ui.event_eaten[i] = true;
+                    g_ui.key_events_eaten += 1;
+                }
+            }
+        }
+
         //- zoom overlay: - / + around the viewport center
-        if(state->inited && view_w > 0.0f && view_h > 0.0f)
+        if(opt.zoom_enabled && state->inited && view_w > 0.0f && view_h > 0.0f)
         {
             UI_Attach attach = {};
             attach.self = UI_Anchor_TopRight;
@@ -5756,8 +5850,8 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
             UI_SetNextAttach(attach);
             UI_SetNextPad(UI_Em(0.25f));
             UI_SetNextGap(UI_Em(0.25f));
-            UI_SetNextBg(V4(0.045f, 0.055f, 0.075f, 0.88f));
-            UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 0.90f));
+            UI_SetNextBg(Theme_Alpha(Theme_Panel, 0.90f));
+            UI_SetNextBorderColor(Theme_Alpha(Theme_Line, 0.90f));
 
             UI_Box *controls = UI_BoxMake(UI_BoxFlag_InternalLayoutRow, S("###zoom_controls"));
             UI_PushParent(controls);
@@ -5780,10 +5874,11 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
                     zoomed = true;
                 }
 
-                // zoom buttons must not steal keyboard focus from the canvas
+                // zoom controls never keep keyboard focus: it returns to the
+                // canvas (without enabling accessibility ring if clicked).
                 if(zoomed)
                 {
-                    g_ui.focus_key = viewport->key;
+                    UI_FocusSet(viewport->key);
                 }
 
                 UI_SetNextWidth(UI_EmSize(4.0f, 0.0f));
@@ -5937,7 +6032,7 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
                                            text_top + (F32)line_index * line_height,
                                            x1 - x0,
                                            line_height),
-                           V4(0.24f, 0.44f, 0.72f, 0.85f * box->opacity));
+                           Theme_Alpha(Theme_Selection, Theme_Selection.a * box->opacity));
             }
 
             if(line_end >= text.len) break;
@@ -6084,10 +6179,10 @@ UI_PopupBegin(UI_Key key, Vec2F32 anchor_position)
                     UI_BoxFlag_InternalClip);
     UI_SetNextFixedPos(anchor_position);
     UI_SetNextPad(0.0f);
-    UI_SetNextBg(V4(0.080f, 0.090f, 0.110f, 1.0f));
-    UI_SetNextBorderColor(V4(0.30f, 0.35f, 0.43f, 1.0f));
+    UI_SetNextBg(Theme_Surface);
+    UI_SetNextBorderColor(Theme_Line);
     UI_SetNextCornerRadius(6.0f);
-    UI_SetNextShadow(5.0f, 16.0f, 0.32f);
+    UI_SetNextShadow(5.0f, 16.0f, 0.20f);
 
     UI_Box *panel = UI_BoxMakeFromKey(0, key);
     UI_PushParent(panel);
@@ -6144,10 +6239,10 @@ UI_TooltipBegin(void)
                     UI_BoxFlag_InternalClip);
     UI_SetNextFixedPos(V2(ui->input.mouse.x + UI_Em(0.8f), ui->input.mouse.y + UI_Em(1.0f)));
     UI_SetNextPad(UI_Em(0.3f));
-    UI_SetNextBg(V4(0.055f, 0.065f, 0.085f, 0.98f));
-    UI_SetNextBorderColor(V4(0.35f, 0.40f, 0.50f, 1.0f));
+    UI_SetNextBg(Theme_Alpha(Theme_Surface, 0.98f));
+    UI_SetNextBorderColor(Theme_Line);
     UI_SetNextCornerRadius(4.0f);
-    UI_SetNextShadow(3.0f, 10.0f, 0.28f);
+    UI_SetNextShadow(3.0f, 10.0f, 0.20f);
 
     // unique key per tooltip built in this frame: two manual tooltips in one
     // frame must not collide in the box cache
@@ -6212,10 +6307,10 @@ UI_MenuPanelMake(UI_Key key, Vec2F32 at, F32 width)
                     UI_BoxFlag_InternalClip);
     UI_SetNextFixedPos(at);
     UI_SetNextPad(UI_Em(0.25f));
-    UI_SetNextBg(V4(0.080f, 0.090f, 0.110f, 1.0f));
-    UI_SetNextBorderColor(V4(0.30f, 0.35f, 0.43f, 1.0f));
+    UI_SetNextBg(Theme_Surface);
+    UI_SetNextBorderColor(Theme_Line);
     UI_SetNextCornerRadius(6.0f);
-    UI_SetNextShadow(5.0f, 16.0f, 0.32f);
+    UI_SetNextShadow(5.0f, 16.0f, 0.20f);
 
     UI_Box *panel = UI_BoxMakeFromKey(0, key);
     panel->pref_size[Axis2_X] = UI_Px(width, 1.0f);
@@ -6239,7 +6334,7 @@ UI_MenuRightLabel(String8 text)
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
     UI_SetNextHeight(UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
     UI_SetNextPad(UI_Em(0.4f));
-    UI_SetNextTextColor(V4(0.55f, 0.60f, 0.68f, 1.0f));
+    UI_SetNextTextColor(Theme_Muted);
 
     UI_BoxMake(UI_BoxFlag_InternalDrawText | UI_BoxFlag_InternalTextRight, key);
 }
@@ -6299,7 +6394,7 @@ UI_MenuItem(String8 label, B8 enabled, String8 shortcut)
     UI_SetNextHeight(UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
     UI_SetNextPad(UI_Em(0.4f));
     UI_SetNextCornerRadius(4.0f);
-    UI_SetNextBg(V4(0.110f, 0.120f, 0.145f, 1.0f));
+    UI_SetNextBg(Theme_MenuItemBg);
 
     UI_BoxFlags flags = UI_BoxFlag_InternalDrawBackground | UI_BoxFlag_InternalDrawText | UI_BoxFlag_InternalDrawHotEffects;
     if(enabled)
@@ -6311,7 +6406,7 @@ UI_MenuItem(String8 label, B8 enabled, String8 shortcut)
 
     if(!enabled)
     {
-        item->text_color = V4(0.45f, 0.48f, 0.55f, 1.0f);
+        item->text_color = Theme_MenuDisabledText;
     }
 
     UI_PushParent(item);
@@ -6339,7 +6434,7 @@ UI_MenuSeparator(void)
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
     UI_SetNextHeight(UI_Px(1.0f, 1.0f));
     UI_SetNextPad(0.0f);
-    UI_SetNextBg(V4(0.20f, 0.22f, 0.26f, 1.0f));
+    UI_SetNextBg(Theme_Separator);
 
     UI_BoxMake(UI_BoxFlag_InternalDrawBackground, S(""));
 }
@@ -6359,7 +6454,7 @@ UI_MenuSubmenuBegin(String8 label)
     UI_SetNextHeight(UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
     UI_SetNextPad(UI_Em(0.4f));
     UI_SetNextCornerRadius(4.0f);
-    UI_SetNextBg(V4(0.110f, 0.120f, 0.145f, 1.0f));
+    UI_SetNextBg(Theme_MenuItemBg);
 
     UI_Box *item = UI_BoxMake(UI_BoxFlag_Clickable |
                               UI_BoxFlag_InternalDrawBackground |
@@ -6475,7 +6570,7 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
     UI_SetNextHeight(UI_Px(height, 1.0f));
     UI_SetNextPad(0.0f);
-    UI_SetNextBg(V4(0.075f, 0.085f, 0.105f, 1.0f));
+    UI_SetNextBg(Theme_TableBg);
 
     UI_Box *container = UI_BoxMakeFromKey(UI_BoxFlag_InternalClip |
                                           UI_BoxFlag_InternalDrawBackground |
@@ -6491,7 +6586,7 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
         UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
         UI_SetNextHeight(UI_Px(table->header_height, 1.0f));
         UI_SetNextPad(0.0f);
-        UI_SetNextBg(V4(0.130f, 0.145f, 0.175f, 1.0f));
+        UI_SetNextBg(Theme_TableHeaderBg);
 
         UI_Box *header = UI_BoxMake(UI_BoxFlag_InternalDrawBackground |
                                     UI_BoxFlag_InternalLayoutRow |
@@ -6514,7 +6609,7 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
                 UI_SetNextWidth(UI_Px(column->width, 1.0f));
                 UI_SetNextHeight(UI_Px(table->header_height, 1.0f));
                 UI_SetNextPad(UI_Em(0.3f));
-                UI_SetNextTextColor(V4(0.78f, 0.82f, 0.88f, 1.0f));
+                UI_SetNextTextColor(Theme_TableHeaderText);
 
                 UI_BoxFlags cell_flags = UI_BoxFlag_InternalDrawText;
                 if(column->sortable)
@@ -6562,6 +6657,7 @@ UI_TableBegin(UI_Key key, UI_Table *table, F32 height, U32 *out_first_row, U32 *
                                          UI_BoxFlag_InternalScrollX |
                                          UI_BoxFlag_InternalAllowOverflowX |
                                          UI_BoxFlag_Focusable |
+                                         UI_BoxFlag_FocusOnClick |
                                          UI_BoxFlag_TableBody,
                                          body_key);
         table->body = body;
@@ -6667,8 +6763,8 @@ UI_TableRowBegin(UI_Table *table, U32 index)
                                     row_key);
 
     // zebra background keeps long rows readable
-    row->background.color = (index & 1) ? V4(0.090f, 0.100f, 0.122f, 1.0f)
-                                        : V4(0.100f, 0.112f, 0.138f, 1.0f);
+    row->background.color = (index & 1) ? Theme_TableRowOdd
+                                        : Theme_TableRowEven;
     row->background.has_color = true;
 
     UI_PushParent(row);
@@ -6699,7 +6795,7 @@ UI_TableCell(UI_Table *table, U32 column, String8 text)
     UI_SetNextWidth(UI_Px(table->columns[column].width, 1.0f));
     UI_SetNextHeight(UI_Px(table->row_height, 1.0f));
     UI_SetNextPad(UI_Em(0.3f));
-    UI_SetNextTextColor(V4(0.82f, 0.85f, 0.90f, 1.0f));
+    UI_SetNextTextColor(Theme_TableCellText);
 
     UI_BoxMake(UI_BoxFlag_InternalDrawText,
                String8_Format(ui->frame_arena, "%.*s##c%u",
@@ -6782,6 +6878,7 @@ UI_TableNav(U32 *selected, U32 row_count, U32 page_size)
 #define UI_Opacity(v)         DeferLoop((UI_PushStyle(), UI_TopStyle()->opacity = (v)), UI_PopStyle())
 #define UI_TextScale(v)       DeferLoop((UI_PushStyle(), UI_TopStyle()->text_scale = (v)), UI_PopStyle())
 #define UI_TextSize(v)        DeferLoop((UI_PushStyle(), UI_TopStyle()->font_size = UI_FontSizeClamp((F32)(v))), UI_PopStyle())
+#define UI_FontFace(v)        DeferLoop((UI_PushStyle(), UI_TopStyle()->font_face = (U32)(v)), UI_PopStyle())
 #define UI_TextVAlignStyle(v) DeferLoop((UI_PushStyle(), UI_TopStyle()->text_valign = (v)), UI_PopStyle())
 #define UI_Flags(v)           DeferLoop((UI_PushStyle(), UI_TopStyle()->extra_flags |= (v)), UI_PopStyle())
 #define UI_TextAlignStyle(v)  DeferLoop((UI_PushStyle(), UI_TopStyle()->text_align = (v)), UI_PopStyle())

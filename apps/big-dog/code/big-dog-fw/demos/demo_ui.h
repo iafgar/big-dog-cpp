@@ -19,8 +19,8 @@ DemoUI_BuildLegacyPanel(void)
     UI_SetNextPrefSize(Axis2_X, UI_EmSize(18.5f, 1.0f));
     UI_SetNextPad(UI_Em(0.8f));
     UI_SetNextGap(UI_Em(0.4f));
-    UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 0.96f));
-    UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
+    UI_SetNextBg(Theme_Alpha(Theme_Panel, 0.96f));
+    UI_SetNextBorderColor(Theme_Line);
 
     UI_Box *panel = UI_BoxMake(UI_BoxFlag_Floating |
                                UI_BoxFlag_DrawBackground |
@@ -77,37 +77,6 @@ DemoUI_BuildLegacyPanel(void)
         }
         UI_Scrollbar(list, Axis2_Y);
     }
-
-    // snippets de texto a varios tamaños
-    {
-        const U32 snippet_sizes[] = {11, 16, 22};
-
-        UI_SetNextFixedPos(V2(772.0f, 48.0f));
-        UI_SetNextPrefSize(Axis2_X, UI_Px(500.0f, 1.0f));
-        UI_SetNextPad(UI_Em(0.5f));
-        UI_SetNextGap(UI_Em(0.35f));
-        UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 0.96f));
-        UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
-        UI_Box *type_panel = UI_BoxMake(UI_BoxFlag_Floating |
-                                        UI_BoxFlag_DrawBackground |
-                                        UI_BoxFlag_DrawBorder,
-                                        S("###type_scale_panel"));
-        UI_Parent(type_panel)
-        {
-            for(U32 i = 0; i < ArrayCount(snippet_sizes); i += 1)
-            {
-                UI_TextSize((F32)snippet_sizes[i])
-                {
-                    UI_Text(String8_Format(g_ui.frame_arena,
-                                            "%u · The quick brown fox jumps over\n"
-                                            "     the lazy dog. 0123456789\n"
-                                            "!@#$%%^&*()_+-=[]{};:'\",.<>/?\\|~`\n"
-                                            "ÁÉÍÓÚ áéíóú ñÑ ¿¡«»©®£¥§¬°±µ¶·",
-                                            snippet_sizes[i]));
-                }
-            }
-        }
-    }
 }
 
 //
@@ -137,6 +106,18 @@ typedef enum DemoNotice
 } DemoNotice;
 
 global_var B32 g_demo_show_legacy = false;
+global_var B32 g_demo_dark_mode = false;
+
+// Fonts available to the type panel dropdown (filled by App_LoadAssets).
+typedef struct DemoFontChoice
+{
+    const char *name;
+    U32 face_index;
+} DemoFontChoice;
+
+global_var DemoFontChoice g_demo_fonts[FONT_MAX_FACES];
+global_var U32 g_demo_font_count;
+global_var U32 g_demo_font_face;
 global_var B32 g_demo_use_image_bg = true;
 global_var Vec4F32 g_demo_color = {0.95f, 0.45f, 0.15f, 1.0f};
 global_var UI_ColorPickerState g_demo_color_state;
@@ -495,6 +476,79 @@ DemoUI_Shutdown(void)
     D3D11_TextureRelease(&g_demo_image);
 }
 
+// Panel de muestra de texto a distintos tamaños (siempre visible en el demo).
+function void
+DemoUI_BuildTypePanel(void)
+{
+    const F32 sizes[] = {9.0f, 10.0f, 11.0f, 12.0f, 14.0f, 16.0f, 18.0f, 20.0f, 24.0f, 28.0f, 32.0f};
+
+    UI_SetNextFixedPos(V2(780.0f, 72.0f));
+    UI_SetNextPrefSize(Axis2_X, UI_Px(480.0f, 1.0f));
+    UI_SetNextPad(UI_Em(0.7f));
+    UI_SetNextGap(UI_Em(0.25f));
+    UI_SetNextBg(Theme_Alpha(Theme_Panel, 0.94f));
+    UI_SetNextBorderColor(Theme_Line);
+
+    UI_Box *panel = UI_BoxMake(UI_BoxFlag_Floating |
+                               UI_BoxFlag_DrawBackground |
+                               UI_BoxFlag_DrawBorder |
+                               UI_BoxFlag_Clip,
+                               S("###demo_type_panel"));
+    UI_Parent(panel)
+    {
+        UI_TextSize(15.0f)
+        {
+            UI_Text(S("Texto · tamaños"));
+        }
+
+        // selector de fuente: las muestras de abajo usan la cara elegida
+        if(g_demo_font_count > 0)
+        {
+            UI_SelectOption options[FONT_MAX_FACES] = {};
+            const char *selected_name = g_demo_fonts[0].name;
+            for(U32 i = 0; i < g_demo_font_count; i += 1)
+            {
+                options[i].label = String8_FromCString(g_demo_fonts[i].name);
+                options[i].value = (U64)g_demo_fonts[i].face_index;
+                if(g_demo_fonts[i].face_index == g_demo_font_face)
+                {
+                    selected_name = g_demo_fonts[i].name;
+                }
+            }
+
+            UI_SelectOpt sel_opt = UI_SelectOptDefault();
+            sel_opt.width = 240.0f;
+            sel_opt.font_size = 13.0f;
+
+            UI_SelectResult sel = UI_Select(
+                UI_KeyFromString(panel->key, S("###type_font")),
+                String8_FromCString(selected_name),
+                options, g_demo_font_count, (U64)g_demo_font_face, sel_opt);
+            if(sel.changed)
+            {
+                g_demo_font_face = (U32)sel.value;
+            }
+        }
+
+        UI_FontFace(g_demo_font_face)
+        {
+            for(U32 i = 0; i < ArrayCount(sizes); i += 1)
+            {
+                F32 size = sizes[i];
+                UI_TextSize(size)
+                {
+                    UI_Text(String8_Format(g_ui.frame_arena, "%u · Quick brown fox", (U32)size));
+                }
+            }
+
+            UI_TextSize(14.0f)
+            {
+                UI_Text(S("ÁÉÍÓÚÜÑ áéíóúüñ ¿¡«» 0123456789"));
+            }
+        }
+    }
+}
+
 function void
 DemoUI_Build(void)
 {
@@ -511,8 +565,8 @@ DemoUI_Build(void)
         UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
         UI_SetNextPad(UI_Em(0.9f));
         UI_SetNextGap(UI_Em(0.6f));
-        UI_SetNextBg(V4(0.070f, 0.080f, 0.100f, 1.0f));
-        UI_SetNextBorderColor(V4(0.30f, 0.34f, 0.40f, 1.0f));
+        UI_SetNextBg(Theme_Panel);
+        UI_SetNextBorderColor(Theme_Line);
 
         UI_Box *sidebar = UI_BoxMake(UI_BoxFlag_DrawBackground |
                                      UI_BoxFlag_DrawBorder |
@@ -543,6 +597,14 @@ DemoUI_Build(void)
             {
                 UI_Checkbox(&g_demo_use_image_bg, S("Fondo imagen"));
                 UI_Checkbox(&g_demo_show_legacy, S("Widgets"));
+            }
+
+            B32 was_dark = g_demo_dark_mode;
+            UI_Checkbox(&g_demo_dark_mode, S("Modo oscuro"));
+            if(g_demo_dark_mode != was_dark)
+            {
+                Theme_SetMode(g_demo_dark_mode ? ThemeMode_Dark : ThemeMode_Light);
+                App_RequestFrame();
             }
 
             UI_TextSize(15.0f)
@@ -604,6 +666,7 @@ DemoUI_Build(void)
                 opt.background = UI_BackgroundColor(fallback);
             }
             opt.fit_on_init = true;
+            opt.zoom_enabled = true;
 
             UI_CanvasInput canvas_in = UI_Canvas(
                 UI_KeyFromString(canvas_host->key, S("###canvas")),
@@ -703,6 +766,8 @@ DemoUI_Build(void)
             }
         }
     }
+
+    DemoUI_BuildTypePanel();
 
     if(g_demo_show_legacy)
     {

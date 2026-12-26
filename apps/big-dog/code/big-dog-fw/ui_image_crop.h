@@ -61,7 +61,7 @@ UI_ImageCropDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *
     else
     {
         R_PushRect(dl, Rng2F32_FromXYWH(dx + dw * 0.5f - 80.0f, dy + dh * 0.5f - 10.0f, 160.0f, 20.0f),
-                   Theme_Alpha(Theme_Bg, 0.75f));
+                   Theme_Alpha(Theme_Panel2, 0.90f));
     }
 
     F32 x0 = dx + Clamp(0.0f, crop->sel_x, (F32)crop->image_w) * scale;

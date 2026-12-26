@@ -684,9 +684,9 @@ Platform_DialogPathClone(Arena *arena, const WCHAR *wide, USize len, ErrorStatus
     return result;
 }
 
-// The app itself stays DPI-unaware so its native pixel UI keeps the size DWM
-// gives it. Only the common file dialogs are created under a per-monitor aware
-// thread context, which is what makes them render crisp at 125/150/200%.
+// The app process is per-monitor DPI aware (Platform_EnableDpiAwareness). File
+// dialogs are still opened under a per-monitor aware thread context so they
+// render crisp even if the process awareness could not be raised.
 typedef HANDLE (WINAPI *PlatformSetThreadDpiAwarenessContextFn)(HANDLE);
 
 typedef struct PlatformDialogDpiScope
@@ -1309,6 +1309,77 @@ Platform_ClipboardSetText(Arena *arena, String8 text, ErrorStatus *err)
     return ok;
 }
 
+
+// Per-monitor DPI awareness. Call once before creating any window; the app
+// renders at physical device pixels and scales its UI layout logically.
+function void
+Platform_EnableDpiAwareness(void)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if(!user32)
+    {
+        return;
+    }
+
+    // DPI_AWARENESS_CONTEXT handles are negative pseudo-values:
+    // -4 = PER_MONITOR_AWARE_V2 (Win10 1703+), -3 = PER_MONITOR_AWARE.
+    typedef BOOL (WINAPI *SetProcessDpiAwarenessContextFn)(HANDLE);
+    SetProcessDpiAwarenessContextFn set_ctx =
+        (SetProcessDpiAwarenessContextFn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    if(set_ctx)
+    {
+        if(set_ctx((HANDLE)(LONG_PTR)-4)) return;
+        if(set_ctx((HANDLE)(LONG_PTR)-3)) return;
+    }
+
+    typedef BOOL (WINAPI *SetProcessDPIAwareFn)(void);
+    SetProcessDPIAwareFn set_aware =
+        (SetProcessDPIAwareFn)GetProcAddress(user32, "SetProcessDPIAware");
+    if(set_aware)
+    {
+        set_aware();
+    }
+}
+
+function U32
+Platform_GetSystemDpi(void)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if(user32)
+    {
+        typedef UINT (WINAPI *GetDpiForSystemFn)(void);
+        GetDpiForSystemFn get_dpi =
+            (GetDpiForSystemFn)GetProcAddress(user32, "GetDpiForSystem");
+        if(get_dpi)
+        {
+            UINT dpi = get_dpi();
+            if(dpi) return (U32)dpi;
+        }
+    }
+
+    // GetDpiForSystem exists on Windows 10 1607+; 96 is the safe legacy DPI.
+    return 96;
+}
+
+function U32
+Platform_GetDpiForWindow(HWND hwnd)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if(user32)
+    {
+        typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+        GetDpiForWindowFn get_dpi =
+            (GetDpiForWindowFn)GetProcAddress(user32, "GetDpiForWindow");
+        if(get_dpi && hwnd)
+        {
+            UINT dpi = get_dpi(hwnd);
+            if(dpi) return (U32)dpi;
+        }
+    }
+
+    U32 system_dpi = Platform_GetSystemDpi();
+    return system_dpi ? system_dpi : 96;
+}
 
 // executable directory, always ending in a separator.
 global_var char g_platform_exe_dir[MAX_PATH];

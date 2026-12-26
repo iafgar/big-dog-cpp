@@ -58,8 +58,8 @@
 #include "big-dog-fw\platform.h"
 #include "big-dog-fw\telemetry.h"
 
-#define STB_TRUETYPE_IMPLEMENTATION
-#include "big-dog-fw\\deps\\stb\\stb_truetype.h"
+// FreeType, single-object implementation inside this translation unit.
+#include "big-dog-fw/deps/freetype/ft_impl.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "big-dog-fw\\deps\\stb\\stb_image.h"
 #undef STB_IMAGE_IMPLEMENTATION
@@ -142,9 +142,11 @@ App_DrawFrame(F64 elapsed_seconds, B8 sync_present)
     (void)elapsed_seconds;
 
     R_DrawList ui_list;
-    R_Begin(&ui_list, &g_app.frame,
-            (F32)g_render.render_width, (F32)g_render.render_height,
-            &g_font_texture);
+    F32 ui_scale = Render_UiScale();
+    F32 ui_w = (F32)g_render.render_width / ui_scale;
+    F32 ui_h = (F32)g_render.render_height / ui_scale;
+    R_Begin(&ui_list, &g_app.frame, ui_w, ui_h, &g_font_texture);
+    ui_list.pixel_scale = ui_scale;
     UI_Draw(&ui_list);
 
     D3D11_DrawAndPresent(&ui_list, sync_present);
@@ -287,11 +289,30 @@ WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     } break;
     case WM_SHOWWINDOW:
     case WM_ACTIVATE:
-    case WM_DPICHANGED:
     {
         LRESULT result = DefWindowProcW(hwnd, msg, wparam, lparam);
         App_RequestFrame();
         return result;
+    } break;
+    case WM_DPICHANGED:
+    {
+        UINT new_dpi = HIWORD(wparam);
+        const RECT *suggested = (const RECT *)lparam;
+        if(new_dpi > 0)
+        {
+            g_render.ui_scale = (F32)new_dpi / 96.0f;
+            TT_FontAtlasSetScale(&g_font.data, Render_UiScale());
+        }
+        if(suggested)
+        {
+            SetWindowPos(hwnd, NULL,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        App_RequestFrame();
+        return 0;
     } break;
     case WM_KEYDOWN:
     //case WM_SYSKEYDOWN:
@@ -486,9 +507,53 @@ App_LoadAssets(ErrorStatus *err)
         ErrorStatus_AddContext(err, "App_LoadAssets");
         goto cleanup;
     }
+    TT_FontAtlasSetScale(&g_font.data, Render_UiScale());
+
+    // Fonts offered by the text panel dropdown: primary bundled font plus
+    // system UI faces that exist on this machine (missing ones are skipped).
+    g_demo_font_count = 0;
+    g_demo_font_face = 0;
+    g_demo_fonts[g_demo_font_count].name = "JetBrains Mono";
+    g_demo_fonts[g_demo_font_count].face_index = 0;
+    g_demo_font_count += 1;
+    {
+        char win_dir[MAX_PATH];
+        if(GetWindowsDirectoryA(win_dir, (UINT)sizeof(win_dir)))
+        {
+            static const char *system_files[] =
+            {
+                "segoeui.ttf", "arial.ttf", "calibri.ttf", "consola.ttf",
+                "georgia.ttf", "times.ttf", "verdana.ttf", "CascadiaMono.ttf",
+            };
+            static const char *system_names[] =
+            {
+                "Segoe UI", "Arial", "Calibri", "Consolas",
+                "Georgia", "Times New Roman", "Verdana", "Cascadia Mono",
+            };
+            for(U32 i = 0; i < ArrayCount(system_files); i += 1)
+            {
+                if(g_font.data.face_count >= FONT_MAX_FACES)
+                {
+                    break;
+                }
+                String8Buffer path_buf = {};
+                String8Buffer_PushV(&g_app.assets, &path_buf, "%s\\Fonts\\%s",
+                                    win_dir, system_files[i]);
+                ErrorStatus face_err = {};
+                if(TT_FontAtlasAddFace(&g_font.data, String8Buffer_View(&path_buf), &face_err))
+                {
+                    g_demo_fonts[g_demo_font_count].name = system_names[i];
+                    g_demo_fonts[g_demo_font_count].face_index = g_font.data.face_count - 1;
+                    g_demo_font_count += 1;
+                }
+            }
+        }
+    }
+    Log_WriteF(LogLevel_Info, "[font] %u faces loaded, ui_scale=%.2f",
+               (unsigned)g_demo_font_count, (double)Render_UiScale());
 
     Tele_PushScope("Font.Upload");
-    ok = D3D11_FontUpload(&g_app.assets, &g_font, err);
+    ok = D3D11_FontUpload(&g_font, err);
     Tele_PopScope();
     if(!ok)
     {
@@ -521,6 +586,7 @@ Main_ShutdownResources(void)
 {
     DemoUI_Shutdown();
     D3D11_FontRelease(&g_font);
+    TT_FontAtlasShutdown(&g_font.data);
     D3D11_TextureRelease(&g_icon_texture);
     Platform_MemZero(&g_font_texture, sizeof(g_font_texture));
     D3D11_Shutdown();
@@ -584,6 +650,7 @@ App_RenderFrame(B8 continuous_frame, B8 sync_present)
     // per-frame arena: strings, the box list and UI geometry all come from
     // here and are dropped once per frame.
     Arena_SetPos(&g_app.frame, 0);
+    TT_FontAtlasBeginFrame(&g_font.data);
 
     Tele_PushScope("Input");
     // the UI lives in render space; APP mode maps 1:1 to the client area.
@@ -640,8 +707,11 @@ App_RenderFrame(B8 continuous_frame, B8 sync_present)
     Tele_PushScope("UI.Begin");
     // Wall-clock timers (double click, caret blink, tooltips) use the real
     // delta; animations use the idle-gap-free step.
+    F32 ui_scale = Render_UiScale();
+    F32 ui_w = (F32)g_render.render_width / ui_scale;
+    F32 ui_h = (F32)g_render.render_height / ui_scale;
     UI_Begin(&g_font.data, UI_FONT_SIZE_DEFAULT,
-             Rng2F32_FromXYWH(0.0f, 0.0f, (F32)g_render.render_width, (F32)g_render.render_height),
+             Rng2F32_FromXYWH(0.0f, 0.0f, ui_w, ui_h),
              ui_input,
              delta_seconds, dt_anim);
     Tele_PopScope();
@@ -669,9 +739,16 @@ int WINAPI
 wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 {
     Platform_ResolveExeDir();
+    Platform_EnableDpiAwareness();
+    Theme_SetMode(ThemeMode_Light);
 
     g_render.aspect_ratio = R_DEFAULT_ASPECT_RATIO;
     g_render.reference_height = R_DEFAULT_REFERENCE_HEIGHT;
+    g_render.ui_scale = (F32)Platform_GetSystemDpi() / 96.0f;
+    if(g_render.ui_scale <= 0.0f)
+    {
+        g_render.ui_scale = 1.0f;
+    }
 
     Time_Init();
 
@@ -717,7 +794,10 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         return 1;
     }
 
-    RECT rect = {0, 0, 1280, 720};
+    // Initial window keeps the 1280x720 logical size scaled to physical pixels.
+    F32 window_scale = g_render.ui_scale > 0.0f ? g_render.ui_scale : 1.0f;
+    RECT rect = {0, 0, (LONG)(1280.0f * window_scale + 0.5f),
+                       (LONG)(720.0f * window_scale + 0.5f)};
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
     Tele_PushScope("Window.Create");
