@@ -474,6 +474,7 @@ enum
     UI_SignalFlag_RightClicked = (1 << 6),
     UI_SignalFlag_Dragging     = (1 << 7),
     UI_SignalFlag_Focused      = (1 << 8),
+    UI_SignalFlag_MiddleClicked = (1 << 9),
 };
 
 typedef struct UI_Signal
@@ -490,6 +491,7 @@ typedef struct UI_Signal
 #define UI_SigReleased(s)    (((s).f & UI_SignalFlag_Released) != 0)
 #define UI_SigClicked(s)     (((s).f & UI_SignalFlag_Clicked) != 0)
 #define UI_SigRightClicked(s) (((s).f & UI_SignalFlag_RightClicked) != 0)
+#define UI_SigMiddleClicked(s) (((s).f & UI_SignalFlag_MiddleClicked) != 0)
 #define UI_SigMouseOver(s)  (((s).f & UI_SignalFlag_MouseOver) != 0)
 #define UI_SigDragging(s)    (((s).f & UI_SignalFlag_Dragging) != 0)
 #define UI_SigFocused(s)     (((s).f & UI_SignalFlag_Focused) != 0)
@@ -742,6 +744,7 @@ typedef struct UI_Input
     B32 left_pressed;
     B32 left_released;
     B32 right_pressed;
+    B32 middle_pressed;
     F32 wheel;            // in notches; fractional touchpad deltas preserved
     B32 tab_pressed;
     B32 nav_prev_pressed; // shift+tab, left, up
@@ -1966,6 +1969,11 @@ UI_SignalFromBox(UI_Box *box)
     if(over && ui->input.right_pressed)
     {
         sig.f |= UI_SignalFlag_RightClicked;
+    }
+
+    if(over && ui->input.middle_pressed)
+    {
+        sig.f |= UI_SignalFlag_MiddleClicked;
     }
 
     return sig;

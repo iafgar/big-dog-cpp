@@ -820,6 +820,7 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
     ui_input.left_pressed = g_host.input.mouse_pressed[0];
     ui_input.left_released = g_host.input.mouse_released[0];
     ui_input.right_pressed = g_host.input.mouse_pressed[1];
+    ui_input.middle_pressed = g_host.input.mouse_pressed[2];
     ui_input.wheel = g_host.input.wheel;
 
     ui_input.tab_pressed = g_host.input.pressed[VK_TAB];

@@ -326,7 +326,7 @@ Las capas se pintan completas en orden: `root`, `popup_root`, `tooltip_root`.
 ### Input (`UI_Input`)
 
 - Ratón por polling: `mouse`, `mouse_delta`, `left_down/pressed/released`,
-  `right_pressed`, `wheel`, `shift_down`.
+  `right_pressed`, `middle_pressed`, `wheel`, `shift_down`.
 - Teclado/acción: `tab_pressed`, `nav_prev_pressed`, `nav_next_pressed`,
   `accept_pressed`, `cancel_pressed`.
 - Eventos de teclado/texto: `events` / `event_count` (`UI_Event`: `Key` con virtual key y
@@ -369,11 +369,11 @@ transparente. `UI_WantsKeyboard()` indica si la UI ya consumió teclado o hay un
 `UI_SignalFromBox(box)` devuelve flags:
 
 `MouseOver`, `Hot`, `Active`, `Pressed`, `Released`, `Clicked`, `RightClicked`,
-`Dragging`, `Focused`.
+`MiddleClicked`, `Dragging`, `Focused`.
 
 Macros de consulta: `UI_SigHot`, `UI_SigActive`, `UI_SigPressed`, `UI_SigReleased`,
-`UI_SigClicked`, `UI_SigRightClicked`, `UI_SigMouseOver`, `UI_SigDragging`,
-`UI_SigFocused`. `sig.mouse` es la posición actual y `sig.drag_delta` el arrastre desde
+`UI_SigClicked`, `UI_SigRightClicked`, `UI_SigMiddleClicked`, `UI_SigMouseOver`,
+`UI_SigDragging`, `UI_SigFocused`. `sig.mouse` es la posición actual y `sig.drag_delta` el arrastre desde
 `drag_start`.
 
 Mientras hay un popup abierto (`open_popup_key != 0`), todo box fuera de él (salvo su
@@ -711,10 +711,14 @@ Headers de widgets:
   (trigger full-width + popup de opciones con valor seleccionado y cierre de popup). El
   trigger conserva foco y anillo (`FocusRingOnClick`) al clickearse o al elegir una
   opción, y `↑`/`↓` cambian la opción manteniendo el foco (sin moverlo a otro widget).
-- `ui_tabs.h`: `UI_TabStripOpt`, `UI_TabStripBegin`/`UI_TabStripEnd`,
-  `UI_TabStripScrollBegin`/`UI_TabStripScrollEnd`, `UI_TabItem`/`UI_TabItemResult`
-  (pestaña con label, estado activo, punto de estado y botón cerrar). La app provee
-  los datos y acciones; los controles extra van al final del strip.
+- `ui_tabs.h`: `UI_TabStripOpt`, `UI_TabStripState`, `UI_TabStripBegin`/`UI_TabStripEnd`,
+  `UI_TabStripScrollBegin`/`UI_TabStripScrollEnd`, `UI_TabItem`/`UI_TabItemResult` y
+  `UI_TabStripResult` (pestaña con label, estado activo, punto de estado y botón cerrar
+  solo cuando `closable` está activo; el click medio también cierra si es cerrable). La
+  app provee los datos, el orden y la pestaña activa; `UI_TabStripEnd` devuelve
+  `activate_index` y `move_from`/`move_to` para reordenar arrastrando o con
+  Ctrl+PageUp/PageDown (activar) y Ctrl+Shift+PageUp/PageDown (mover la activa). Los
+  controles extra van al final del strip.
 - `ui_view2d.h`: `UI_View2D` (cámara scale/offset + `ready`), fit con padding,
   transformaciones pantalla↔local, zoom anclado, `UI_RectContain` y bandas/etiquetas de
   overlay sobre imágenes (`UI_PushImageBand`, `UI_PushImageBandLabel`).

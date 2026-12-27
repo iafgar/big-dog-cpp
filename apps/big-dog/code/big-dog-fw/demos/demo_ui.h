@@ -143,6 +143,8 @@ global_var B8 g_demo_close_hint;
 global_var AudioClip g_demo_audio_tone;
 global_var AudioHandle g_demo_audio_loop = AUDIO_HANDLE_INVALID;
 global_var U32 g_demo_main_tab = 0; // 0 = polígonos, 1 = visualizador de audio
+global_var U32 g_demo_tab_order[2] = {0, 1};
+global_var UI_TabStripState g_demo_tab_strip_state;
 
 function F32
 DemoUI_Cross(Vec2F32 a, Vec2F32 b, Vec2F32 c)
@@ -731,28 +733,57 @@ DemoUI_Build(void)
         UI_Parent(right)
         {
             UI_TabStripOpt strip_opt = UI_TabStripOptDefault();
-            UI_Box *strip = UI_TabStripBegin(UI_KeyFromString(right->key, S("###demo_main_tabs")), strip_opt);
+            UI_Box *strip = UI_TabStripBegin(UI_KeyFromString(right->key, S("###demo_main_tabs")),
+                                             strip_opt, &g_demo_tab_strip_state);
 
-            UI_TabItemOpt poly_opt = {};
-            poly_opt.label = S("Polígonos");
-            poly_opt.active = (g_demo_main_tab == 0);
-            UI_TabItemResult poly_tab = UI_TabItem(
-                UI_KeyFromString(strip->key, S("###tab_polygons")), poly_opt);
-            if(UI_SigClicked(poly_tab.sig))
+            for(U32 tab_i = 0; tab_i < 2; tab_i += 1)
             {
-                g_demo_main_tab = 0;
+                U32 tab_id = g_demo_tab_order[tab_i];
+
+                UI_TabItemOpt tab_opt = {};
+                tab_opt.label = tab_id == 0 ? S("Polígonos") : S("Visualizador MP3");
+                tab_opt.active = (g_demo_main_tab == tab_id);
+                tab_opt.closable = false;
+
+                UI_Key tab_key = tab_id == 0
+                                     ? UI_KeyFromString(strip->key, S("###tab_polygons"))
+                                     : UI_KeyFromString(strip->key, S("###tab_audio"));
+                UI_TabItemResult tab = UI_TabItem(tab_key, tab_opt);
+                if(UI_SigClicked(tab.sig))
+                {
+                    g_demo_main_tab = tab_id;
+                }
             }
 
-            UI_TabItemOpt audio_opt = {};
-            audio_opt.label = S("Visualizador MP3");
-            audio_opt.active = (g_demo_main_tab == 1);
-            UI_TabItemResult audio_tab = UI_TabItem(
-                UI_KeyFromString(strip->key, S("###tab_audio")), audio_opt);
-            if(UI_SigClicked(audio_tab.sig))
+            UI_TabStripResult strip_result = UI_TabStripEnd();
+            if(strip_result.activate_index >= 0 && strip_result.activate_index < 2)
             {
-                g_demo_main_tab = 1;
+                g_demo_main_tab = g_demo_tab_order[strip_result.activate_index];
             }
-            UI_TabStripEnd();
+            if(strip_result.move_from >= 0 && strip_result.move_to >= 0)
+            {
+                S32 from = strip_result.move_from;
+                S32 to = strip_result.move_to;
+                if(from < 2 && to < 2 && from != to)
+                {
+                    U32 moved = g_demo_tab_order[from];
+                    if(from < to)
+                    {
+                        for(S32 i = from; i < to; i += 1)
+                        {
+                            g_demo_tab_order[i] = g_demo_tab_order[i + 1];
+                        }
+                    }
+                    else
+                    {
+                        for(S32 i = from; i > to; i -= 1)
+                        {
+                            g_demo_tab_order[i] = g_demo_tab_order[i - 1];
+                        }
+                    }
+                    g_demo_tab_order[to] = moved;
+                }
+            }
 
             UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
             UI_SetNextPrefSize(Axis2_Y, UI_Fill(1.0f, 1.0f));
