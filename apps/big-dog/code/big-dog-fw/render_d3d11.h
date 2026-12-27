@@ -38,7 +38,7 @@ typedef struct RenderD3D11State
     ID3D11Texture2D *internal_texture; // resolved non-MSAA target (blit/screenshot)
     ID3D11RenderTargetView *internal_rtv; // msaa_texture RTV when MSAA is active
     ID3D11ShaderResourceView *internal_srv;
-    ID3D11Texture2D *depth_texture;
+    ID3D11Texture2D *depth_texture; // optional depth/stencil target
     ID3D11DepthStencilView *depth_dsv;
     ID3D11VertexShader *blit_vs;
     ID3D11PixelShader *blit_ps;
@@ -62,6 +62,7 @@ typedef struct RenderD3D11State
     UINT pending_width;
     UINT pending_height;
     U32 requested_msaa_samples;
+    B8 requested_depth_stencil;
     U32 msaa_samples; // active sample count on the current internal target
     B8 has_pending_resize;
     B8 device_lost;
@@ -81,12 +82,13 @@ function void Render_UpdateSize(void);
 // Zero-initialized RenderD3D11State behaves as APP mode without vsync and
 // without MSAA until configured.
 function void
-Render_Configure(HostMode mode, B8 vsync, U32 msaa_samples,
+Render_Configure(HostMode mode, B8 vsync, U32 msaa_samples, B8 depth_stencil,
                  F32 aspect_ratio, U32 reference_height)
 {
     g_render.mode = (mode == HostMode_Game) ? HostMode_Game : HostMode_App;
     g_render.vsync = vsync;
     g_render.requested_msaa_samples = msaa_samples;
+    g_render.requested_depth_stencil = depth_stencil;
     g_render.aspect_ratio = aspect_ratio > 0.0f ? aspect_ratio : APP_CONF_VIRTUAL_ASPECT_DEFAULT;
     g_render.reference_height = reference_height ? reference_height : APP_CONF_VIRTUAL_HEIGHT_DEFAULT;
     Render_UpdateSize();
@@ -502,8 +504,6 @@ D3D11_ReleaseInternalTarget(void)
         g_render.internal_texture = NULL;
     }
 
-    g_render.msaa_samples = 0;
-
     if(g_render.depth_dsv)
     {
         ID3D11DepthStencilView_Release(g_render.depth_dsv);
@@ -515,6 +515,8 @@ D3D11_ReleaseInternalTarget(void)
         ID3D11Texture2D_Release(g_render.depth_texture);
         g_render.depth_texture = NULL;
     }
+
+    g_render.msaa_samples = 0;
 }
 
 function B8
@@ -534,19 +536,23 @@ D3D11_CreateInternalTarget(ErrorStatus *err)
     if(requested_samples > 1)
     {
         // Walk the requested count down through power-of-two candidates until
-        // the device accepts both the color and depth formats. Falls back to 1.
+        // the device accepts the color format (and depth when enabled). Falls
+        // back to 1.
         for(U32 candidate = requested_samples; candidate > 1; candidate /= 2)
         {
             UINT color_quality_levels = 0;
-            UINT depth_quality_levels = 0;
             HRESULT color_hr = ID3D11Device_CheckMultisampleQualityLevels(
                 g_render.device, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 candidate, &color_quality_levels);
-            HRESULT depth_hr = ID3D11Device_CheckMultisampleQualityLevels(
-                g_render.device, DXGI_FORMAT_D24_UNORM_S8_UINT,
-                candidate, &depth_quality_levels);
-            B8 supported = SUCCEEDED(color_hr) && color_quality_levels > 0 &&
-                           SUCCEEDED(depth_hr) && depth_quality_levels > 0;
+            B8 supported = SUCCEEDED(color_hr) && color_quality_levels > 0;
+            if(supported && g_render.requested_depth_stencil)
+            {
+                UINT depth_quality_levels = 0;
+                HRESULT depth_hr = ID3D11Device_CheckMultisampleQualityLevels(
+                    g_render.device, DXGI_FORMAT_D24_UNORM_S8_UINT,
+                    candidate, &depth_quality_levels);
+                supported = SUCCEEDED(depth_hr) && depth_quality_levels > 0;
+            }
             if(supported)
             {
                 sample_count = candidate;
@@ -620,6 +626,10 @@ D3D11_CreateInternalTarget(ErrorStatus *err)
         goto fail;
     }
 
+    // Optional depth/stencil target. Off by default: the UI is flat 2D
+    // geometry with depth test/writes disabled, so the pass never needs it;
+    // enabling it allocates a full-size (and full-MSAA) D24S8 texture.
+    if(g_render.requested_depth_stencil)
     {
         D3D11_TEXTURE2D_DESC depth_desc = {};
         depth_desc.Width = g_render.render_width;
@@ -640,16 +650,17 @@ D3D11_CreateInternalTarget(ErrorStatus *err)
                                    (unsigned)sample_count);
             goto fail;
         }
-    }
 
-    hr = ID3D11Device_CreateDepthStencilView(g_render.device, (ID3D11Resource *)g_render.depth_texture, NULL, &g_render.depth_dsv);
-    if(FAILED(hr))
-    {
-        ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
-                               "CreateDepthStencilView(depth target) failed");
-        goto fail;
+        hr = ID3D11Device_CreateDepthStencilView(g_render.device,
+                                                 (ID3D11Resource *)g_render.depth_texture,
+                                                 NULL, &g_render.depth_dsv);
+        if(FAILED(hr))
+        {
+            ErrorStatus_SetHRESULT(err, ErrorCode_D3D11_CreateInternalTarget, hr,
+                                   "CreateDepthStencilView(depth target) failed");
+            goto fail;
+        }
     }
-
     g_render.msaa_samples = sample_count;
 
     Tele_PopFunc();
@@ -1908,7 +1919,12 @@ D3D11_DrawAndPresent(R_DrawList *dl, B8 sync_present)
     ID3D11DeviceContext_OMSetRenderTargets(g_render.context, 1, &g_render.internal_rtv, g_render.depth_dsv);
     ID3D11DeviceContext_RSSetViewports(g_render.context, 1, &internal_viewport);
     ID3D11DeviceContext_ClearRenderTargetView(g_render.context, g_render.internal_rtv, clear_color);
-    ID3D11DeviceContext_ClearDepthStencilView(g_render.context, g_render.depth_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    if(g_render.depth_dsv)
+    {
+        ID3D11DeviceContext_ClearDepthStencilView(g_render.context, g_render.depth_dsv,
+                                                   D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+                                                   1.0f, 0);
+    }
     ID3D11DeviceContext_IASetPrimitiveTopology(g_render.context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     D3D11_FontSync(&g_font);

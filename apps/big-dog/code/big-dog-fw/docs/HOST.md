@@ -78,6 +78,9 @@ Regla general: **cero significa default**. Un `AppConfig config = {};` es válid
 - `audio` usa `HostToggle` (`Default = 0` = on) y `audio_voice_cap` es la capacidad
   del pool de voces (`0` = `APP_CONF_AUDIO_VOICES_DEFAULT_CAP`). Un fallo al abrir
   el dispositivo degrada con warning y deja el audio deshabilitado; ver `AUDIO.md`.
+- `depth_stencil` usa `HostToggle` (`Default = 0` = off,
+  `APP_CONF_DEPTH_STENCIL_DEFAULT=0`). Enciende el depth/stencil target D24S8 del
+  renderer (mismo sample count que MSAA); ver `RENDERER.md`.
 - Títulos y paths son `String8`; si están vacíos se usa el default.
 
 ### Fuentes y tamaños

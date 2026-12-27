@@ -68,6 +68,7 @@ typedef struct AppConfig
     U32 audio_voice_cap;    // 0 = APP_CONF_AUDIO_VOICES_DEFAULT_CAP
 
     U32 msaa_samples;       // 0 = APP_CONF_MSAA_DEFAULT
+    HostToggle depth_stencil; // 0 = APP_CONF_DEPTH_STENCIL_DEFAULT (off)
     F32 virtual_aspect_ratio; // 0 = APP_CONF_VIRTUAL_ASPECT_DEFAULT
     U32 virtual_reference_height; // 0 = APP_CONF_VIRTUAL_HEIGHT_DEFAULT
 

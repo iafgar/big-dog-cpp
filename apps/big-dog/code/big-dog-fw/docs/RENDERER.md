@@ -223,11 +223,16 @@ pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por fra
   en el back buffer UNORM. Los glifos son cobertura pura (`tex_weight = 2`), así que su
   alpha se compone en lineal sin parches de contraste.
 - Con `msaa_samples` configurado en `AppConfig` (default `APP_CONF_MSAA_DEFAULT=1`), el
-  render target interno usa MSAA en color y depth. Al terminar el frame se hace
-  `ResolveSubresource` a una textura RGBA8 no-MSAA con SRV, que es la que se usa para el
-  blit al display y para `D3D11_SaveScreenshot`. Si el dispositivo no soporta el conteo
-  pedido, se prueban conteos menores hasta 1x; una falla de creación de MSAA loguea
-  warning y cae a 1x.
+  render target interno usa MSAA en color. El depth/stencil target es opcional:
+  `depth_stencil` en `AppConfig` (default off,
+  `APP_CONF_DEPTH_STENCIL_DEFAULT=0`). Apagado no se asigna textura de depth y el pase
+  bindea un DSV nulo; encendido se aloca una textura `D24_UNORM_S8_UINT` con el mismo
+  sample count (y el conteo MSAA exige soporte de color y depth), se bindea y se limpia
+  cada frame. La UI sigue dibujando con depth test/writes deshabilitados. Al
+  terminar el frame se hace `ResolveSubresource` a una textura RGBA8 no-MSAA con SRV, que
+  es la que se usa para el blit al display y para `D3D11_SaveScreenshot`. Si el
+  dispositivo no soporta el conteo pedido, se prueban conteos menores hasta 1x; una falla
+  de creación de MSAA loguea warning y cae a 1x.
 
 ### `D3D11_DrawDrawList(R_DrawList *dl)`
 

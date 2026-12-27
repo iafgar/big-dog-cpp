@@ -20,7 +20,6 @@ App_Config(void)
     config.window_title = S("big-dog framework");
     config.mode = HostMode_App;
     config.theme = ThemeMode_Light;
-    config.msaa_samples = 4;
     config.default_font_size = APP_CONF_FONT_SIZE_DEFAULT;
     config.fonts = g_config_fonts;
     config.font_count = ArrayCount(g_config_fonts);

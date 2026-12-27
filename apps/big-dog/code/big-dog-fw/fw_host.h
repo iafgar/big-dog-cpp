@@ -38,6 +38,7 @@ typedef struct HostSettings
     B8 audio;
     U32 audio_voice_cap;
     U32 msaa_samples;
+    B8 depth_stencil;
     F32 virtual_aspect_ratio;
     U32 virtual_reference_height;
     U32 game_frame_hz;
@@ -196,6 +197,8 @@ Host_ResolveConfig(const AppConfig *cfg, HostSettings *out)
 
     out->msaa_samples = Host_ResolveU32(cfg->msaa_samples, APP_CONF_MSAA_DEFAULT,
                                         APP_CONF_MSAA_MIN, APP_CONF_MSAA_MAX, "msaa_samples");
+    out->depth_stencil = Host_ResolveToggle(cfg->depth_stencil,
+                                            (B8)APP_CONF_DEPTH_STENCIL_DEFAULT);
     out->virtual_aspect_ratio = Host_ResolveF32(cfg->virtual_aspect_ratio,
                                                 APP_CONF_VIRTUAL_ASPECT_DEFAULT,
                                                 APP_CONF_VIRTUAL_ASPECT_MIN,
@@ -960,7 +963,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         g_render.ui_scale = 1.0f;
     }
     Render_Configure(g_host.settings.mode, g_host.settings.vsync,
-                     g_host.settings.msaa_samples,
+                     g_host.settings.msaa_samples, g_host.settings.depth_stencil,
                      g_host.settings.virtual_aspect_ratio,
                      g_host.settings.virtual_reference_height);
 

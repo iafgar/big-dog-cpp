@@ -5005,6 +5005,7 @@ UI_ColorPicker(UI_Key key, UI_ColorPickerState *state, Vec4F32 *color, B8 with_a
     }
 
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
+    UI_SetNextHeight(UI_ChildrenSum(1.0f));
     UI_SetNextPad(0.0f);
     UI_SetNextGap(UI_Em(0.45f));
     UI_Box *root = UI_BoxMakeFromKey(0, key);

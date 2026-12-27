@@ -609,7 +609,9 @@ DemoUI_Build(void)
 
         UI_Box *sidebar = UI_BoxMake(UI_BoxFlag_DrawBackground |
                                      UI_BoxFlag_DrawBorder |
-                                     UI_BoxFlag_Clip,
+                                     UI_BoxFlag_Clip |
+                                     UI_BoxFlag_ScrollY |
+                                     UI_BoxFlag_AllowOverflowY,
                                      S("###demo_sidebar"));
         UI_Parent(sidebar)
         {
@@ -630,7 +632,7 @@ DemoUI_Build(void)
             UI_BoxMake(UI_BoxFlag_DrawBorder, S("###current_color"));
 
             UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 0.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 1.0f));
             UI_SetNextPad(0.0f);
             UI_SetNextGap(UI_Em(0.5f));
             UI_Box *audio_row = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###demo_audio"));
@@ -666,7 +668,7 @@ DemoUI_Build(void)
             }
 
             UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 0.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.4f, 1.0f));
             UI_SetNextPad(0.0f);
             UI_SetNextGap(UI_Em(0.5f));
             UI_Box *options = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###demo_options"));
@@ -692,7 +694,7 @@ DemoUI_Build(void)
             }
 
             UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
-            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 0.0f));
+            UI_SetNextPrefSize(Axis2_Y, UI_EmSize(1.5f, 1.0f));
             UI_SetNextPad(0.0f);
             UI_SetNextGap(UI_Em(0.5f));
             UI_Box *actions = UI_BoxMake(UI_BoxFlag_LayoutRow, S("###demo_actions"));
@@ -722,6 +724,7 @@ DemoUI_Build(void)
                 DemoAudioViz_BuildSidebar();
             }
         }
+        UI_Scrollbar(sidebar, Axis2_Y);
 
         //- columna derecha: pestañas (polígonos / visualizador de audio) + contenido
         UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
