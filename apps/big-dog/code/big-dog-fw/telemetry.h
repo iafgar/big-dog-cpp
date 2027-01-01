@@ -1,8 +1,10 @@
 #pragma once
 
+#include "base.h"
+
 // Lightweight, always-on CPU telemetry.
 //
-// Push/pop scopes are manual and single-threaded:
+// Push/pop scopes are explicit and single-threaded:
 //
 //     Tele_PushFunc();                 // name = __FUNCTION__
 //     ...
@@ -16,7 +18,28 @@
 // inclusive and self time. Names are interned once per call site, so the hot
 // path is just two clock reads and a stack push/pop.
 //
+// Scopes are only recorded inside an explicit phase (startup, frame or
+// shutdown). Pushes outside a phase are balanced no-ops so instrumentation in
+// platform functions called before startup or after shutdown is harmless.
+//
 // A capture records per-frame samples for N frames and writes a CSV on demand.
+//
+// Compile-time switches:
+//   TELE_ENABLE               0 compiles the instrumentation out.
+//   TELE_TRACE_PLATFORM       instruments the heavy Platform_* functions.
+//   TELE_FRAME_HISTORY_ENABLE records the per-frame node timeline (memory heavy).
+
+#ifndef TELE_ENABLE
+#define TELE_ENABLE 1
+#endif
+
+#ifndef TELE_TRACE_PLATFORM
+#define TELE_TRACE_PLATFORM 0
+#endif
+
+#ifndef TELE_FRAME_HISTORY_ENABLE
+#define TELE_FRAME_HISTORY_ENABLE 0
+#endif
 
 #define TELE_MAX_ENTRIES          512
 #define TELE_MAX_DEPTH            64
@@ -38,6 +61,7 @@ typedef enum Tele_BlockKind
     Tele_Block_None = 0,
     Tele_Block_Frame = 1,
     Tele_Block_Startup = 2,
+    Tele_Block_Shutdown = 3,
 } Tele_BlockKind;
 
 typedef struct Tele_Entry
@@ -79,6 +103,7 @@ typedef struct Tele_StackEntry
     S32 entry; // -1 = sentinel (depth overflow / outside a frame)
     U32 kind;
     U32 node_index; // index into the current frame record, or TELE_NODE_NONE
+    U32 parent_node_index; // nearest recorded ancestor when this node was dropped
     S64 start_ticks;
     U64 start_tsc;
     S64 child_ticks;
@@ -155,16 +180,27 @@ typedef struct Tele_EntryStats
     F64 ema_incl_cycles;
 } Tele_EntryStats;
 
+typedef struct Tele_Diagnostics
+{
+    U32 dropped_entries;        // new call sites that did not fit in entries[]
+    U32 stack_overflows;        // scopes that did not fit in stack[]
+    U32 frame_nodes_dropped;    // nodes not recorded in the frame history
+    U32 frames_truncated;       // finalized frames whose node list was truncated
+    U32 outside_scopes;         // scopes pushed while no phase was active
+} Tele_Diagnostics;
+
 typedef struct Tele_State
 {
     F64 qpc_freq;
+    U32 main_thread_id;
 
     Tele_Entry entries[TELE_MAX_ENTRIES];
     U32 entry_count;
 
     Tele_StackEntry stack[TELE_MAX_DEPTH];
     U32 depth;
-    U32 overflow_depth; // pushes that did not fit in stack[] (still balanced by pops)
+    U32 stack_overflow; // pushes inside a phase that did not fit in stack[]
+    U32 outside_depth;  // balanced pushes outside any phase (not recorded)
 
     S64 block_start_ticks;
     U32 block_kind;
@@ -176,12 +212,18 @@ typedef struct Tele_State
     Tele_FrameStats frame_stats;
     F64 ema_frame_ms;
 
+#if TELE_FRAME_HISTORY_ENABLE
     Tele_FrameRecord frame_history[TELE_FRAME_HISTORY];
     U32 frame_history_head;
     U32 frame_history_count;
     U64 frame_counter;
     Tele_FrameRecord *current_frame;
     B8 frame_history_paused;
+#else
+    Tele_FrameRecord *current_frame;
+#endif
+
+    Tele_Diagnostics diagnostics;
 
     B8 reset_pending;
 
@@ -193,7 +235,11 @@ typedef struct Tele_State
     char last_capture_path[260];
 } Tele_State;
 
+#if TELE_ENABLE
 global_var Tele_State g_tele;
+#endif
+
+#if TELE_ENABLE
 
 //
 // CLOCK
@@ -252,6 +298,7 @@ Tele_Intern(const char *name, U32 kind)
 
     if(g_tele.entry_count >= TELE_MAX_ENTRIES)
     {
+        g_tele.diagnostics.dropped_entries += 1;
         return 0; // overflow bucket
     }
 
@@ -272,6 +319,7 @@ Tele_Intern(const char *name, U32 kind)
 
 function void Tele_Init(void);
 function void Tele_WriteCapture(void);
+function char *Platform_Path(char *buffer, USize cap, const char *relative);
 
 function void
 Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
@@ -284,11 +332,32 @@ Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
         Tele_Init();
     }
 
-    if(g_tele.block_kind == Tele_Block_None || g_tele.depth >= TELE_MAX_DEPTH)
+    B8 on_main_thread = (GetCurrentThreadId() == g_tele.main_thread_id);
+    if(!on_main_thread)
     {
-        // Keep push/pop balanced even when we cannot record the scope.
-        g_tele.overflow_depth += 1;
         return;
+    }
+
+    B8 outside_phase = (g_tele.block_kind == Tele_Block_None);
+    if(outside_phase)
+    {
+        // Keep push/pop balanced; scopes outside a phase are not recorded.
+        g_tele.outside_depth += 1;
+        g_tele.diagnostics.outside_scopes += 1;
+        return;
+    }
+
+    B8 stack_full = (g_tele.depth >= TELE_MAX_DEPTH);
+    if(stack_full)
+    {
+        g_tele.stack_overflow += 1;
+        g_tele.diagnostics.stack_overflows += 1;
+        return;
+    }
+
+    if(entry_index >= g_tele.entry_count)
+    {
+        entry_index = 0;
     }
 
     U32 level = g_tele.depth;
@@ -296,6 +365,7 @@ Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
     entry->entry = (S32)entry_index;
     entry->kind = kind;
     entry->node_index = TELE_NODE_NONE;
+    entry->parent_node_index = TELE_NODE_NONE;
     S64 start_ticks = Tele_Qpc();
     entry->start_ticks = start_ticks;
     entry->start_tsc = Tele_Tsc();
@@ -305,19 +375,30 @@ Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
 
     g_tele.entries[entry_index].calls += 1;
 
+#if TELE_FRAME_HISTORY_ENABLE
     Tele_FrameRecord *frame = g_tele.current_frame;
     if(frame)
     {
         frame->calls += 1;
 
-        if(frame->node_count < TELE_FRAME_NODES)
+        U32 parent_node = TELE_NODE_NONE;
+        if(level > 0)
+        {
+            Tele_StackEntry *parent_entry = &g_tele.stack[level - 1];
+            B8 parent_recorded = (parent_entry->node_index != TELE_NODE_NONE);
+            parent_node = parent_recorded ? parent_entry->node_index : parent_entry->parent_node_index;
+        }
+        entry->parent_node_index = parent_node;
+
+        B8 node_fits = (frame->node_count < TELE_FRAME_NODES);
+        if(node_fits)
         {
             U32 node_index = frame->node_count;
             frame->node_count += 1;
 
             Tele_FrameNode *node = &frame->nodes[node_index];
             node->name = g_tele.entries[entry_index].name;
-            node->parent = (level > 0) ? g_tele.stack[level - 1].node_index : TELE_NODE_NONE;
+            node->parent = parent_node;
             node->kind = kind;
             node->depth = (U16)level;
             node->_pad = 0;
@@ -335,16 +416,37 @@ Tele_PushId(U32 entry_index, U32 kind, const char *file, S32 line)
         else
         {
             frame->truncated = true;
+            g_tele.diagnostics.frame_nodes_dropped += 1;
         }
     }
+#else
+    (void)start_ticks;
+#endif
 }
 
 function void
 Tele_PopInternal(U32 kind, const char *file, S32 line)
 {
-    if(g_tele.overflow_depth > 0)
+    if(g_tele.qpc_freq <= 0.0)
     {
-        g_tele.overflow_depth -= 1;
+        return;
+    }
+
+    B8 on_main_thread = (GetCurrentThreadId() == g_tele.main_thread_id);
+    if(!on_main_thread)
+    {
+        return;
+    }
+
+    if(g_tele.outside_depth > 0)
+    {
+        g_tele.outside_depth -= 1;
+        return;
+    }
+
+    if(g_tele.stack_overflow > 0)
+    {
+        g_tele.stack_overflow -= 1;
         return;
     }
 
@@ -380,10 +482,12 @@ Tele_PopInternal(U32 kind, const char *file, S32 line)
     S64 incl_ticks = end_ticks - entry->start_ticks;
     U64 incl_tsc = end_tsc - entry->start_tsc;
 
+#if TELE_FRAME_HISTORY_ENABLE
     if(g_tele.current_frame && entry->node_index != TELE_NODE_NONE)
     {
         g_tele.current_frame->nodes[entry->node_index].dur_ms = Tele_TicksToMs(incl_ticks);
     }
+#endif
 
     S64 self_ticks = incl_ticks - entry->child_ticks;
     if(self_ticks < 0)
@@ -529,6 +633,7 @@ Tele_Init(void)
     LARGE_INTEGER li;
     QueryPerformanceFrequency(&li);
     g_tele.qpc_freq = (F64)li.QuadPart;
+    g_tele.main_thread_id = (U32)GetCurrentThreadId();
     Assertion(g_tele.qpc_freq > 0.0);
 
     // Entry 0 is the overflow bucket, so it never gets a real name.
@@ -555,11 +660,13 @@ Tele_ApplyReset(void)
     g_tele.frame_stats = {};
     g_tele.ema_frame_ms = 0.0;
 
+#if TELE_FRAME_HISTORY_ENABLE
     g_tele.frame_history_head = 0;
     g_tele.frame_history_count = 0;
     g_tele.frame_counter = 0;
-    g_tele.current_frame = NULL;
     g_tele.frame_history_paused = false;
+#endif
+    g_tele.current_frame = NULL;
 
     g_tele.capture_pending = false;
     g_tele.capture_active = false;
@@ -596,18 +703,23 @@ Tele_FrameBegin(void)
         Tele_ApplyReset();
     }
 
-    Assertion(g_tele.block_kind == Tele_Block_None);
+    B8 phase_closed = (g_tele.block_kind == Tele_Block_None);
+    B8 scopes_balanced = (g_tele.depth == 0) && (g_tele.stack_overflow == 0) && (g_tele.outside_depth == 0);
+    Assertion(phase_closed);
+    Assertion(scopes_balanced);
 
     g_tele.block_kind = Tele_Block_Frame;
     g_tele.depth = 0;
-    g_tele.overflow_depth = 0;
+    g_tele.stack_overflow = 0;
+    g_tele.outside_depth = 0;
     g_tele.block_start_ticks = Tele_Qpc();
 
     Tele_ResetCurrentEntries();
 
+    g_tele.current_frame = NULL;
+#if TELE_FRAME_HISTORY_ENABLE
     U64 frame_index = g_tele.frame_counter;
     g_tele.frame_counter += 1;
-    g_tele.current_frame = NULL;
 
     if(!g_tele.frame_history_paused)
     {
@@ -623,6 +735,7 @@ Tele_FrameBegin(void)
         record->vertices = 0;
         g_tele.current_frame = record;
     }
+#endif
 
     if(g_tele.capture_pending)
     {
@@ -647,7 +760,8 @@ function void
 Tele_FrameAbort(void)
 {
     g_tele.depth = 0;
-    g_tele.overflow_depth = 0;
+    g_tele.stack_overflow = 0;
+    g_tele.outside_depth = 0;
     g_tele.current_frame = NULL;
     g_tele.block_kind = Tele_Block_None;
 }
@@ -667,12 +781,12 @@ Tele_FrameEnd(void)
         frame_ms = 0.0;
     }
 
-    if(g_tele.depth != 0 || g_tele.overflow_depth != 0)
+    if(g_tele.depth != 0 || g_tele.stack_overflow != 0)
     {
-        printf("telemetry: %u unbalanced scope(s) at frame end\n", (unsigned)(g_tele.depth + g_tele.overflow_depth));
-        Assertion(g_tele.depth == 0 && g_tele.overflow_depth == 0);
+        printf("telemetry: %u unbalanced scope(s) at frame end\n", (unsigned)(g_tele.depth + g_tele.stack_overflow));
+        Assertion(g_tele.depth == 0 && g_tele.stack_overflow == 0);
         g_tele.depth = 0;
-        g_tele.overflow_depth = 0;
+        g_tele.stack_overflow = 0;
     }
 
     F32 dt = (F32)(frame_ms * 0.001);
@@ -785,19 +899,26 @@ Tele_FrameEnd(void)
         record->other_ms = other_ms;
         record->valid = true;
 
+        if(record->truncated)
+        {
+            g_tele.diagnostics.frames_truncated += 1;
+        }
+
         g_tele.current_frame = NULL;
+#if TELE_FRAME_HISTORY_ENABLE
         g_tele.frame_history_head = (g_tele.frame_history_head + 1) % TELE_FRAME_HISTORY;
         if(g_tele.frame_history_count < TELE_FRAME_HISTORY)
         {
             g_tele.frame_history_count += 1;
         }
+#endif
     }
 
     g_tele.block_kind = Tele_Block_None;
 }
 
 //
-// STARTUP
+// LIFECYCLE PHASES (startup / shutdown)
 //
 
 typedef struct Tele_StartupRow
@@ -821,30 +942,42 @@ Tele_StartupRowCmp(const void *va, const void *vb)
 }
 
 function void
-Tele_StartupBegin(void)
+Tele_PhaseBegin(U32 kind)
 {
     if(g_tele.qpc_freq <= 0.0)
     {
         Tele_Init();
     }
 
-    if(g_tele.block_kind != Tele_Block_None)
+    B8 phase_closed = (g_tele.block_kind == Tele_Block_None);
+    if(!phase_closed)
     {
-        printf("telemetry: startup begin while another block is open\n");
+        printf("telemetry: phase begin while another block is open\n");
         Assertion(g_tele.block_kind == Tele_Block_None);
         return;
     }
 
-    g_tele.block_kind = Tele_Block_Startup;
+    B8 scopes_balanced = (g_tele.depth == 0) && (g_tele.stack_overflow == 0) && (g_tele.outside_depth == 0);
+    if(!scopes_balanced)
+    {
+        printf("telemetry: %u unbalanced scope(s) at phase begin\n",
+               (unsigned)(g_tele.depth + g_tele.stack_overflow + g_tele.outside_depth));
+        Assertion(scopes_balanced);
+    }
+
+    g_tele.block_kind = kind;
     g_tele.depth = 0;
+    g_tele.stack_overflow = 0;
+    g_tele.outside_depth = 0;
     g_tele.block_start_ticks = Tele_Qpc();
     Tele_ResetCurrentEntries();
 }
 
 function void
-Tele_StartupEnd(void)
+Tele_PhaseEnd(U32 expected_kind, const char *label)
 {
-    if(g_tele.block_kind != Tele_Block_Startup)
+    B8 phase_matches = (g_tele.block_kind == expected_kind);
+    if(!phase_matches)
     {
         return;
     }
@@ -852,18 +985,19 @@ Tele_StartupEnd(void)
     S64 end_ticks = Tele_Qpc();
     F64 total_ms = Tele_TicksToMs(end_ticks - g_tele.block_start_ticks);
 
-    if(g_tele.depth != 0 || g_tele.overflow_depth != 0)
+    if(g_tele.depth != 0 || g_tele.stack_overflow != 0)
     {
-        printf("telemetry: %u unbalanced scope(s) at startup end\n", (unsigned)(g_tele.depth + g_tele.overflow_depth));
-        Assertion(g_tele.depth == 0 && g_tele.overflow_depth == 0);
+        printf("telemetry: %u unbalanced scope(s) at %s end\n",
+               (unsigned)(g_tele.depth + g_tele.stack_overflow), label);
+        Assertion(g_tele.depth == 0 && g_tele.stack_overflow == 0);
         g_tele.depth = 0;
-        g_tele.overflow_depth = 0;
+        g_tele.stack_overflow = 0;
     }
 
-    Tele_StartupRow rows[TELE_MAX_ENTRIES];
+    static Tele_StartupRow rows[TELE_MAX_ENTRIES];
     U32 row_count = 0;
 
-    for(U32 i = 0; i < g_tele.entry_count; i += 1)
+    for(U32 i = 0; i < g_tele.entry_count && row_count < ArrayCount(rows); i += 1)
     {
         Tele_Entry *entry = &g_tele.entries[i];
         if(entry->calls == 0)
@@ -882,13 +1016,14 @@ Tele_StartupEnd(void)
 
     qsort(rows, row_count, sizeof(rows[0]), Tele_StartupRowCmp);
 
-    printf("[startup] total %.2f ms\n", total_ms);
-    printf("[startup] incl is inclusive; nested rows overlap\n");
+    printf("[%s] total %.2f ms\n", label, total_ms);
+    printf("[%s] incl is inclusive; nested rows overlap\n", label);
 
     for(U32 i = 0; i < row_count; i += 1)
     {
         Tele_StartupRow *row = &rows[i];
-        printf("[startup] %-36s %8.2f ms  self %7.2f  calls %llu  cycles %llu\n",
+        printf("[%s] %-36s %8.2f ms  self %7.2f  calls %llu  cycles %llu\n",
+               label,
                row->name,
                row->incl_ms,
                row->self_ms,
@@ -896,10 +1031,48 @@ Tele_StartupEnd(void)
                (unsigned long long)row->cycles);
     }
 
+    Tele_Diagnostics *diag = &g_tele.diagnostics;
+    B8 has_diagnostics = diag->dropped_entries != 0 || diag->stack_overflows != 0 ||
+                         diag->frame_nodes_dropped != 0 || diag->frames_truncated != 0;
+    if(has_diagnostics)
+    {
+        printf("[%s] diagnostics: dropped_entries=%u stack_overflows=%u frame_nodes_dropped=%u frames_truncated=%u\n",
+               label,
+               (unsigned)diag->dropped_entries,
+               (unsigned)diag->stack_overflows,
+               (unsigned)diag->frame_nodes_dropped,
+               (unsigned)diag->frames_truncated);
+    }
+
     fflush(stdout);
 
     g_tele.block_kind = Tele_Block_None;
     g_tele.depth = 0;
+    g_tele.stack_overflow = 0;
+}
+
+function void
+Tele_StartupBegin(void)
+{
+    Tele_PhaseBegin(Tele_Block_Startup);
+}
+
+function void
+Tele_StartupEnd(void)
+{
+    Tele_PhaseEnd(Tele_Block_Startup, "startup");
+}
+
+function void
+Tele_ShutdownBegin(void)
+{
+    Tele_PhaseBegin(Tele_Block_Shutdown);
+}
+
+function void
+Tele_ShutdownEnd(void)
+{
+    Tele_PhaseEnd(Tele_Block_Shutdown, "shutdown");
 }
 
 //
@@ -965,24 +1138,49 @@ Tele_WriteCapture(void)
         return;
     }
 
-    CreateDirectoryA("telemetry", NULL);
+    char telemetry_dir[260];
+    Platform_Path(telemetry_dir, sizeof(telemetry_dir), "telemetry");
+    CreateDirectoryA(telemetry_dir, NULL);
 
     SYSTEMTIME now;
     GetLocalTime(&now);
 
     char path[260];
     String8Buffer path_buffer = String8Buffer_Fixed(path, sizeof(path) - 1);
-    String8Buffer_PushV(null, &path_buffer, "telemetry/capture_%04u%02u%02u_%02u%02u%02u_%03u.csv",
-                        (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
-                        (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
-                        (unsigned)now.wMilliseconds);
+    B8 path_ok = String8Buffer_PushV(null, &path_buffer,
+                                     "telemetry\\capture_%04u%02u%02u_%02u%02u%02u_%03u.csv",
+                                     (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
+                                     (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
+                                     (unsigned)now.wMilliseconds);
+    if(!path_ok)
+    {
+        ErrorStatus err = {};
+        ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
+                        "Telemetry capture path is too long");
+        ErrorStatus_Report(&err);
+        return;
+    }
 
-    FILE *file = fopen(path, "wb");
+    char full_path[260];
+    String8Buffer full_path_buffer = String8Buffer_Fixed(full_path, sizeof(full_path) - 1);
+    B8 full_path_ok = String8Buffer_PushCString(null, &full_path_buffer, telemetry_dir) &&
+                      String8Buffer_PushCString(null, &full_path_buffer, "\\") &&
+                      String8Buffer_PushCString(null, &full_path_buffer, path);
+    if(!full_path_ok)
+    {
+        ErrorStatus err = {};
+        ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
+                        "Telemetry capture path is too long");
+        ErrorStatus_Report(&err);
+        return;
+    }
+
+    FILE *file = fopen(full_path, "wb");
     if(!file)
     {
         ErrorStatus err = {};
         ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
-                        "Could not open telemetry capture '%s'", path);
+                        "Could not open telemetry capture '%s'", full_path);
         ErrorStatus_Report(&err);
         return;
     }
@@ -1013,10 +1211,10 @@ Tele_WriteCapture(void)
     fprintf(file, "# stutters,%llu\n", (unsigned long long)capture_stats.stutters);
     fprintf(file, "kind,name,calls,calls_per_frame,self_ms_total,self_ms_per_frame,self_pct_frame,incl_ms_total,incl_ms_per_frame,incl_pct_frame,self_cycles_total,self_cycles_per_frame,max_ms\n");
 
-    Tele_CapRow rows[TELE_MAX_ENTRIES];
+    static Tele_CapRow rows[TELE_MAX_ENTRIES];
     U32 row_count = 0;
 
-    for(U32 i = 0; i < g_tele.entry_count; i += 1)
+    for(U32 i = 0; i < g_tele.entry_count && row_count < ArrayCount(rows); i += 1)
     {
         Tele_Entry *entry = &g_tele.entries[i];
         if(entry->cap_calls == 0)
@@ -1076,19 +1274,22 @@ Tele_WriteCapture(void)
     {
         ErrorStatus err = {};
         ErrorStatus_Set(&err, ErrorCode_Platform_FileWrite,
-                        "Failed writing telemetry capture '%s'", path);
+                        "Failed writing telemetry capture '%s'", full_path);
         ErrorStatus_Report(&err);
         return;
     }
 
-    String8 last_capture = String8_FromCString(path);
+    String8 last_capture = String8_FromCString(full_path);
     if(last_capture.len > sizeof(g_tele.last_capture_path) - 1)
     {
         last_capture.len = sizeof(g_tele.last_capture_path) - 1;
     }
-    Platform_MemCopy(g_tele.last_capture_path, last_capture.data, last_capture.len);
+    for(USize i = 0; i < last_capture.len; i += 1)
+    {
+        g_tele.last_capture_path[i] = (char)last_capture.data[i];
+    }
     g_tele.last_capture_path[last_capture.len] = 0;
-    Log_WriteF(LogLevel_Info, "telemetry: capture written to %s", path);
+    Log_WriteF(LogLevel_Info, "telemetry: capture written to %s", full_path);
 }
 
 //
@@ -1144,24 +1345,37 @@ Tele_FrameSetCounters(U64 draw_calls, U64 commands, U64 vertices)
 function void
 Tele_SetFrameHistoryPaused(B8 paused)
 {
+#if TELE_FRAME_HISTORY_ENABLE
     g_tele.frame_history_paused = paused ? 1 : 0;
+#else
+    (void)paused;
+#endif
 }
 
 function B8
 Tele_IsFrameHistoryPaused(void)
 {
+#if TELE_FRAME_HISTORY_ENABLE
     return g_tele.frame_history_paused;
+#else
+    return false;
+#endif
 }
 
 function U32
 Tele_GetFrameRecordCount(void)
 {
+#if TELE_FRAME_HISTORY_ENABLE
     return g_tele.frame_history_count;
+#else
+    return 0;
+#endif
 }
 
 function const Tele_FrameRecord *
 Tele_GetFrameRecord(U32 age)
 {
+#if TELE_FRAME_HISTORY_ENABLE
     if(age >= g_tele.frame_history_count)
     {
         return null;
@@ -1171,11 +1385,16 @@ Tele_GetFrameRecord(U32 age)
     const Tele_FrameRecord *record = &g_tele.frame_history[slot];
 
     return record->valid ? record : null;
+#else
+    (void)age;
+    return null;
+#endif
 }
 
 function const Tele_FrameRecord *
 Tele_GetFrameRecordByIndex(U64 index)
 {
+#if TELE_FRAME_HISTORY_ENABLE
     for(U32 age = 0; age < g_tele.frame_history_count; age += 1)
     {
         const Tele_FrameRecord *record = Tele_GetFrameRecord(age);
@@ -1184,6 +1403,9 @@ Tele_GetFrameRecordByIndex(U64 index)
             return record;
         }
     }
+#else
+    (void)index;
+#endif
 
     return null;
 }
@@ -1212,6 +1434,13 @@ Tele_IsCapturing(void)
     return g_tele.capture_active;
 }
 
+function B8
+Tele_IsCaptureBusy(void)
+{
+    B8 busy = (g_tele.capture_pending || g_tele.capture_active) ? true : false;
+    return busy;
+}
+
 function U32
 Tele_GetCaptureFramesLeft(void)
 {
@@ -1228,3 +1457,71 @@ Tele_GetLastCapturePath(void)
 {
     return g_tele.last_capture_path;
 }
+
+function const Tele_Diagnostics *
+Tele_GetDiagnostics(void)
+{
+    return &g_tele.diagnostics;
+}
+
+#else // TELE_ENABLE
+
+#define Tele_PushFunc() ((void)0)
+#define Tele_PopFunc() ((void)0)
+#define Tele_PushScope(name) ((void)0)
+#define Tele_PopScope() ((void)0)
+
+function void Tele_Init(void) {}
+
+function void Tele_FrameBegin(void) {}
+function void Tele_FrameAbort(void) {}
+function void Tele_FrameEnd(void) {}
+
+function void Tele_StartupBegin(void) {}
+function void Tele_StartupEnd(void) {}
+function void Tele_ShutdownBegin(void) {}
+function void Tele_ShutdownEnd(void) {}
+
+function void Tele_CaptureRequest(U32 frames) { (void)frames; }
+function void Tele_Reset(void) {}
+
+function U32 Tele_GetEntryCount(void) { return 0; }
+function B8 Tele_GetEntryStats(U32 index, Tele_EntryStats *out)
+{
+    (void)index;
+    (void)out;
+    return false;
+}
+
+function const Tele_FrameStats *Tele_GetFrameStats(void)
+{
+    static Tele_FrameStats zero_stats = {};
+    return &zero_stats;
+}
+
+function void Tele_FrameSetCounters(U64 draw_calls, U64 commands, U64 vertices)
+{
+    (void)draw_calls;
+    (void)commands;
+    (void)vertices;
+}
+
+function void Tele_SetFrameHistoryPaused(B8 paused) { (void)paused; }
+function B8 Tele_IsFrameHistoryPaused(void) { return false; }
+function U32 Tele_GetFrameRecordCount(void) { return 0; }
+function const Tele_FrameRecord *Tele_GetFrameRecord(U32 age) { (void)age; return null; }
+function const Tele_FrameRecord *Tele_GetFrameRecordByIndex(U64 index) { (void)index; return null; }
+function F64 Tele_GetLastInclusiveMs(const char *name) { (void)name; return 0.0; }
+function F64 Tele_GetAvgFps(void) { return 0.0; }
+function B8 Tele_IsCapturing(void) { return false; }
+function B8 Tele_IsCaptureBusy(void) { return false; }
+function U32 Tele_GetCaptureFramesLeft(void) { return 0; }
+function const char *Tele_GetLastCapturePath(void) { return ""; }
+
+function const Tele_Diagnostics *Tele_GetDiagnostics(void)
+{
+    static Tele_Diagnostics zero_diag = {};
+    return &zero_diag;
+}
+
+#endif // TELE_ENABLE

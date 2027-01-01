@@ -136,9 +136,10 @@ Notas:
 ## 5. Texto y fuentes (`font.h`)
 
 FreeType 2.13.3 vendorizado en `code/big-dog-fw/deps/freetype/` (ver su `README.md`):
-amalgamado en el mismo TU (`ft_impl.h` incluido desde `fw.h`), con el build del framework
-solo añadiendo el `/I` de sus cabeceras. La memoria interna de FreeType vive en un
-pool respaldado por el arena del proyecto (`Font_MemPool`), sin `malloc` por frame.
+compilado como TU C aparte por `build.bat` (`/MP`, en paralelo con el TU de la app) y
+linkeado, con el build del framework añadiendo el `/I` de sus cabeceras. La memoria
+interna de FreeType vive en un pool respaldado por el arena del proyecto
+(`Font_MemPool`), sin `malloc` por frame.
 
 ### Atlas, caras y caché
 

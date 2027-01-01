@@ -364,6 +364,28 @@ Host_SetMouseState(int button, bool is_down)
     g_host.input.mouse_down[button] = is_down;
 }
 
+// Keys delivered through WM_SYS* that belong to Windows/DefWindowProc instead
+// of the app (Alt+F4 closes, Alt+Tab switches, Alt+Esc/Alt+Space system menu...).
+function B8
+Host_IsSystemAltComboKey(UINT key)
+{
+    B8 is_system = key == VK_F4 ||
+                   key == VK_SPACE ||
+                   key == VK_TAB ||
+                   key == VK_ESCAPE ||
+                   key == VK_SNAPSHOT ||
+                   key == VK_F6;
+    return is_system;
+}
+
+function B8
+Host_IsAltLetterOrDigit(UINT key)
+{
+    B8 is_letter = key >= 'A' && key <= 'Z';
+    B8 is_digit = key >= '0' && key <= '9';
+    return (B8)(is_letter || is_digit);
+}
+
 function void Host_RenderFrame(B8 continuous_frame, B8 sync_present);
 
 function LRESULT CALLBACK
@@ -428,7 +450,10 @@ Host_WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         // `pressed[]` still only fires on the first press.
         Host_SetKeyState(key, true);
 
-        if(key == VK_F10 && !(lparam & (1LL << 30)))
+        B8 ctrl_down = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
+                       g_host.input.down[VK_CONTROL];
+        B8 telemetry_combo = key == VK_F10 && ctrl_down && !(lparam & (1LL << 30));
+        if(telemetry_combo)
         {
             Tele_CaptureRequest(TELE_CAPTURE_MAX_FRAMES);
         }
@@ -443,6 +468,69 @@ Host_WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_KEYUP:
     {
         Host_SetKeyState((UINT)wparam, false);
+    } break;
+    case WM_SYSKEYDOWN:
+    {
+        UINT key = (UINT)wparam;
+
+        Host_SetKeyState(key, true);
+
+        B8 alt_key = (B8)(key == VK_MENU);
+        if(!alt_key)
+        {
+            UI_Mods mods = Host_CurrentMods();
+            B8 alt_held = ((mods & UI_Mod_Alt) != 0) || ((lparam & (1LL << 29)) != 0);
+            B8 ctrl_held = (mods & UI_Mod_Ctrl) != 0;
+            B8 system_combo = (B8)(alt_held && Host_IsSystemAltComboKey(key));
+            if(system_combo)
+            {
+                LRESULT result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                // Menu/window switching can swallow the matching key-up; drop
+                // the tracked state so a key doesn't stay stuck down.
+                Host_SetKeyState(key, false);
+                Host_RequestFrame();
+                return result;
+            }
+
+            B8 alt_letter = (B8)(alt_held && Host_IsAltLetterOrDigit(key));
+            B8 altgr_combo = (B8)(alt_letter && ctrl_held);
+            if(altgr_combo)
+            {
+                // Ctrl+Alt is AltGr on Spanish/LatAm layouts: the character
+                // still arrives through WM_CHAR; keep it away from menus.
+            }
+            else
+            {
+                UI_Event event = {};
+                event.kind = UI_EventKind_Key;
+                event.key = key;
+                event.mods = mods;
+                if(alt_letter)
+                {
+                    event.mods |= UI_Mod_Alt;
+                }
+                event.repeated = (lparam & (1LL << 30)) != 0;
+                Host_PushEvent(event);
+            }
+        }
+    } break;
+    case WM_SYSKEYUP:
+    {
+        UINT key = (UINT)wparam;
+        Host_SetKeyState(key, false);
+
+        if(Host_IsSystemAltComboKey(key))
+        {
+            LRESULT result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            Host_RequestFrame();
+            return result;
+        }
+    } break;
+    case WM_SYSCHAR:
+    {
+        // Alt+letter shouldn't beep or become text; regular WM_CHAR (AltGr
+        // included) keeps feeding UI_EventKind_Text.
+        return 0;
     } break;
     case WM_CHAR:
     {
@@ -552,6 +640,12 @@ Host_WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             }
             g_host.input_changed = true;
         }
+    } break;
+    case WM_SETTINGCHANGE:
+    {
+        Platform_RefreshSystemTheme();
+        Host_RequestFrame();
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     } break;
     case WM_SIZE:
     {
@@ -697,14 +791,26 @@ cleanup:
 function void
 Host_ShutdownResources(void)
 {
+    Tele_PushScope("Audio.Shutdown");
     Audio_Shutdown();
+    Tele_PopScope();
+
+    Tele_PushScope("D3D.FontShutdown");
     D3D11_FontRelease(&g_font);
     TT_FontAtlasShutdown(&g_font.data);
+    Tele_PopScope();
+
+    Tele_PushScope("D3D.Shutdown");
     D3D11_TextureRelease(&g_icon_texture);
     Platform_MemZero(&g_font_texture, sizeof(g_font_texture));
     D3D11_Shutdown();
-    UI_Shutdown();
+    Tele_PopScope();
 
+    Tele_PushScope("UI.Shutdown");
+    UI_Shutdown();
+    Tele_PopScope();
+
+    Tele_PushScope("Arena.Shutdown");
     if(g_host.assets.base)
     {
         Arena_Release(&g_host.assets);
@@ -719,6 +825,7 @@ Host_ShutdownResources(void)
     {
         Arena_Release(&g_host.frame);
     }
+    Tele_PopScope();
 }
 
 //
@@ -826,14 +933,27 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
     ui_input.middle_pressed = g_host.input.mouse_pressed[2];
     ui_input.wheel = g_host.input.wheel;
 
-    ui_input.tab_pressed = g_host.input.pressed[VK_TAB];
-    ui_input.nav_prev_pressed = g_host.input.pressed[VK_LEFT] ||
-                                g_host.input.pressed[VK_UP] ||
-                                (g_host.input.pressed[VK_TAB] && g_host.input.down[VK_SHIFT]);
-    ui_input.nav_next_pressed = g_host.input.pressed[VK_RIGHT] || g_host.input.pressed[VK_DOWN];
-    ui_input.accept_pressed = g_host.input.pressed[VK_RETURN] || g_host.input.pressed[VK_SPACE];
-    ui_input.cancel_pressed = g_host.input.pressed[VK_ESCAPE];
+    B8 alt_held = g_host.input.down[VK_MENU];
+    B8 ctrl_held = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
+                   g_host.input.down[VK_CONTROL];
+    ui_input.tab_pressed = g_host.input.pressed[VK_TAB] && !alt_held;
+    ui_input.nav_prev_pressed = (g_host.input.pressed[VK_LEFT] ||
+                                 g_host.input.pressed[VK_UP] ||
+                                 (g_host.input.pressed[VK_TAB] && g_host.input.down[VK_SHIFT])) &&
+                                !alt_held;
+    ui_input.nav_next_pressed = (g_host.input.pressed[VK_RIGHT] ||
+                                 g_host.input.pressed[VK_DOWN]) &&
+                                !alt_held;
+    ui_input.accept_pressed = (g_host.input.pressed[VK_RETURN] ||
+                               g_host.input.pressed[VK_SPACE]) &&
+                              !alt_held;
+    ui_input.cancel_pressed = g_host.input.pressed[VK_ESCAPE] && !alt_held;
     ui_input.shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0 || g_host.input.down[VK_SHIFT];
+    ui_input.alt_down = alt_held;
+    // Ctrl+Alt is AltGr on Spanish/LatAm layouts: it must not count as a clean
+    // Alt tap even if the Alt key itself arrived as VK_MENU.
+    ui_input.alt_pressed = g_host.input.pressed[VK_MENU] && !ctrl_held;
+    ui_input.alt_released = g_host.input.released[VK_MENU];
 
     ui_input.events = g_host.input_events;
     ui_input.event_count = g_host.input_event_count;
@@ -948,6 +1068,9 @@ Host_ConvertTitleToWide(Arena *arena, String8 utf8, WCHAR *out, int cap)
 int WINAPI
 wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 {
+    Tele_Init();
+    Tele_StartupBegin();
+
     Platform_ResolveExeDir();
     Platform_EnableDpiAwareness();
 
@@ -981,9 +1104,6 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         setvbuf(stdout, NULL, _IONBF, 0);
     }
 
-    Tele_Init();
-    Tele_StartupBegin();
-
     g_host.persist = Arena_Alloc(0, 0);
     g_host.frame = Arena_Alloc(0, 0);
     g_platform.scratch = Arena_Alloc(0, 0);
@@ -999,86 +1119,85 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     B8 register_ok = (RegisterClassW(&wc) != 0);
     Tele_PopScope();
 
+    B8 startup_ok = register_ok;
+    ErrorStatus startup_err = {};
+    const char *startup_error_title = null;
+    HWND hwnd = NULL;
+    B8 app_touched = false;
+
     if(!register_ok)
     {
-        Tele_StartupEnd();
-        ErrorStatus err = {};
-        ErrorStatus_SetWin32(&err, ErrorCode_Platform_Window, GetLastError(),
+        ErrorStatus_SetWin32(&startup_err, ErrorCode_Platform_Window, GetLastError(),
                              "RegisterClassW failed for window class");
-        ErrorStatus_Report(&err);
-        Platform_ErrorDialog(S("Window initialization failed"), ErrorStatus_Message(&err));
-        Host_ShutdownResources();
-        Platform_Shutdown();
-        return 1;
+        startup_error_title = "Window initialization failed";
     }
 
-    ArenaTemp title_temp = ArenaTemp_Begin(&g_platform.scratch);
-    WCHAR window_title[512];
-    Host_ConvertTitleToWide(&g_platform.scratch, g_host.settings.window_title,
-                            window_title, (int)ArrayCount(window_title));
-    ArenaTemp_End(&title_temp);
-
-    // Initial window keeps the configured logical size scaled to physical pixels.
-    F32 window_scale = g_render.ui_scale > 0.0f ? g_render.ui_scale : 1.0f;
-    RECT rect = {0, 0, (LONG)((F32)g_host.settings.window_width * window_scale + 0.5f),
-                       (LONG)((F32)g_host.settings.window_height * window_scale + 0.5f)};
-    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-
-    Tele_PushScope("Window.Create");
-    HWND hwnd = CreateWindowExW(0,
-        HOST_WINDOW_CLASS_NAME, window_title,
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-        rect.right - rect.left, rect.bottom - rect.top,
-        NULL, NULL, instance, NULL);
-    Tele_PopScope();
-
-    if(!hwnd)
+    if(startup_ok)
     {
-        Tele_StartupEnd();
-        ErrorStatus err = {};
-        ErrorStatus_SetWin32(&err, ErrorCode_Platform_Window, GetLastError(),
-                             "CreateWindowExW failed");
-        ErrorStatus_Report(&err);
-        Platform_ErrorDialog(S("Window initialization failed"), ErrorStatus_Message(&err));
-        Host_ShutdownResources();
-        Platform_Shutdown();
-        return 1;
-    }
+        ArenaTemp title_temp = ArenaTemp_Begin(&g_platform.scratch);
+        WCHAR window_title[512];
+        Host_ConvertTitleToWide(&g_platform.scratch, g_host.settings.window_title,
+                                window_title, (int)ArrayCount(window_title));
+        ArenaTemp_End(&title_temp);
 
-    g_platform.hwnd = hwnd;
+        // Initial window keeps the configured logical size scaled to physical pixels.
+        F32 window_scale = g_render.ui_scale > 0.0f ? g_render.ui_scale : 1.0f;
+        RECT rect = {0, 0, (LONG)((F32)g_host.settings.window_width * window_scale + 0.5f),
+                           (LONG)((F32)g_host.settings.window_height * window_scale + 0.5f)};
+        AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
 
-    {
-        ErrorStatus err = {};
-        if(!D3D11_Init(hwnd, &err))
+        Tele_PushScope("Window.Create");
+        hwnd = CreateWindowExW(0,
+            HOST_WINDOW_CLASS_NAME, window_title,
+            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+            rect.right - rect.left, rect.bottom - rect.top,
+            NULL, NULL, instance, NULL);
+        Tele_PopScope();
+
+        if(!hwnd)
         {
-            Tele_StartupEnd();
-            ErrorStatus_Report(&err);
-            Platform_ErrorDialog(S("Direct3D 11 initialization failed"), ErrorStatus_Message(&err));
-            Host_ShutdownResources();
-            Platform_Shutdown();
-            DestroyWindow(hwnd);
-            return 1;
+            ErrorStatus_SetWin32(&startup_err, ErrorCode_Platform_Window, GetLastError(),
+                                 "CreateWindowExW failed");
+            startup_error_title = "Window initialization failed";
+            startup_ok = false;
+        }
+        else
+        {
+            g_platform.hwnd = hwnd;
         }
     }
 
+    if(startup_ok)
     {
-        ErrorStatus err = {};
-        if(!Host_LoadAssets(&err))
+        Tele_PushScope("D3D.Init");
+        B8 d3d_ok = D3D11_Init(hwnd, &startup_err);
+        Tele_PopScope();
+        if(!d3d_ok)
         {
-            Tele_StartupEnd();
-            ErrorStatus_Report(&err);
-            Platform_ErrorDialog(S("Asset initialization failed"), ErrorStatus_Message(&err));
-            Host_ShutdownResources();
-            Platform_Shutdown();
-            DestroyWindow(hwnd);
-            return 1;
+            startup_error_title = "Direct3D 11 initialization failed";
+            startup_ok = false;
         }
     }
 
-    if(g_host.settings.audio)
+    if(startup_ok)
+    {
+        Tele_PushScope("Host.LoadAssets");
+        B8 assets_ok = Host_LoadAssets(&startup_err);
+        Tele_PopScope();
+        if(!assets_ok)
+        {
+            startup_error_title = "Asset initialization failed";
+            startup_ok = false;
+        }
+    }
+
+    if(startup_ok && g_host.settings.audio)
     {
         ErrorStatus audio_err = {};
-        if(!Audio_Init(&g_host.persist, g_host.settings.audio_voice_cap, &audio_err))
+        Tele_PushScope("Audio.Init");
+        B8 audio_ok = Audio_Init(&g_host.persist, g_host.settings.audio_voice_cap, &audio_err);
+        Tele_PopScope();
+        if(!audio_ok)
         {
             String8 audio_msg = ErrorStatus_Message(&audio_err);
             Log_WriteF(LogLevel_Warn,
@@ -1093,27 +1212,39 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
 
+    if(startup_ok)
     {
-        ErrorStatus err = {};
-        if(!App_Init(&err))
+        app_touched = true;
+        Tele_PushScope("App.Init");
+        B8 app_ok = App_Init(&startup_err);
+        Tele_PopScope();
+        if(!app_ok)
         {
-            Tele_StartupEnd();
-            ErrorStatus_Report(&err);
-            Platform_ErrorDialog(S("Application initialization failed"), ErrorStatus_Message(&err));
-            App_Shutdown();
-            Host_ShutdownResources();
-            Platform_Shutdown();
-            DestroyWindow(hwnd);
-            return 1;
+            startup_error_title = "Application initialization failed";
+            startup_ok = false;
         }
+    }
+
+    if(startup_ok)
+    {
+        Tele_PushScope("Window.Show");
+        ShowWindow(hwnd, show_cmd);
+        Tele_PopScope();
     }
 
     Tele_StartupEnd();
 
-    ShowWindow(hwnd, show_cmd);
-
     MSG msg = {};
+    int exit_code = startup_ok ? 0 : 1;
+    if(!startup_ok)
+    {
+        ErrorStatus_Report(&startup_err);
+        String8 title = String8_FromCString(startup_error_title);
+        Platform_ErrorDialog(title, ErrorStatus_Message(&startup_err));
+    }
 
+    if(startup_ok)
+    {
     g_platform.running = true;
     g_platform.start_time = Time_GetTicks();
     g_host.previous_frame = g_platform.start_time;
@@ -1238,7 +1369,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         B8 input_driven = g_host.input_changed;
         g_host.input_changed = false;
 
-        B8 capturing = (g_tele.capture_pending || g_tele.capture_active) ? true : false;
+        B8 capturing = Tele_IsCaptureBusy();
         B8 continuous = (B8)(UI_IsAnimating() || capturing || game_mode);
         // The waitable is the pacer when available, so Present always runs with
         // sync_interval=0. Without a waitable, continuous frames fall back to
@@ -1265,7 +1396,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         // Continuous animation and telemetry capture run back-to-back frames;
         // discrete UI deadlines (caret/tooltip) are picked up by App_NextWakeMs.
-        if(UI_IsAnimating() || g_tele.capture_pending || g_tele.capture_active)
+        if(UI_IsAnimating() || Tele_IsCaptureBusy())
         {
             g_host_loop.needs_frame = true;
         }
@@ -1286,9 +1417,34 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
 
-    App_Shutdown();
-    Host_ShutdownResources();
-    Platform_Shutdown();
+    exit_code = (int)msg.wParam;
+    }
 
-    return (int)msg.wParam;
+    Tele_ShutdownBegin();
+
+    if(app_touched)
+    {
+        Tele_PushScope("Shutdown.App");
+        App_Shutdown();
+        Tele_PopScope();
+    }
+
+    Tele_PushScope("Shutdown.Host");
+    Host_ShutdownResources();
+    Tele_PopScope();
+
+    Tele_PushScope("Shutdown.Platform");
+    Platform_Shutdown();
+    Tele_PopScope();
+
+    B8 destroy_on_failure = !startup_ok && hwnd != null;
+    if(destroy_on_failure)
+    {
+        Tele_PushScope("Window.Destroy");
+        DestroyWindow(hwnd);
+        Tele_PopScope();
+    }
+
+    Tele_ShutdownEnd();
+    return exit_code;
 }

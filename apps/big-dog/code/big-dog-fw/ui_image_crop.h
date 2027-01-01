@@ -41,7 +41,7 @@ UI_ImageCropDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *
     if(!crop) return;
 
     R_SetClip(dl, clip);
-    R_PushRect(dl, rect, V4(0.02f, 0.03f, 0.055f, 1.0f));
+    R_PushRect(dl, rect, Theme_Bg);
     if(crop->image_w == 0 || crop->image_h == 0) return;
 
     F32 scale = Min(Rng2F32_Width(rect) / (F32)crop->image_w,
@@ -71,7 +71,7 @@ UI_ImageCropDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, void *
     if(x1 < x0) { F32 t = x0; x0 = x1; x1 = t; }
     if(y1 < y0) { F32 t = y0; y0 = y1; y1 = t; }
 
-    Vec4F32 dim = V4(0.02f, 0.03f, 0.06f, 0.62f);
+    Vec4F32 dim = Theme_Dim;
     if(x0 > dx) R_PushRect(dl, Rng2F32_FromXYWH(dx, dy, x0 - dx, dh), dim);
     if(x1 < dx + dw) R_PushRect(dl, Rng2F32_FromXYWH(x1, dy, dx + dw - x1, dh), dim);
     if(y0 > dy) R_PushRect(dl, Rng2F32_FromXYWH(dx, dy, dw, y0 - dy), dim);

@@ -10,7 +10,6 @@
 #define PLATFORM_CUSTOM_LOG
 #include "../code/big-dog-fw/platform.h"
 
-#include "../code/big-dog-fw/deps/freetype/ft_impl.h"
 #include "../code/big-dog-fw/font.h"
 #include "../code/big-dog-fw/render2d.h"
 

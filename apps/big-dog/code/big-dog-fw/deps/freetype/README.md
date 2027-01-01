@@ -1,8 +1,7 @@
 # FreeType (vendored, trimmed)
 
-FreeType 2.13.3, vendored so the project keeps its unity build: there is no
-external dependency and no build system beyond `build.bat` (`cl` directly on
-`main.cpp`).
+FreeType 2.13.3, vendored so there is no external dependency and no build
+system beyond `build.bat` (`cl` directly on the sources).
 
 ## What is included
 
@@ -12,12 +11,17 @@ external dependency and no build system beyond `build.bat` (`cl` directly on
 - `src/` — only the modules enabled in `config/ftmodule.h`: `base`, `autofit`,
   `cff`, `psaux`, `psnames`, `pshinter`, `sfnt`, `smooth`, `truetype`.
 - `ft2_single.c` — single-object entry point: defines `FT2_BUILD_LIBRARY` and
-  `FT_MAKE_OPTION_SINGLE_OBJECT` and includes the module entry files.
+  `FT_MAKE_OPTION_SINGLE_OBJECT`, includes the module entry files and wraps
+  them in warning suppression (the build uses `/W4`).
 
-`main.cpp` compiles `ft2_single.c` inside the same translation unit (C++
-compiler, wrapped in `extern "C"` and warning suppression), the same way the
-`stb_*_IMPLEMENTATION` blocks work. `build.bat` only adds the FreeType include
-directory (`/I`) to the existing `cl` invocation.
+`build.bat` compiles `ft2_single.c` as its own C translation unit in the same
+`cl` invocation as the app TU (`/MP` builds both in parallel) and links the
+resulting object into the executable. It is the one vendored dependency
+outside the unity build because it is the most expensive one to compile.
+`font.h` includes `FT_FREETYPE_H`, `FT_MODULE_H` and `FT_ADVANCES_H` (the
+latter two are not pulled in by `FT_FREETYPE_H` but declare `FT_New_Library`
+and `FT_Get_Advance`). Sources that do not use `font.h` can set
+`APP_FREETYPE=no` to skip this TU (see `test.bat`).
 
 ## Configuration changes vs upstream
 

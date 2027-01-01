@@ -17,11 +17,11 @@
 #endif
 
 #include "base.h"
-#include "platform.h"
 #include "telemetry.h"
+#include "platform.h"
 
-// FreeType, single-object implementation inside this translation unit.
-#include "deps/freetype/ft_impl.h"
+// FreeType is compiled as its own C translation unit by build.bat and linked
+// in; font.h only needs its headers.
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "deps/stb/stb_image.h"
@@ -30,6 +30,10 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "deps/stb/stb_image_write.h"
 #undef STB_IMAGE_WRITE_IMPLEMENTATION
+
+#define JSON_IMPLEMENTATION
+#include "deps/json.h"
+#undef JSON_IMPLEMENTATION
 
 #include "image.h"
 #include "audio.h"

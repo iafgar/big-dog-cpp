@@ -2,12 +2,15 @@
 
 El build es un script batch propio del framework; no usa make, CMake ni package
 manager. Las dependencias viven vendorizadas dentro de `big-dog-fw/deps/` y se compilan
-en el mismo translation unit (unity build).
+en el mismo translation unit (unity build), salvo FreeType, que se compila como TU C
+aparte en la misma invocación de `cl` (`/MP`).
 
 ## 1. Scripts
 
-- `big-dog-fw/build.bat`: dueño de la detección de MSVC (`vswhere`/`vcvars64`), flags,
-  defines, include dirs de deps, timer de build y output. Se ubica con `%~dp0`.
+- `big-dog-fw/build.bat`: dueño de la detección de MSVC, flags, defines, include dirs
+  de deps, timer de build y output. Se ubica con `%~dp0`. Si `cl` no está en `PATH`,
+  resuelve el toolset y el Windows SDK con `vswhere` + `dir` y arma `PATH`/`INCLUDE`/
+  `LIB` directo (~0.1 s); recién si eso falla cae a `vcvars64.bat` (~3 s).
 - `apps/big-dog/build.bat`: wrapper estable que solo define el source, output y
   directorio de build de la app y llama al script del framework.
 - `apps/big-dog/test.bat`: wrapper que compila y corre los tests usando el mismo
@@ -23,15 +26,20 @@ que tocar `build.bat`, `test.bat` ni `main.cpp` de la app salvo que cambie la ap
 - `APP_SOURCE`: archivo fuente (relativo al cwd de la app o absoluto).
 - `APP_OUTPUT`: nombre del ejecutable dentro de `APP_BUILD_DIR`.
 - `APP_BUILD_DIR`: directorio de salida (default `.\BUILD.out`).
+- `APP_FREETYPE`: `no` omite compilar el TU de FreeType (para fuentes que no usan
+  `font.h`, ver `test.bat`). Cualquier otro valor o vacío lo compila.
 
 Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
 
 ## 3. Dependencias
 
 - Compilación: las implementaciones de deps se incluyen desde `fw.h`
-  (`ft_impl.h`, `STB_IMAGE_IMPLEMENTATION`, `STB_IMAGE_WRITE_IMPLEMENTATION`). Agregar
-  una dep nueva es agregar su carpeta en `deps/`, incluir su implementación en `fw.h`
-  y su header de módulo en el orden correcto.
+  (`STB_IMAGE_IMPLEMENTATION`, `STB_IMAGE_WRITE_IMPLEMENTATION`,
+  `JSON_IMPLEMENTATION`). La excepción es
+  FreeType: `build.bat` compila `deps/freetype/ft2_single.c` como TU C aparte en la
+  misma invocación de `cl` (`/MP`) y lo linkea. Agregar una dep nueva es agregar su
+  carpeta en `deps/`, incluir su implementación en `fw.h` y su header de módulo en el
+  orden correcto (o sumar un TU C como FreeType si es cara de compilar).
 - Include dirs: los `/I` de deps vendorizadas (hoy FreeType) viven en
   `big-dog-fw/build.bat`.
 - Librerías del sistema: se declaran con `#pragma comment(lib, "...")` en el header que
@@ -42,6 +50,9 @@ Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
 - Configuración: los defaults/límites/capacidades viven en `config.h` con la convención
   `APP_CONF_*_{MIN,MAX,DEFAULT,DEFAULT_CAP}`. La configuración efectiva es runtime
   (`AppConfig`, ver `HOST.md`).
+
+Deps propias: `deps/json.h` es un parser/DOM/writer JSON standalone
+(header-only, allocator custom); ver `JSON.md`.
 
 ## 4. Audio
 

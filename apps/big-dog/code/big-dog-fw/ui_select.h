@@ -156,7 +156,7 @@ UI_Select(UI_Key key, String8 trigger_label, const UI_SelectOption *options,
                         result.value = option.value;
                         result.index = (S32)i;
                         UI_FocusSet(trigger.box->key);
-                        g_ui.open_popup_key = UI_KeyZero();
+                        UI_PopupRequestClose();
                     }
                 }
             }

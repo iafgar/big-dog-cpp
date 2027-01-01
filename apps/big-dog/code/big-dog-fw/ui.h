@@ -439,6 +439,12 @@ enum
 // Draw the focus ring whenever this box has focus, even if the focus came from
 // a mouse click (used by dropdown/select triggers to advertise keyboard nav).
 #define UI_BoxFlag_FocusRingOnClick        (1ull << 36)
+// Menu bar trigger: stays interactive while a menu-bar dropdown is open so
+// hovering/clicking another trigger switches the open menu (Windows style).
+#define UI_BoxFlag_MenuBarTrigger          (1ull << 37)
+// Draw a 1px underline below the mnemonic glyph while Alt/menu-keyboard/
+// accessibility mode is active.
+#define UI_BoxFlag_InternalDrawMnemonic    (1ull << 38)
 
 #define UI_BoxFlag_Floating        (UI_BoxFlag_FloatingX|UI_BoxFlag_FloatingY)
 #define UI_BoxFlag_InternalScroll  (UI_BoxFlag_InternalScrollX|UI_BoxFlag_InternalScrollY)
@@ -583,6 +589,10 @@ struct UI_Box
     B32 text_caret_on;
     F32 text_scroll_x;
     F32 text_scroll_y;
+
+    //- mnemonic underline (menu bar triggers; filled by UI_MenuBarItem)
+    S32 mnemonic_index;
+    char mnemonic;
 };
 
 //
@@ -752,6 +762,9 @@ typedef struct UI_Input
     B32 accept_pressed;   // enter, space
     B32 cancel_pressed;   // escape
     B32 shift_down;       // modifier state, used for horizontal wheel scrolling
+    B8 alt_down;          // Alt held (modifier state)
+    B8 alt_pressed;       // Alt went down this frame (clean tap detection)
+    B8 alt_released;      // Alt went up this frame
 
     UI_Event *events;
     U32 event_count;
@@ -776,6 +789,34 @@ struct UI_CacheEntry
 //
 
 #define UI_STACK_CAP 64
+#define UI_SCROLL_REQUEST_CAP 16
+#define UI_MENU_BAR_MAX_ENTRIES 16
+#define UI_MENU_MAX_ENTRIES 64
+
+typedef struct UI_MenuBarEntry
+{
+    UI_Key box_key;
+    UI_Key menu_key;
+    char mnemonic; // ASCII, compared case-insensitive
+    B8 enabled;
+} UI_MenuBarEntry;
+
+typedef struct UI_MenuEntry
+{
+    UI_Key item_key;
+    UI_Key panel_key;
+    UI_Key parent_item_key; // to return from a submenu
+    B8 enabled;
+    B8 has_submenu;
+} UI_MenuEntry;
+
+typedef struct UI_ScrollRequest
+{
+    UI_Box *content;
+    Axis2 axis;
+    F32 target;
+    B8 apply_view;
+} UI_ScrollRequest;
 
 typedef struct UI_State
 {
@@ -812,7 +853,9 @@ typedef struct UI_State
     UI_Key hot_key;
     UI_Key next_hot_key;
     UI_Key active_key;
-    UI_Key focus_key;
+    UI_Key focus_key;        // committed focus for this frame
+    UI_Key next_focus_key;   // request recorded during build, committed in UI_End
+    B8 focus_requested;
     B8 accessibility_mode; // keyboard/accessibility focus mode (Tab/arrows)
     Vec2F32 drag_start;
     UI_Box *pointer_owner; // topmost painted box under the pointer (last frame)
@@ -827,12 +870,19 @@ typedef struct UI_State
     U32 tooltip_seq;         // manual tooltips built this frame (unique keys)
 
     //- popups / dropdowns
-    UI_Key open_popup_key;
+    UI_Key open_popup_key;   // committed popup for this frame
+    UI_Key next_open_popup_key; // request recorded during build, committed in UI_End
+    B8 popup_key_requested;
     B32 popup_open;          // snapshot of the previous frame's end
     B32 popup_hovered;       // mouse was over popup content this frame
     B32 popup_built;         // some popup was built this frame
     B32 suppress_input;      // swallow input until the mouse is released
     S32 popup_depth;
+
+    //- scrollbar/page-click requests collected during build, applied in
+    //  UI_ScrollUpdate alongside the wheel before layout
+    UI_ScrollRequest scroll_requests[UI_SCROLL_REQUEST_CAP];
+    U32 scroll_request_count;
 
     //- context menus (one submenu level)
     UI_Box *menu_panel;
@@ -840,6 +890,35 @@ typedef struct UI_State
     UI_Key next_submenu_key;
     B8 submenu_open; // a submenu panel is on the parent stack
     Vec2F32 menu_anchor;
+
+    //- menu bar dropdowns: which open popup belongs to a menu bar trigger.
+    //  While nonzero, *other* menu-bar triggers remain interactive and switch
+    //  the open dropdown on hover/click.
+    UI_Key menu_bar_popup_key;
+    UI_Key next_menu_bar_popup_key;
+    B8 menu_bar_popup_requested;
+
+    //- menu bar keyboard accessibility (Alt mnemonic / Alt tap / F10).
+    UI_MenuBarEntry menu_bar_entries[UI_MENU_BAR_MAX_ENTRIES];
+    U32 menu_bar_entry_count;
+    UI_MenuEntry menu_entries[UI_MENU_MAX_ENTRIES];
+    U32 menu_entry_count;       // registry built by the current frame
+    UI_MenuEntry menu_entries_prev[UI_MENU_MAX_ENTRIES];
+    U32 menu_entry_count_prev;  // registry of the previous frame (for navigation)
+    B8 menu_kb_mode;
+    B8 menu_bar_menu_building;  // true while UI_MenuBeginAt..UI_MenuEnd builds
+    UI_Key menu_build_parent_item_key;
+    UI_Key menu_kb_trigger_key;
+    UI_Key menu_kb_selected_key;
+    UI_Key menu_kb_activate_key;
+    UI_Key menu_kb_return_focus_key;
+    UI_Key menu_kb_select_panel_key;
+    B8 menu_kb_select_first_pending;
+    B8 menu_kb_restore_focus;
+    B8 menu_kb_escape_submenu;
+    B8 alt_tap_candidate;
+    B8 alt_tap_toggle_request;
+    B8 request_extra_frame;
 
     //- keyboard/text events for this frame
     UI_Event *events;
@@ -870,16 +949,33 @@ global_var Arena g_ui_arena;
 global_var Arena g_ui_frame_arena;
 global_var U64 g_ui_generation = 0;
 
+// Focus changes made while building are requests: widgets in the rest of the
+// frame keep seeing the committed focus, and UI_End applies the request once.
 function void
 UI_FocusSet(UI_Key key)
 {
-    g_ui.focus_key = key;
+    g_ui.next_focus_key = key;
+    g_ui.focus_requested = true;
 }
 
 function void
 UI_FocusClear(void)
 {
-    g_ui.focus_key = UI_KeyZero();
+    UI_FocusSet(UI_KeyZero());
+}
+
+// Effective focus including a request made earlier in the same frame. Widgets
+// use this only for same-frame decisions; committed state remains focus_key.
+function UI_Key
+UI_FocusEffectiveKey(void)
+{
+    return g_ui.focus_requested ? g_ui.next_focus_key : g_ui.focus_key;
+}
+
+function B8
+UI_FocusEffectiveMatch(UI_Key key)
+{
+    return (B8)UI_KeyMatch(UI_FocusEffectiveKey(), key);
 }
 
 function Font *
@@ -1321,17 +1417,13 @@ UI_PointerCaptured(void)
     return g_ui.pointer_captured;
 }
 
-// Whether keyboard input belongs to the UI this frame: a text field has focus
-// or a widget already consumed key events. Apps should skip their own hotkeys
-// while this is true.
+// Whether keyboard input belongs to the UI at the start of a frame: committed
+// focus is on a text field. This deliberately depends only on committed state,
+// so calling it from builder code is not order-dependent; widgets that need to
+// avoid double-consuming an event check event_eaten directly.
 function B8
 UI_WantsKeyboard(void)
 {
-    if(g_ui.key_events_eaten > 0 || g_ui.accept_eaten)
-    {
-        return true;
-    }
-
     if(UI_KeyMatch(g_ui.focus_key, UI_KeyZero()))
     {
         return false;
@@ -1887,10 +1979,16 @@ UI_SignalFromBox(UI_Box *box)
 
     // while a dropdown is open, only it (and its trigger) may consume input;
     // after clicking outside, the rest of that click is swallowed too.
+    // Menu-bar triggers stay live while a menu-bar dropdown is open so
+    // hovering/clicking another menu switches the dropdown.
+    B32 menu_bar_trigger = (box->flags & UI_BoxFlag_MenuBarTrigger) != 0;
+    B32 menu_bar_switch_allowed = menu_bar_trigger &&
+                                  !UI_KeyMatch(ui->menu_bar_popup_key, UI_KeyZero());
     B32 blocked = ui->suppress_input ||
                   (ui->popup_open &&
                    ui->popup_depth == 0 &&
-                   !UI_KeyMatch(box->key, ui->open_popup_key));
+                   !UI_KeyMatch(box->key, ui->open_popup_key) &&
+                   !menu_bar_switch_allowed);
 
     if(over)
     {
@@ -1928,10 +2026,14 @@ UI_SignalFromBox(UI_Box *box)
 
         // keyboard activation behaves like a click only in accessibility mode
         // (text inputs handle their own keys, so they are excluded)
+        B8 open_popup = !UI_KeyMatch(ui->open_popup_key, UI_KeyZero());
+        B8 is_menu_bar_trigger = (box->flags & UI_BoxFlag_MenuBarTrigger) != 0;
+        B8 trigger_accept_suppressed = is_menu_bar_trigger && open_popup;
         B8 keyboard_activate = (box->flags & UI_BoxFlag_Focusable) &&
                                !(box->flags & UI_BoxFlag_TextInput) &&
                                ui->accessibility_mode &&
-                               ui->input.accept_pressed;
+                               ui->input.accept_pressed &&
+                               !trigger_accept_suppressed;
         if(keyboard_activate)
         {
             sig.f |= UI_SignalFlag_Pressed | UI_SignalFlag_Clicked;
@@ -2587,9 +2689,40 @@ UI_LayoutRoot(UI_Box *root)
 //
 
 function void
+UI_ScrollRequestPush(UI_Box *content, Axis2 axis, F32 target, B8 apply_view)
+{
+    UI_State *ui = &g_ui;
+    if(!content) return;
+    if(ui->scroll_request_count >= UI_SCROLL_REQUEST_CAP)
+    {
+        Assertion(false);
+        return;
+    }
+    UI_ScrollRequest *request = &ui->scroll_requests[ui->scroll_request_count++];
+    request->content = content;
+    request->axis = axis;
+    request->target = target;
+    request->apply_view = apply_view;
+}
+
+function void
 UI_ScrollUpdate(void)
 {
     UI_State *ui = &g_ui;
+
+    //- apply scrollbar/page-click requests collected during build first, so
+    //  they share this single mutation point with the wheel
+    for(U32 i = 0; i < ui->scroll_request_count; i += 1)
+    {
+        UI_ScrollRequest *request = &ui->scroll_requests[i];
+        if(!request->content) continue;
+        request->content->view_off_target.v[request->axis] = request->target;
+        if(request->apply_view)
+        {
+            request->content->view_off.v[request->axis] = request->target;
+        }
+    }
+    ui->scroll_request_count = 0;
 
     //- wheel goes to the topmost scrollable box under the pointer. Hover alone
     //  is not enough: a scrollable box with non-interactive content (e.g. a
@@ -2830,7 +2963,8 @@ UI_ScrollbarHandleInput(UI_Box *bar, UI_Signal sig)
             F32 view = content->computed_size[axis];
             F32 dir = (sig.mouse.v[axis] < g.thumb.p0.v[axis]) ? -1.0f : 1.0f;
             F32 target = content->view_off_target.v[axis] + dir * view * 0.9f;
-            content->view_off_target.v[axis] = Clamp(0.0f, target, g.max_off);
+            target = Clamp(0.0f, target, g.max_off);
+            UI_ScrollRequestPush(content, axis, target, false);
         }
     }
 
@@ -2841,8 +2975,7 @@ UI_ScrollbarHandleInput(UI_Box *bar, UI_Signal sig)
         {
             F32 delta = ui->input.mouse_delta.v[axis] * (g.max_off / scrollable);
             F32 target = Clamp(0.0f, content->view_off_target.v[axis] + delta, g.max_off);
-            content->view_off_target.v[axis] = target;
-            content->view_off.v[axis] = target; // direct thumb tracking while dragging
+            UI_ScrollRequestPush(content, axis, target, true);
         }
     }
 
@@ -2942,9 +3075,19 @@ UI_FocusUpdate(void)
 {
     UI_State *ui = &g_ui;
 
-    // a widget (text input, table) already handled keys this frame: don't also
-    // move focus with the same arrow/tab presses.
+    // a widget (text input, table, menu) already handled keys this frame: don't
+    // also move focus with the same arrow/tab presses.
     if(ui->key_events_eaten > 0)
+    {
+        return;
+    }
+
+    // Focus is trapped while a popup/menu is open: background controls must not
+    // steal keyboard focus or show a focus ring underneath the menu.
+    UI_Key effective_popup = ui->popup_key_requested ? ui->next_open_popup_key
+                                                     : ui->open_popup_key;
+    B8 popup_blocks_focus = !UI_KeyMatch(effective_popup, UI_KeyZero());
+    if(popup_blocks_focus || ui->menu_kb_mode)
     {
         return;
     }
@@ -2968,7 +3111,9 @@ UI_FocusUpdate(void)
 
     if(focusable_count == 0)
     {
-        UI_FocusClear();
+        ui->focus_key = UI_KeyZero();
+        ui->next_focus_key = UI_KeyZero();
+        ui->focus_requested = false;
         ui->accessibility_mode = false;
         return;
     }
@@ -2992,7 +3137,9 @@ UI_FocusUpdate(void)
         if(seen == next_index)
         {
             ui->accessibility_mode = true;
-            UI_FocusSet(box->key);
+            ui->focus_key = box->key;
+            ui->next_focus_key = box->key;
+            ui->focus_requested = false;
             break;
         }
         seen += 1;
@@ -3147,19 +3294,129 @@ UI_Begin(Font_Atlas *font_atlas, F32 default_font_size, Rng2F32 viewport, UI_Inp
     ui->key_events_eaten = 0;
     ui->accept_eaten = false;
 
+    ui->next_focus_key = ui->focus_key;
+    ui->focus_requested = false;
+    ui->next_open_popup_key = ui->open_popup_key;
+    ui->popup_key_requested = false;
+    ui->next_menu_bar_popup_key = ui->menu_bar_popup_key;
+    ui->menu_bar_popup_requested = false;
+    ui->scroll_request_count = 0;
+
+    // Menu registries: keep the previous frame's dropdown items for keyboard
+    // navigation, then start the current frame's registry from scratch.
+    U32 prev_count = ui->menu_entry_count;
+    if(prev_count > UI_MENU_MAX_ENTRIES) prev_count = UI_MENU_MAX_ENTRIES;
+    ui->menu_entry_count_prev = prev_count;
+    for(U32 i = 0; i < prev_count; i += 1)
+    {
+        ui->menu_entries_prev[i] = ui->menu_entries[i];
+    }
+    ui->menu_entry_count = 0;
+    ui->menu_bar_entry_count = 0;
+    ui->menu_bar_menu_building = false;
+    ui->menu_build_parent_item_key = UI_KeyZero();
+    ui->menu_kb_activate_key = UI_KeyZero();
+    ui->menu_kb_select_first_pending = false;
+    ui->menu_kb_select_panel_key = UI_KeyZero();
+    ui->menu_kb_escape_submenu = false;
+    ui->menu_kb_restore_focus = false;
+    ui->alt_tap_toggle_request = false;
+    ui->request_extra_frame = false;
+
     if(input.focus_lost)
     {
-        UI_FocusClear();
+        ui->focus_key = UI_KeyZero();
+        ui->next_focus_key = UI_KeyZero();
+        ui->focus_requested = false;
         ui->accessibility_mode = false;
         ui->active_key = UI_KeyZero();
+        ui->menu_kb_mode = false;
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_activate_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = false;
+        ui->menu_kb_restore_focus = false;
+        ui->menu_kb_return_focus_key = UI_KeyZero();
+        ui->menu_kb_trigger_key = UI_KeyZero();
+        ui->alt_tap_candidate = false;
     }
 
     // a mouse press switches to pointer mode: blur the previous control. The
     // clicked box re-focuses during build only if it has FocusOnClick.
     if(input.left_pressed)
     {
-        UI_FocusClear();
+        ui->focus_key = UI_KeyZero();
+        ui->next_focus_key = UI_KeyZero();
+        ui->focus_requested = false;
         ui->accessibility_mode = false;
+        ui->menu_kb_mode = false;
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_activate_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = false;
+        ui->menu_kb_restore_focus = false;
+        ui->menu_kb_return_focus_key = UI_KeyZero();
+        ui->menu_kb_trigger_key = UI_KeyZero();
+        ui->alt_tap_candidate = false;
+    }
+
+    // Moving the mouse hands a keyboard-opened menu back to pointer hover/click
+    // without marking a keyboard selection.
+    B8 mouse_moved = Abs(input.mouse_delta.x) > 0.0f || Abs(input.mouse_delta.y) > 0.0f;
+    B8 release_menu_kb_by_mouse = ui->menu_kb_mode && mouse_moved;
+    if(release_menu_kb_by_mouse)
+    {
+        ui->menu_kb_mode = false;
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_activate_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = false;
+        ui->menu_kb_restore_focus = false;
+        ui->menu_kb_return_focus_key = UI_KeyZero();
+        ui->menu_kb_trigger_key = UI_KeyZero();
+    }
+
+    // Right/middle clicks also leave keyboard menu mode (without touching the
+    // existing right-click focus behavior or the tree context menu).
+    if(input.right_pressed || input.middle_pressed)
+    {
+        ui->menu_kb_mode = false;
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_activate_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = false;
+        ui->menu_kb_restore_focus = false;
+        ui->menu_kb_return_focus_key = UI_KeyZero();
+        ui->menu_kb_trigger_key = UI_KeyZero();
+        ui->alt_tap_candidate = false;
+    }
+
+    // Alt-tap candidate: a clean Alt press+release without any other key or
+    // mouse click in between toggles the keyboard menu mode (handled by
+    // UI_MenuBarEnd once the menu bar entries exist).
+    if(input.alt_pressed)
+    {
+        B8 any_mouse_pressed = input.left_pressed || input.right_pressed ||
+                               input.middle_pressed;
+        ui->alt_tap_candidate = !any_mouse_pressed;
+    }
+    if(ui->alt_tap_candidate)
+    {
+        if(input.left_pressed || input.right_pressed || input.middle_pressed)
+        {
+            ui->alt_tap_candidate = false;
+        }
+        for(U32 i = 0; i < ui->event_count && ui->alt_tap_candidate; i += 1)
+        {
+            UI_Event *ev = &ui->events[i];
+            B8 other_key = ev->kind == UI_EventKind_Key && ev->key != VK_MENU;
+            if(other_key)
+            {
+                ui->alt_tap_candidate = false;
+            }
+        }
+    }
+    B8 clean_alt_release = input.alt_released && ui->alt_tap_candidate;
+    if(clean_alt_release)
+    {
+        ui->alt_tap_toggle_request = true;
+        ui->alt_tap_candidate = false;
     }
 
 
@@ -3256,6 +3513,8 @@ UI_HoverTextFlush(void)
     ui->tooltip_built = true;
 }
 
+function void UI_TextBoxScrollUpdate(UI_Box *box);
+
 function void
 UI_End(void)
 {
@@ -3273,6 +3532,17 @@ UI_End(void)
     UI_LayoutRoot(ui->popup_root);
     UI_LayoutRoot(ui->tooltip_root);
 
+    // Text-input scroll offsets are baked before draw so UI_Draw stays read-only.
+    for(U64 i = 0; i < ui->build_box_count; ++i)
+    {
+        UI_Box *box = ui->build_boxes[i];
+        B8 is_text_input = (box->flags & UI_BoxFlag_TextInput) != 0;
+        if(is_text_input && box->font)
+        {
+            UI_TextBoxScrollUpdate(box);
+        }
+    }
+
     ui->hot_key = ui->next_hot_key;
 
     if(ui->input.left_pressed && !UI_KeyMatch(ui->hot_key, UI_KeyZero()))
@@ -3286,11 +3556,45 @@ UI_End(void)
         ui->active_key = UI_KeyZero();
     }
 
-    //- popup lifetime: escape closes; a press outside closes and swallows the
-    //  rest of that click; a popup that was not built this frame is gone.
-    if(ui->input.cancel_pressed)
+    //- commit interaction requests recorded during build
+    UI_Key popup_before = ui->open_popup_key;
+    if(ui->focus_requested)
     {
-        ui->open_popup_key = UI_KeyZero();
+        ui->focus_key = ui->next_focus_key;
+        ui->focus_requested = false;
+    }
+    if(ui->popup_key_requested)
+    {
+        ui->open_popup_key = ui->next_open_popup_key;
+        if(ui->menu_bar_popup_requested)
+        {
+            ui->menu_bar_popup_key = ui->next_menu_bar_popup_key;
+        }
+        else
+        {
+            ui->menu_bar_popup_key = UI_KeyZero();
+        }
+        ui->open_submenu_key = UI_KeyZero();
+        ui->next_submenu_key = UI_KeyZero();
+        ui->popup_key_requested = false;
+    }
+
+    //- popup lifetime: escape closes the submenu first, then the popup; a
+    //  press outside closes and swallows the rest of that click; a popup that
+    //  was not built this frame is gone.
+    if(ui->input.cancel_pressed && !ui->menu_kb_escape_submenu)
+    {
+        B8 has_submenu = !UI_KeyMatch(ui->open_submenu_key, UI_KeyZero());
+        if(has_submenu)
+        {
+            ui->open_submenu_key = UI_KeyZero();
+            ui->next_submenu_key = UI_KeyZero();
+            ui->request_extra_frame = true;
+        }
+        else
+        {
+            ui->open_popup_key = UI_KeyZero();
+        }
     }
 
     if(ui->popup_open && !ui->popup_built)
@@ -3314,6 +3618,49 @@ UI_End(void)
         ui->open_popup_key = UI_KeyZero();
         ui->open_submenu_key = UI_KeyZero();
     }
+
+    if(!UI_KeyMatch(ui->open_popup_key, ui->menu_bar_popup_key))
+    {
+        ui->menu_bar_popup_key = UI_KeyZero();
+    }
+
+    // A popup that closed after being built this frame still has its boxes in
+    // the draw tree; ask for one extra frame so the event-driven loop repaints
+    // without it.
+    B8 popup_closed_now = !UI_KeyMatch(popup_before, UI_KeyZero()) &&
+                          UI_KeyMatch(ui->open_popup_key, UI_KeyZero());
+    if(popup_closed_now)
+    {
+        ui->request_extra_frame = true;
+    }
+
+    if(ui->menu_kb_restore_focus)
+    {
+        UI_Key restore_key = ui->menu_kb_return_focus_key;
+        B8 has_restore_key = !UI_KeyMatch(restore_key, UI_KeyZero());
+        if(has_restore_key)
+        {
+            ui->focus_key = restore_key;
+            ui->next_focus_key = restore_key;
+            ui->focus_requested = false;
+            ui->accessibility_mode = true;
+        }
+        ui->menu_kb_mode = false;
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_activate_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = false;
+        ui->menu_kb_select_panel_key = UI_KeyZero();
+        ui->menu_kb_restore_focus = false;
+        ui->menu_kb_return_focus_key = UI_KeyZero();
+        ui->menu_kb_trigger_key = UI_KeyZero();
+        ui->request_extra_frame = true;
+    }
+
+    ui->menu_kb_activate_key = UI_KeyZero();
+    ui->menu_kb_select_first_pending = false;
+    ui->menu_kb_select_panel_key = UI_KeyZero();
+    ui->menu_bar_menu_building = false;
+    ui->menu_build_parent_item_key = UI_KeyZero();
 
     if(ui->input.left_released || !ui->input.left_down || ui->input.focus_lost)
     {
@@ -3348,7 +3695,8 @@ UI_End(void)
             }
         }
     }
-    ui->anim_active = anim_active;
+    ui->anim_active = anim_active || ui->request_extra_frame;
+    ui->request_extra_frame = false;
 
     UI_Prune();
 
@@ -3415,6 +3763,7 @@ UI_Root(void)
 
 function void UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font);
 function void UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font);
+function void UI_TextBoxScrollUpdate(UI_Box *box);
 
 // draws an image inside rect using the fit/uv/slice from image. the caller
 // supplies the final tint (including opacity/hot effects). shared by box
@@ -3692,7 +4041,7 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
                        Rng2F32_FromXYWH(rect.p1.x - bar_width - UI_EmFromFont(box->font, 0.05f),
                                        rect.p1.y - UI_EmFromFont(box->font, 0.1f) - (F32)i * UI_EmFromFont(box->font, 0.15f),
                                        bar_width, 1.0f),
-                       V4(1.0f, 1.0f, 1.0f, 0.30f * box->opacity));
+                       Theme_Alpha(Theme_Muted, 0.35f * box->opacity));
         }
     }
 
@@ -3722,6 +4071,16 @@ UI_DrawBox(R_DrawList *dl, UI_Box *box, Rng2F32 clip)
     B8 draw_focus_ring = (box->flags & UI_BoxFlag_Focusable) &&
                          UI_KeyMatch(box->key, g_ui.focus_key) &&
                          focus_ring_visible;
+    // A popup/menu hides background focus; only its own layer and the menu-bar
+    // triggers keep their ring while it is open.
+    B8 popup_open_draw = !UI_KeyMatch(g_ui.open_popup_key, UI_KeyZero());
+    B8 box_in_popup_layer = (B8)UI_BoxInLayer(box, g_ui.popup_root);
+    B8 box_is_menu_trigger = (box->flags & UI_BoxFlag_MenuBarTrigger) != 0;
+    B8 background_ring_suppressed = popup_open_draw && !box_in_popup_layer && !box_is_menu_trigger;
+    if(background_ring_suppressed)
+    {
+        draw_focus_ring = false;
+    }
     if(draw_focus_ring)
     {
         R_SetClip(dl, child_clip);
@@ -4547,7 +4906,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
                                     UI_BoxFlag_InternalDrawText |
                                     extra_flags,
                                     key);
-    box->string = String8Buffer_View(&edit->text);
+    box->string = String8_CloneZ(ui->frame_arena, String8Buffer_View(&edit->text));
 
     Font *font = box->font;
     UI_Signal sig = UI_SignalFromBox(box);
@@ -4606,7 +4965,7 @@ UI_TextInput(UI_Key key, UI_TextEdit *edit, UI_BoxFlags extra_flags, UI_Size wid
     {
         if(UI_TextEditProcess(edit, multiline))
         {
-            box->string = String8Buffer_View(&edit->text);
+            box->string = String8_CloneZ(ui->frame_arena, String8Buffer_View(&edit->text));
         }
 
         // Caret blink uses wall-clock time: 0.53 s on / 0.53 s off.
@@ -5520,13 +5879,13 @@ UI_CanvasScrollSetFromMouse(UI_CanvasState *state, Rng2F32 viewport, Rng2F32 tra
 function void
 UI_CanvasDrawScroll(R_DrawList *dl, Rng2F32 rect, UI_CanvasState *state, Axis2 axis)
 {
-    R_PushRect(dl, rect, V4(0.02f, 0.025f, 0.035f, 0.60f));
+    R_PushRect(dl, rect, Theme_Alpha(Theme_Line, 0.35f));
 
     B8 needed = false;
     Rng2F32 thumb = UI_CanvasScrollThumbRect(state, rect, axis, &needed);
     if(needed)
     {
-        R_PushRect(dl, thumb, V4(0.55f, 0.60f, 0.70f, 0.95f));
+        R_PushRect(dl, thumb, Theme_Alpha(Theme_Muted, 0.75f));
     }
 }
 
@@ -5948,6 +6307,53 @@ UI_Canvas(UI_Key key, UI_CanvasState *state, UI_CanvasOpt opt,
     return result;
 }
 
+// Computes the caret-following scroll offsets for a text input box. Runs in
+// UI_End after layout so UI_Draw never mutates box state.
+function void
+UI_TextBoxScrollUpdate(UI_Box *box)
+{
+    if(!box || !box->font) return;
+    String8 text = box->string;
+    Font *font = box->font;
+    F32 line_height = font->line_height;
+    UI_Insets inset = UI_ContentInset(box);
+    F32 text_width = Max(0.0f, Rng2F32_Width(box->rect) - inset.l - inset.r);
+    F32 text_height = Max(0.0f, Rng2F32_Height(box->rect) - inset.t - inset.b);
+
+    if(text_height < line_height) text_height = line_height;
+
+    B32 multiline = (box->flags & UI_BoxFlag_TextMultiline) != 0;
+
+    USize caret = (USize)box->text_caret;
+    if(caret > text.len) caret = text.len;
+
+    USize caret_line_start = String8_LineStart(text, caret);
+    String8 caret_line;
+    caret_line.data = text.data + caret_line_start;
+    caret_line.len = text.len - caret_line_start;
+
+    F32 caret_x = R_TextXFromIndex(font, 0.0f, caret_line, caret - caret_line_start);
+    F32 caret_y = (F32)UI_TextLineIndex(text, caret_line_start) * line_height;
+
+    if(caret_x + 2.0f > text_width) box->text_scroll_x = caret_x + 2.0f - text_width;
+    if(caret_x < box->text_scroll_x) box->text_scroll_x = caret_x;
+    if(caret_y + line_height > text_height + box->text_scroll_y) box->text_scroll_y = caret_y + line_height - text_height;
+    if(caret_y < box->text_scroll_y) box->text_scroll_y = caret_y;
+    if(box->text_scroll_x < 0.0f) box->text_scroll_x = 0.0f;
+    if(box->text_scroll_y < 0.0f) box->text_scroll_y = 0.0f;
+
+    if(multiline)
+    {
+        box->text_scroll_x = 0.0f;
+    }
+    else
+    {
+        F32 full_width = R_TextXFromIndex(font, 0.0f, text, text.len);
+        F32 max_scroll = Max(0.0f, full_width - text_width);
+        box->text_scroll_x = Clamp(0.0f, box->text_scroll_x, max_scroll);
+    }
+}
+
 // draws selection, text and caret for a UI_BoxFlag_TextInput box.
 function void
 UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *font)
@@ -5955,10 +6361,6 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
     String8 text = box->string;
     F32 line_height = font->line_height;
     UI_Insets inset = UI_ContentInset(box);
-    F32 text_width = Max(0.0f, Rng2F32_Width(rect) - inset.l - inset.r);
-    F32 text_height = Max(0.0f, Rng2F32_Height(rect) - inset.t - inset.b);
-
-    if(text_height < line_height) text_height = line_height;
 
     B32 multiline = (box->flags & UI_BoxFlag_TextMultiline) != 0;
 
@@ -5979,27 +6381,6 @@ UI_TextBoxDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Rng2F32 clip, Font *fo
 
     F32 caret_x = R_TextXFromIndex(font, 0.0f, caret_line, caret - caret_line_start);
     F32 caret_y = (F32)UI_TextLineIndex(text, caret_line_start) * line_height;
-
-    //- keep the caret inside the visible area (mutating the box so the change
-    //  applies to this very frame's draw)
-    if(caret_x + 2.0f > text_width) box->text_scroll_x = caret_x + 2.0f - text_width;
-    if(caret_x < box->text_scroll_x) box->text_scroll_x = caret_x;
-    if(caret_y + line_height > text_height + box->text_scroll_y) box->text_scroll_y = caret_y + line_height - text_height;
-    if(caret_y < box->text_scroll_y) box->text_scroll_y = caret_y;
-    if(box->text_scroll_x < 0.0f) box->text_scroll_x = 0.0f;
-    if(box->text_scroll_y < 0.0f) box->text_scroll_y = 0.0f;
-
-    // don't keep a residual scroll when the text got shorter
-    if(multiline)
-    {
-        box->text_scroll_x = 0.0f;
-    }
-    else
-    {
-        F32 full_width = R_TextXFromIndex(font, 0.0f, text, text.len);
-        F32 max_scroll = Max(0.0f, full_width - text_width);
-        box->text_scroll_x = Clamp(0.0f, box->text_scroll_x, max_scroll);
-    }
 
     F32 origin_x = rect.p0.x + inset.l - Floor(box->text_scroll_x);
     F32 text_top = UI_TextBoxTop(box, rect, font, multiline, UI_TextLineCount(text));
@@ -6150,6 +6531,24 @@ UI_TextLabelDraw(R_DrawList *dl, UI_Box *box, Rng2F32 rect, Font *font)
     {
         R_PushTextClipped(dl, font, Floor(x), Floor(baseline), display, available, text_color);
     }
+
+    //- mnemonic underline (menu bar triggers): only while Alt is held, while
+    //  the keyboard menu mode is active, or in accessibility mode.
+    B8 has_mnemonic = (box->flags & UI_BoxFlag_InternalDrawMnemonic) != 0 &&
+                      box->mnemonic_index >= 0 &&
+                      (USize)box->mnemonic_index < display.len;
+    B8 mnemonic_mode = g_ui.input.alt_down || g_ui.menu_kb_mode || g_ui.accessibility_mode;
+    B8 draw_mnemonic = has_mnemonic && mnemonic_mode;
+    if(draw_mnemonic)
+    {
+        USize index = (USize)box->mnemonic_index;
+        F32 prefix_w = R_TextXFromIndex(font, 0.0f, display, index);
+        F32 glyph_end_w = R_TextXFromIndex(font, 0.0f, display, index + 1);
+        F32 underline_x = Floor(x) + prefix_w * scale;
+        F32 underline_w = Max(1.0f, (glyph_end_w - prefix_w) * scale);
+        F32 underline_y = Floor(baseline) + Max(1.0f, 2.0f * scale);
+        R_PushRect(dl, Rng2F32_FromXYWH(underline_x, underline_y, underline_w, 1.0f), text_color);
+    }
 }
 
 //
@@ -6166,6 +6565,22 @@ function F32
 UI_HoverTime(UI_Signal sig)
 {
     return sig.box ? sig.box->hover_time : 0.0f;
+}
+
+// Popup open/close requests made while building are committed in UI_End so
+// every widget in a frame sees the same committed popup state.
+function void
+UI_PopupRequestOpen(UI_Key key)
+{
+    UI_State *ui = &g_ui;
+    ui->next_open_popup_key = key;
+    ui->popup_key_requested = true;
+}
+
+function void
+UI_PopupRequestClose(void)
+{
+    UI_PopupRequestOpen(UI_KeyZero());
 }
 
 // Builds a popup panel in the popup layer (painted above the main tree), at
@@ -6219,12 +6634,20 @@ UI_DropdownToggle(UI_Signal trigger)
 
     if(UI_SigClicked(trigger))
     {
-        ui->open_popup_key = UI_KeyMatch(ui->open_popup_key, trigger.box->key)
-                                 ? UI_KeyZero()
-                                 : trigger.box->key;
+        B8 is_open = (B8)UI_KeyMatch(ui->open_popup_key, trigger.box->key);
+        if(is_open)
+        {
+            UI_PopupRequestClose();
+        }
+        else
+        {
+            UI_PopupRequestOpen(trigger.box->key);
+        }
     }
 
-    return UI_KeyMatch(ui->open_popup_key, trigger.box->key);
+    UI_Key effective_key = ui->popup_key_requested ? ui->next_open_popup_key
+                                                   : ui->open_popup_key;
+    return UI_KeyMatch(effective_key, trigger.box->key);
 }
 
 // Builds a floating box at the mouse, clamped to the viewport, in the tooltip
@@ -6274,6 +6697,7 @@ UI_TooltipEnd(void)
 // CONTEXT MENUS
 //
 
+#define UI_MENU_FONT_SIZE 13.0f
 #define UI_MENU_ITEM_HEIGHT (UI_Em(1.3f))
 #define UI_MENU_WIDTH (UI_Em(9.5f))
 
@@ -6286,6 +6710,9 @@ UI_MenuOpen(UI_Key key, Vec2F32 at)
     ui->open_submenu_key = UI_KeyZero();
     ui->next_submenu_key = UI_KeyZero();
     ui->menu_anchor = at;
+    ui->menu_bar_popup_key = UI_KeyZero();
+    ui->next_menu_bar_popup_key = UI_KeyZero();
+    ui->menu_bar_popup_requested = false;
 }
 
 function void
@@ -6296,6 +6723,934 @@ UI_MenuClose(void)
     ui->open_popup_key = UI_KeyZero();
     ui->open_submenu_key = UI_KeyZero();
     ui->next_submenu_key = UI_KeyZero();
+    ui->menu_bar_popup_key = UI_KeyZero();
+    ui->next_menu_bar_popup_key = UI_KeyZero();
+    ui->menu_bar_popup_requested = false;
+}
+
+// Opens a menu-bar dropdown in the same frame (popup request is committed in
+// UI_End) and records that the popup belongs to the menu bar.
+function void
+UI_MenuBarRequestOpen(UI_Key key)
+{
+    UI_State *ui = &g_ui;
+
+    ui->next_open_popup_key = key;
+    ui->popup_key_requested = true;
+    ui->next_menu_bar_popup_key = key;
+    ui->menu_bar_popup_requested = true;
+}
+
+function char
+UI_AsciiUpper(char c)
+{
+    B8 lower = c >= 'a' && c <= 'z';
+    if(lower)
+    {
+        return (char)(c - 'a' + 'A');
+    }
+    return c;
+}
+
+function S32
+UI_MenuFindMnemonicIndex(String8 label, char mnemonic)
+{
+    String8 display = UI_DisplayPartFromString(label);
+    char upper_mnemonic = UI_AsciiUpper(mnemonic);
+    for(USize i = 0; i < display.len; i += 1)
+    {
+        if(UI_AsciiUpper(display.data[i]) == upper_mnemonic)
+        {
+            return (S32)i;
+        }
+    }
+    return -1;
+}
+
+function UI_Key
+UI_MenuMainPanelKey(UI_Key menu_key)
+{
+    return UI_KeyFromString(menu_key, S("###menu_bar_panel"));
+}
+
+function UI_Key
+UI_MenuSubPanelKey(UI_Key item_key)
+{
+    return UI_KeyFromString(item_key, S("###subpanel"));
+}
+
+function void
+UI_MenuBarRegisterEntry(UI_Key box_key, UI_Key menu_key, char mnemonic, B8 enabled)
+{
+    UI_State *ui = &g_ui;
+    if(ui->menu_bar_entry_count >= UI_MENU_BAR_MAX_ENTRIES)
+    {
+        return;
+    }
+    UI_MenuBarEntry *entry = &ui->menu_bar_entries[ui->menu_bar_entry_count++];
+    entry->box_key = box_key;
+    entry->menu_key = menu_key;
+    entry->mnemonic = mnemonic;
+    entry->enabled = enabled;
+}
+
+function UI_MenuBarEntry *
+UI_MenuBarEntryFindBox(UI_Key box_key)
+{
+    UI_State *ui = &g_ui;
+    for(U32 i = 0; i < ui->menu_bar_entry_count; i += 1)
+    {
+        if(UI_KeyMatch(ui->menu_bar_entries[i].box_key, box_key))
+        {
+            return &ui->menu_bar_entries[i];
+        }
+    }
+    return null;
+}
+
+function UI_MenuBarEntry *
+UI_MenuBarEntryFindMenu(UI_Key menu_key)
+{
+    UI_State *ui = &g_ui;
+    for(U32 i = 0; i < ui->menu_bar_entry_count; i += 1)
+    {
+        if(UI_KeyMatch(ui->menu_bar_entries[i].menu_key, menu_key))
+        {
+            return &ui->menu_bar_entries[i];
+        }
+    }
+    return null;
+}
+
+function UI_MenuBarEntry *
+UI_MenuBarEntryFirstEnabled(void)
+{
+    UI_State *ui = &g_ui;
+    for(U32 i = 0; i < ui->menu_bar_entry_count; i += 1)
+    {
+        if(ui->menu_bar_entries[i].enabled)
+        {
+            return &ui->menu_bar_entries[i];
+        }
+    }
+    return null;
+}
+
+function UI_MenuBarEntry *
+UI_MenuBarEntryStep(UI_Key from_menu_key, S32 step)
+{
+    UI_State *ui = &g_ui;
+    U32 count = ui->menu_bar_entry_count;
+    if(count == 0)
+    {
+        return null;
+    }
+
+    S32 current_index = -1;
+    for(U32 i = 0; i < count; i += 1)
+    {
+        if(UI_KeyMatch(ui->menu_bar_entries[i].menu_key, from_menu_key))
+        {
+            current_index = (S32)i;
+            break;
+        }
+    }
+    if(current_index < 0)
+    {
+        return UI_MenuBarEntryFirstEnabled();
+    }
+
+    for(U32 k = 1; k <= count; k += 1)
+    {
+        S32 index = (current_index + step * (S32)k) % (S32)count;
+        if(index < 0) index += (S32)count;
+        UI_MenuBarEntry *entry = &ui->menu_bar_entries[index];
+        B8 selectable = entry->enabled;
+        if(selectable)
+        {
+            return entry;
+        }
+    }
+    return null;
+}
+
+function void
+UI_MenuRegisterEntry(UI_Key item_key, UI_Key panel_key, B8 enabled, B8 has_submenu)
+{
+    UI_State *ui = &g_ui;
+    B8 menu_bar_building = ui->menu_bar_menu_building;
+    if(!menu_bar_building)
+    {
+        return;
+    }
+    if(ui->menu_entry_count >= UI_MENU_MAX_ENTRIES)
+    {
+        return;
+    }
+
+    UI_MenuEntry *entry = &ui->menu_entries[ui->menu_entry_count++];
+    entry->item_key = item_key;
+    entry->panel_key = panel_key;
+    entry->parent_item_key = ui->menu_build_parent_item_key;
+    entry->enabled = enabled;
+    entry->has_submenu = has_submenu;
+}
+
+function void
+UI_MenuKbApplyPendingSelection(UI_Key item_key, UI_Key panel_key, B8 enabled)
+{
+    UI_State *ui = &g_ui;
+    B8 kb_mode = ui->menu_kb_mode;
+    B8 pending = ui->menu_kb_select_first_pending;
+    B8 panel_match = (B8)UI_KeyMatch(panel_key, ui->menu_kb_select_panel_key);
+    B8 select_now = kb_mode && pending && enabled && panel_match;
+    if(select_now)
+    {
+        ui->menu_kb_selected_key = item_key;
+        ui->menu_kb_select_first_pending = false;
+    }
+}
+
+function UI_MenuEntry *
+UI_MenuEntryFindPrev(UI_Key item_key)
+{
+    UI_State *ui = &g_ui;
+    for(U32 i = 0; i < ui->menu_entry_count_prev; i += 1)
+    {
+        if(UI_KeyMatch(ui->menu_entries_prev[i].item_key, item_key))
+        {
+            return &ui->menu_entries_prev[i];
+        }
+    }
+    return null;
+}
+
+function B8
+UI_MenuEntrySelectable(const UI_MenuEntry *entry, UI_Key panel_key)
+{
+    B8 same_panel = (B8)UI_KeyMatch(entry->panel_key, panel_key);
+    return (B8)(entry->enabled && same_panel);
+}
+
+function UI_Key
+UI_MenuKbFirstEnabled(UI_Key panel_key)
+{
+    UI_State *ui = &g_ui;
+    for(U32 i = 0; i < ui->menu_entry_count_prev; i += 1)
+    {
+        UI_MenuEntry *entry = &ui->menu_entries_prev[i];
+        if(UI_MenuEntrySelectable(entry, panel_key))
+        {
+            return entry->item_key;
+        }
+    }
+    return UI_KeyZero();
+}
+
+function UI_Key
+UI_MenuKbLastEnabled(UI_Key panel_key)
+{
+    UI_State *ui = &g_ui;
+    for(S32 i = (S32)ui->menu_entry_count_prev - 1; i >= 0; i -= 1)
+    {
+        UI_MenuEntry *entry = &ui->menu_entries_prev[i];
+        if(UI_MenuEntrySelectable(entry, panel_key))
+        {
+            return entry->item_key;
+        }
+    }
+    return UI_KeyZero();
+}
+
+function UI_Key
+UI_MenuKbStepEnabled(UI_Key panel_key, UI_Key from_key, S32 step)
+{
+    UI_State *ui = &g_ui;
+    U32 count = ui->menu_entry_count_prev;
+    if(count == 0)
+    {
+        return UI_KeyZero();
+    }
+
+    S32 from_index = -1;
+    for(U32 i = 0; i < count; i += 1)
+    {
+        UI_MenuEntry *entry = &ui->menu_entries_prev[i];
+        if(UI_KeyMatch(entry->item_key, from_key) &&
+           UI_MenuEntrySelectable(entry, panel_key))
+        {
+            from_index = (S32)i;
+            break;
+        }
+    }
+    if(from_index < 0)
+    {
+        return step < 0 ? UI_MenuKbLastEnabled(panel_key)
+                        : UI_MenuKbFirstEnabled(panel_key);
+    }
+
+    for(U32 k = 1; k <= count; k += 1)
+    {
+        S32 index = (from_index + step * (S32)k) % (S32)count;
+        if(index < 0) index += (S32)count;
+        UI_MenuEntry *entry = &ui->menu_entries_prev[index];
+        if(UI_MenuEntrySelectable(entry, panel_key))
+        {
+            return entry->item_key;
+        }
+    }
+    return UI_KeyZero();
+}
+
+function UI_Key
+UI_MenuKbActivePanelKey(void)
+{
+    UI_State *ui = &g_ui;
+    B8 submenu_open = !UI_KeyMatch(ui->open_submenu_key, UI_KeyZero());
+    if(submenu_open)
+    {
+        return UI_MenuSubPanelKey(ui->open_submenu_key);
+    }
+    return UI_MenuMainPanelKey(ui->menu_bar_popup_key);
+}
+
+function void
+UI_MenuKbOpenEntry(UI_MenuBarEntry *entry, B8 request_open)
+{
+    UI_State *ui = &g_ui;
+    B8 valid_entry = entry != null;
+    if(!valid_entry)
+    {
+        return;
+    }
+
+    ui->menu_kb_mode = true;
+    ui->accessibility_mode = true;
+    ui->menu_kb_trigger_key = entry->box_key;
+    ui->menu_kb_return_focus_key = entry->box_key;
+    ui->menu_kb_selected_key = UI_KeyZero();
+    ui->menu_kb_activate_key = UI_KeyZero();
+    ui->menu_kb_select_first_pending = true;
+    ui->menu_kb_select_panel_key = UI_MenuMainPanelKey(entry->menu_key);
+    ui->menu_kb_restore_focus = false;
+    ui->menu_kb_escape_submenu = false;
+    ui->open_submenu_key = UI_KeyZero();
+    ui->next_submenu_key = UI_KeyZero();
+    UI_FocusSet(entry->box_key);
+    ui->request_extra_frame = true;
+
+    if(request_open)
+    {
+        UI_MenuBarRequestOpen(entry->menu_key);
+    }
+}
+
+function void
+UI_MenuKbSwitchToEntry(UI_MenuBarEntry *entry)
+{
+    UI_MenuKbOpenEntry(entry, true);
+}
+
+function void
+UI_MenuKbOpenSubmenu(UI_MenuEntry *selected)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Key sub_item = selected->item_key;
+    UI_Key sub_panel = UI_MenuSubPanelKey(sub_item);
+    ui->open_submenu_key = sub_item;
+    ui->next_submenu_key = sub_item;
+    ui->menu_kb_activate_key = UI_KeyZero();
+
+    UI_Key first_child = UI_MenuKbFirstEnabled(sub_panel);
+    B8 has_first_child = !UI_KeyMatch(first_child, UI_KeyZero());
+    if(has_first_child)
+    {
+        ui->menu_kb_selected_key = first_child;
+        ui->menu_kb_select_first_pending = false;
+    }
+    else
+    {
+        ui->menu_kb_selected_key = UI_KeyZero();
+        ui->menu_kb_select_first_pending = true;
+        ui->menu_kb_select_panel_key = sub_panel;
+    }
+    ui->request_extra_frame = true;
+}
+
+// Flat menu-bar trigger with Windows-like behavior: click opens/closes its
+// dropdown; while another menu-bar dropdown is open, hovering or clicking this
+// trigger switches to it. Writes the dropdown anchor (below the trigger) to
+// out_anchor. The caller then calls UI_MenuBeginAt(key, anchor) after building
+// all triggers so only the effective open menu is built, even when a hover in
+// this frame switched away from the previously open one.
+function void
+UI_MenuBarItem(UI_Key key, String8 label, B8 enabled, char mnemonic, Vec2F32 *out_anchor)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Key effective_before = ui->popup_key_requested ? ui->next_open_popup_key
+                                                      : ui->open_popup_key;
+    B8 is_open_before = (B8)UI_KeyMatch(effective_before, key);
+
+    UI_SetNextWidth(UI_TextContent(0.0f, 0.0f));
+    UI_SetNextHeight(UI_Px(24.0f, 0.0f));
+    UI_SetNextPadding(UI_InsetsMake(10.0f, 0.0f, 10.0f, 0.0f));
+    UI_SetNextCornerRadius(4.0f);
+    UI_SetNextTextSize(13.0f);
+    UI_SetNextTextColor(enabled ? Theme_Text : Theme_MenuDisabledText);
+
+    UI_BoxFlags flags = UI_BoxFlag_MenuBarTrigger |
+                        UI_BoxFlag_InternalDrawBackground |
+                        UI_BoxFlag_InternalDrawText |
+                        UI_BoxFlag_InternalTextCenter;
+    if(enabled)
+    {
+        flags |= UI_BoxFlag_Clickable | UI_BoxFlag_Focusable;
+    }
+
+    UI_Box *box = UI_BoxMakeFromKey(flags, key);
+    box->string = String8_CloneZ(ui->frame_arena, label);
+
+    String8 display = UI_DisplayPartFromString(label);
+    S32 mnemonic_index = UI_MenuFindMnemonicIndex(label, mnemonic);
+    B8 has_mnemonic = mnemonic_index >= 0 && (USize)mnemonic_index < display.len;
+    box->mnemonic_index = has_mnemonic ? mnemonic_index : -1;
+    box->mnemonic = mnemonic;
+    if(has_mnemonic)
+    {
+        box->flags |= UI_BoxFlag_InternalDrawMnemonic;
+    }
+    UI_MenuBarRegisterEntry(box->key, key, mnemonic, enabled);
+
+    B8 hovered = (B8)box->hovered;
+    UI_Signal sig = UI_SignalFromBox(box);
+    B8 open_popup_now = !UI_KeyMatch(ui->open_popup_key, UI_KeyZero());
+    B8 trigger_accept_suppressed = open_popup_now;
+    B8 keyboard_activate = enabled &&
+                           (box->flags & UI_BoxFlag_Focusable) != 0 &&
+                           UI_KeyMatch(box->key, ui->focus_key) &&
+                           ui->accessibility_mode &&
+                           ui->input.accept_pressed &&
+                           !trigger_accept_suppressed;
+
+    B8 menu_bar_active = !UI_KeyMatch(ui->menu_bar_popup_key, UI_KeyZero());
+    B8 clicked = enabled && UI_SigClicked(sig);
+
+    if(clicked)
+    {
+        if(is_open_before)
+        {
+            UI_PopupRequestClose();
+            B8 close_by_keyboard = keyboard_activate;
+            if(close_by_keyboard)
+            {
+                ui->menu_kb_mode = false;
+                ui->menu_kb_selected_key = UI_KeyZero();
+                ui->menu_kb_activate_key = UI_KeyZero();
+                ui->menu_kb_select_first_pending = false;
+                ui->menu_kb_return_focus_key = box->key;
+                ui->menu_kb_restore_focus = true;
+                ui->accessibility_mode = true;
+                ui->request_extra_frame = true;
+            }
+        }
+        else
+        {
+            UI_MenuBarRequestOpen(key);
+            if(keyboard_activate)
+            {
+                UI_MenuBarEntry *entry = UI_MenuBarEntryFindBox(box->key);
+                UI_MenuKbOpenEntry(entry, false);
+                ui->request_extra_frame = true;
+            }
+        }
+    }
+    else
+    {
+        B8 switch_on_hover = enabled && menu_bar_active && hovered &&
+                             !is_open_before && !ui->suppress_input &&
+                             !ui->menu_kb_mode;
+        if(switch_on_hover)
+        {
+            UI_MenuBarRequestOpen(key);
+        }
+    }
+
+    UI_Key effective_after = ui->popup_key_requested ? ui->next_open_popup_key
+                                                     : ui->open_popup_key;
+    B8 is_open = (B8)UI_KeyMatch(effective_after, key);
+    B8 trigger_focused = (B8)UI_KeyMatch(box->key, UI_FocusEffectiveKey());
+    B8 kb_focus_highlight = ui->menu_kb_mode && trigger_focused && enabled;
+
+    Vec4F32 bg = Theme_Alpha(Theme_Accent, 0.0f);
+    if(is_open || kb_focus_highlight)
+    {
+        bg = Theme_Alpha(Theme_Accent, 0.14f);
+        box->text_color = Theme_Text;
+    }
+    else if(hovered && enabled && !ui->suppress_input && !ui->menu_kb_mode)
+    {
+        bg = Theme_Alpha(Theme_Accent, 0.08f);
+    }
+    box->background = UI_BackgroundColor(bg);
+
+    if(out_anchor)
+    {
+        out_anchor->x = box->rect.p0.x;
+        out_anchor->y = box->rect.p1.y + 2.0f;
+    }
+}
+
+function void
+UI_EventConsume(U32 index)
+{
+    UI_State *ui = &g_ui;
+    if(index >= ui->event_count) return;
+    if(ui->event_eaten[index]) return;
+    ui->event_eaten[index] = true;
+    ui->key_events_eaten += 1;
+}
+
+function void
+UI_MenuKbExitToTrigger(void)
+{
+    UI_State *ui = &g_ui;
+    UI_Key restore_key = ui->menu_kb_return_focus_key;
+    if(UI_KeyMatch(restore_key, UI_KeyZero()))
+    {
+        restore_key = ui->menu_kb_trigger_key;
+    }
+    ui->menu_kb_return_focus_key = restore_key;
+    ui->menu_kb_restore_focus = true;
+    ui->menu_kb_mode = false;
+    ui->menu_kb_selected_key = UI_KeyZero();
+    ui->menu_kb_activate_key = UI_KeyZero();
+    ui->menu_kb_select_first_pending = false;
+    ui->request_extra_frame = true;
+}
+
+// Runs after the app builds its menu bar triggers (and before the dropdowns):
+// resolves Alt+mnemonic, Alt tap / F10, trigger navigation and, while a menu
+// bar dropdown is open, full keyboard navigation inside its items/submenus.
+function void
+UI_MenuBarEnd(void)
+{
+    UI_State *ui = &g_ui;
+
+    B8 popup_was_open = ui->popup_open && !UI_KeyMatch(ui->open_popup_key, UI_KeyZero());
+    B8 menu_bar_owned = !UI_KeyMatch(ui->menu_bar_popup_key, UI_KeyZero());
+    B8 dropdown_was_open = popup_was_open && menu_bar_owned;
+
+    B8 alt_tap_toggle = (B8)ui->alt_tap_toggle_request;
+    ui->alt_tap_toggle_request = false;
+
+    //- 1. Alt+mnemonic: open, switch or close the matching top-level menu.
+    for(U32 i = 0; i < ui->event_count; i += 1)
+    {
+        if(ui->event_eaten[i]) continue;
+        UI_Event *ev = &ui->events[i];
+        B8 is_key = ev->kind == UI_EventKind_Key;
+        B8 alt_mod = (ev->mods & UI_Mod_Alt) != 0;
+        B8 ctrl_mod = (ev->mods & UI_Mod_Ctrl) != 0;
+        B8 alt_shortcut = is_key && alt_mod && !ctrl_mod && !ev->repeated;
+        if(!alt_shortcut) continue;
+
+        B8 ascii_key = ev->key > 0 && ev->key <= 127;
+        if(!ascii_key) continue;
+        char key_char = UI_AsciiUpper((char)ev->key);
+
+        UI_MenuBarEntry *match = null;
+        for(U32 e = 0; e < ui->menu_bar_entry_count; e += 1)
+        {
+            UI_MenuBarEntry *entry = &ui->menu_bar_entries[e];
+            B8 char_match = UI_AsciiUpper(entry->mnemonic) == key_char;
+            B8 selectable = entry->enabled && char_match;
+            if(selectable)
+            {
+                match = entry;
+                break;
+            }
+        }
+        if(!match) continue;
+
+        UI_EventConsume(i);
+        UI_Key effective_popup = ui->popup_key_requested ? ui->next_open_popup_key
+                                                         : ui->open_popup_key;
+        B8 same_menu_open = (B8)UI_KeyMatch(effective_popup, match->menu_key);
+        if(same_menu_open)
+        {
+            UI_PopupRequestClose();
+            ui->menu_kb_return_focus_key = match->box_key;
+            UI_MenuKbExitToTrigger();
+        }
+        else
+        {
+            UI_MenuKbOpenEntry(match, true);
+        }
+        break;
+    }
+
+    //- 2. F10 (without Ctrl; Ctrl+F10 is the telemetry capture shortcut).
+    for(U32 i = 0; i < ui->event_count; i += 1)
+    {
+        if(ui->event_eaten[i]) continue;
+        UI_Event *ev = &ui->events[i];
+        B8 is_key = ev->kind == UI_EventKind_Key;
+        B8 is_f10 = is_key && ev->key == VK_F10;
+        B8 ctrl_mod = (ev->mods & UI_Mod_Ctrl) != 0;
+        B8 valid_f10 = is_f10 && !ev->repeated && !ctrl_mod;
+        if(!valid_f10) continue;
+        UI_EventConsume(i);
+        alt_tap_toggle = true;
+        break;
+    }
+
+    //- 3. Toggle keyboard menu mode (clean Alt tap or F10).
+    if(alt_tap_toggle)
+    {
+        if(ui->menu_kb_mode)
+        {
+            UI_Key effective_popup = ui->popup_key_requested ? ui->next_open_popup_key
+                                                             : ui->open_popup_key;
+            B8 popup_open_now = !UI_KeyMatch(effective_popup, UI_KeyZero());
+            B8 owns_popup = menu_bar_owned || ui->menu_bar_popup_requested;
+            B8 close_open_menu = popup_open_now && owns_popup;
+            if(close_open_menu)
+            {
+                UI_PopupRequestClose();
+            }
+            UI_MenuKbExitToTrigger();
+        }
+        else
+        {
+            UI_MenuBarEntry *target = UI_MenuBarEntryFindBox(UI_FocusEffectiveKey());
+            if(!target)
+            {
+                UI_Key effective_popup = ui->popup_key_requested ? ui->next_open_popup_key
+                                                                 : ui->open_popup_key;
+                target = UI_MenuBarEntryFindMenu(effective_popup);
+            }
+            if(!target)
+            {
+                target = UI_MenuBarEntryFirstEnabled();
+            }
+            if(target)
+            {
+                ui->menu_kb_mode = true;
+                ui->accessibility_mode = true;
+                ui->menu_kb_trigger_key = target->box_key;
+                ui->menu_kb_return_focus_key = target->box_key;
+                ui->menu_kb_selected_key = UI_KeyZero();
+                ui->menu_kb_activate_key = UI_KeyZero();
+                ui->menu_kb_select_first_pending = false;
+                ui->menu_kb_restore_focus = false;
+                UI_FocusSet(target->box_key);
+                ui->request_extra_frame = true;
+            }
+        }
+    }
+
+    //- 4. Keyboard navigation inside a menu-bar dropdown.
+    UI_Key effective_popup = ui->popup_key_requested ? ui->next_open_popup_key
+                                                     : ui->open_popup_key;
+    B8 same_popup = (B8)UI_KeyMatch(effective_popup, ui->open_popup_key);
+    B8 nav_dropdown = ui->menu_kb_mode && dropdown_was_open && same_popup &&
+                      ui->menu_entry_count_prev > 0;
+    if(nav_dropdown)
+    {
+        for(U32 i = 0; i < ui->event_count; i += 1)
+        {
+            if(ui->event_eaten[i]) continue;
+            UI_Event *ev = &ui->events[i];
+            if(ev->kind != UI_EventKind_Key) continue;
+
+            B8 has_ctrl_or_alt = (ev->mods & (UI_Mod_Ctrl | UI_Mod_Alt)) != 0;
+            if(has_ctrl_or_alt) continue;
+
+            UI_Key active_panel = UI_MenuKbActivePanelKey();
+            UI_MenuEntry *selected = UI_MenuEntryFindPrev(ui->menu_kb_selected_key);
+            B8 selected_valid = selected && UI_MenuEntrySelectable(selected, active_panel);
+            if(!selected_valid)
+            {
+                selected = null;
+            }
+
+            B8 consumed = false;
+            switch(ev->key)
+            {
+                case VK_UP:
+                case VK_DOWN:
+                {
+                    S32 step = ev->key == VK_UP ? -1 : 1;
+                    UI_Key next = UI_MenuKbStepEnabled(active_panel, ui->menu_kb_selected_key, step);
+                    B8 has_next = !UI_KeyMatch(next, UI_KeyZero());
+                    if(has_next)
+                    {
+                        ui->menu_kb_selected_key = next;
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_HOME:
+                {
+                    UI_Key first = UI_MenuKbFirstEnabled(active_panel);
+                    B8 has_first = !UI_KeyMatch(first, UI_KeyZero());
+                    if(has_first)
+                    {
+                        ui->menu_kb_selected_key = first;
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_END:
+                {
+                    UI_Key last = UI_MenuKbLastEnabled(active_panel);
+                    B8 has_last = !UI_KeyMatch(last, UI_KeyZero());
+                    if(has_last)
+                    {
+                        ui->menu_kb_selected_key = last;
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_RETURN:
+                case VK_SPACE:
+                {
+                    B8 can_activate = selected && selected->enabled && !ev->repeated;
+                    if(can_activate)
+                    {
+                        B8 selected_has_submenu = selected->has_submenu;
+                        if(selected_has_submenu)
+                        {
+                            UI_MenuKbOpenSubmenu(selected);
+                        }
+                        else
+                        {
+                            ui->menu_kb_activate_key = ui->menu_kb_selected_key;
+                        }
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_RIGHT:
+                {
+                    B8 selected_has_submenu = selected && selected->enabled && selected->has_submenu;
+                    if(selected_has_submenu)
+                    {
+                        UI_MenuKbOpenSubmenu(selected);
+                    }
+                    else
+                    {
+                        UI_MenuBarEntry *current = UI_MenuBarEntryFindMenu(ui->menu_bar_popup_key);
+                        if(!current)
+                        {
+                            current = UI_MenuBarEntryFindBox(ui->menu_kb_trigger_key);
+                        }
+                        UI_Key current_menu = current ? current->menu_key : ui->menu_bar_popup_key;
+                        UI_MenuBarEntry *target = UI_MenuBarEntryStep(current_menu, 1);
+                        if(target)
+                        {
+                            UI_MenuKbSwitchToEntry(target);
+                        }
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_LEFT:
+                {
+                    B8 submenu_open_now = !UI_KeyMatch(ui->open_submenu_key, UI_KeyZero());
+                    if(submenu_open_now)
+                    {
+                        UI_Key parent_item_key = selected ? selected->parent_item_key : UI_KeyZero();
+                        if(UI_KeyMatch(parent_item_key, UI_KeyZero()))
+                        {
+                            parent_item_key = ui->open_submenu_key;
+                        }
+                        ui->open_submenu_key = UI_KeyZero();
+                        ui->next_submenu_key = UI_KeyZero();
+                        ui->menu_kb_selected_key = parent_item_key;
+                        ui->menu_kb_activate_key = UI_KeyZero();
+                        ui->request_extra_frame = true;
+                    }
+                    else
+                    {
+                        UI_MenuBarEntry *current = UI_MenuBarEntryFindMenu(ui->menu_bar_popup_key);
+                        if(!current)
+                        {
+                            current = UI_MenuBarEntryFindBox(ui->menu_kb_trigger_key);
+                        }
+                        UI_Key current_menu = current ? current->menu_key : ui->menu_bar_popup_key;
+                        UI_MenuBarEntry *target = UI_MenuBarEntryStep(current_menu, -1);
+                        if(target)
+                        {
+                            UI_MenuKbSwitchToEntry(target);
+                        }
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_ESCAPE:
+                {
+                    B8 submenu_open_now = !UI_KeyMatch(ui->open_submenu_key, UI_KeyZero());
+                    if(submenu_open_now)
+                    {
+                        UI_Key parent_item_key = selected ? selected->parent_item_key : UI_KeyZero();
+                        if(UI_KeyMatch(parent_item_key, UI_KeyZero()))
+                        {
+                            parent_item_key = ui->open_submenu_key;
+                        }
+                        ui->open_submenu_key = UI_KeyZero();
+                        ui->next_submenu_key = UI_KeyZero();
+                        ui->menu_kb_selected_key = parent_item_key;
+                        ui->menu_kb_activate_key = UI_KeyZero();
+                        ui->menu_kb_escape_submenu = true;
+                        ui->request_extra_frame = true;
+                    }
+                    else
+                    {
+                        UI_PopupRequestClose();
+                        UI_MenuKbExitToTrigger();
+                    }
+                    consumed = true;
+                } break;
+
+                case VK_TAB:
+                {
+                    UI_PopupRequestClose();
+                    UI_MenuKbExitToTrigger();
+                    consumed = true;
+                } break;
+
+                default: break;
+            }
+
+            if(consumed)
+            {
+                UI_EventConsume(i);
+            }
+        }
+    }
+
+    //- 4b. Tab closes a mouse-opened menu-bar dropdown and returns focus to its
+    //  trigger. Context menus keep their existing mouse/Esc behavior untouched.
+    B8 close_mouse_dropdown_on_tab = dropdown_was_open && menu_bar_owned &&
+                                     !ui->menu_kb_mode;
+    if(close_mouse_dropdown_on_tab)
+    {
+        for(U32 i = 0; i < ui->event_count; i += 1)
+        {
+            if(ui->event_eaten[i]) continue;
+            UI_Event *ev = &ui->events[i];
+            B8 is_key = ev->kind == UI_EventKind_Key;
+            B8 is_tab = ev->key == VK_TAB;
+            B8 has_ctrl_or_alt = (ev->mods & (UI_Mod_Ctrl | UI_Mod_Alt)) != 0;
+            B8 close_tab = is_key && is_tab && !has_ctrl_or_alt && !ev->repeated;
+            if(!close_tab) continue;
+
+            UI_MenuBarEntry *current = UI_MenuBarEntryFindMenu(ui->menu_bar_popup_key);
+            UI_Key trigger_key = current ? current->box_key : UI_KeyZero();
+            UI_PopupRequestClose();
+            ui->menu_kb_return_focus_key = trigger_key;
+            ui->menu_kb_restore_focus = true;
+            ui->accessibility_mode = true;
+            ui->request_extra_frame = true;
+            UI_EventConsume(i);
+            break;
+        }
+    }
+
+    //- 5. Trigger navigation when no dropdown is open (keyboard menu mode and
+    //  Down/Enter on a Tab-focused trigger). Any other popup (e.g. tree context
+    //  menu) keeps its existing mouse/Esc behavior untouched.
+    B8 any_popup_open_now = ui->popup_open ||
+                            !UI_KeyMatch(ui->open_popup_key, UI_KeyZero()) ||
+                            ui->popup_key_requested;
+    B8 allow_trigger_nav = !dropdown_was_open && !any_popup_open_now;
+    if(allow_trigger_nav)
+    {
+        for(U32 i = 0; i < ui->event_count; i += 1)
+        {
+            if(ui->event_eaten[i]) continue;
+            UI_Event *ev = &ui->events[i];
+            if(ev->kind != UI_EventKind_Key) continue;
+
+            B8 has_ctrl_or_alt = (ev->mods & (UI_Mod_Ctrl | UI_Mod_Alt)) != 0;
+            if(has_ctrl_or_alt) continue;
+
+            UI_MenuBarEntry *focused = UI_MenuBarEntryFindBox(UI_FocusEffectiveKey());
+            if(!focused)
+            {
+                focused = UI_MenuBarEntryFindBox(ui->menu_kb_trigger_key);
+            }
+
+            B8 consumed = false;
+            if(ui->menu_kb_mode)
+            {
+                switch(ev->key)
+                {
+                    case VK_LEFT:
+                    case VK_RIGHT:
+                    {
+                        if(focused)
+                        {
+                            S32 step = ev->key == VK_LEFT ? -1 : 1;
+                            UI_MenuBarEntry *target = UI_MenuBarEntryStep(focused->menu_key, step);
+                            if(target)
+                            {
+                                ui->menu_kb_trigger_key = target->box_key;
+                                ui->menu_kb_return_focus_key = target->box_key;
+                                ui->menu_kb_selected_key = UI_KeyZero();
+                                ui->menu_kb_activate_key = UI_KeyZero();
+                                ui->menu_kb_select_first_pending = false;
+                                ui->accessibility_mode = true;
+                                UI_FocusSet(target->box_key);
+                                ui->request_extra_frame = true;
+                                focused = target;
+                            }
+                        }
+                        consumed = true;
+                    } break;
+
+                    case VK_UP:
+                    {
+                        consumed = true;
+                    } break;
+
+                    case VK_DOWN:
+                    {
+                        if(focused && focused->enabled)
+                        {
+                            UI_MenuKbOpenEntry(focused, true);
+                        }
+                        consumed = true;
+                    } break;
+
+                    case VK_ESCAPE:
+                    case VK_TAB:
+                    {
+                        UI_MenuKbExitToTrigger();
+                        consumed = true;
+                    } break;
+
+                    default: break;
+                }
+            }
+            else if(focused && focused->enabled)
+            {
+                if(ev->key == VK_DOWN)
+                {
+                    UI_MenuKbOpenEntry(focused, true);
+                    consumed = true;
+                }
+            }
+
+            if(consumed)
+            {
+                UI_EventConsume(i);
+            }
+        }
+    }
 }
 
 // popup-layer panel without touching popup_depth (used by submenus, which are
@@ -6337,6 +7692,7 @@ UI_MenuRightLabel(String8 text)
     String8 key = String8_Format(ui->frame_arena, "%.*s##right",
                                        (int)text.len, (char *)text.data);
 
+    UI_SetNextTextSize(UI_MENU_FONT_SIZE);
     UI_SetNextFlags(UI_BoxFlag_Floating);
     UI_SetNextFixedPos(V2(0.0f, 0.0f));
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
@@ -6357,12 +7713,44 @@ UI_MenuBegin(UI_Key key)
         return false;
     }
 
-
-
+    ui->menu_bar_menu_building = false;
+    ui->menu_build_parent_item_key = UI_KeyZero();
     ui->next_submenu_key = UI_KeyZero();
 
     UI_Box *panel = UI_PopupBegin(key, ui->menu_anchor);
     panel->pref_size[Axis2_X] = UI_Px(UI_MENU_WIDTH, 1.0f);
+    panel->padding = UI_PaddingAll(UI_Em(0.25f));
+    ui->menu_panel = panel;
+
+    return true;
+}
+
+// Menu variant for a trigger built in this same frame (menu bar dropdowns):
+// honors the popup requested during this build and positions the dropdown at
+// the trigger anchor. Uses a separate panel key so the popup box does not
+// collide with the trigger box that shares the menu's open_popup_key.
+function B32
+UI_MenuBeginAt(UI_Key key, Vec2F32 anchor)
+{
+    UI_State *ui = &g_ui;
+
+    UI_Key effective_key = ui->popup_key_requested ? ui->next_open_popup_key
+                                                   : ui->open_popup_key;
+    if(!UI_KeyMatch(effective_key, key))
+    {
+        return false;
+    }
+
+    ui->menu_anchor = anchor;
+    ui->next_submenu_key = UI_KeyZero();
+    ui->menu_bar_menu_building = true;
+    ui->menu_build_parent_item_key = UI_KeyZero();
+
+    UI_Key panel_key = UI_KeyFromString(key, S("###menu_bar_panel"));
+    UI_Box *panel = UI_PopupBegin(panel_key, anchor);
+    // Same panel style as context menus, a bit wider for menu-bar items with
+    // shortcuts (e.g. "Cerrar pestaña" + "Ctrl+W").
+    panel->pref_size[Axis2_X] = UI_Px(UI_MENU_WIDTH + UI_Em(2.5f), 1.0f);
     panel->padding = UI_PaddingAll(UI_Em(0.25f));
     ui->menu_panel = panel;
 
@@ -6387,6 +7775,8 @@ UI_MenuEnd(void)
     }
 
     ui->menu_panel = null;
+    ui->menu_bar_menu_building = false;
+    ui->menu_build_parent_item_key = UI_KeyZero();
 
     UI_PopupEnd();
 }
@@ -6398,11 +7788,13 @@ UI_MenuItem(String8 label, B8 enabled, String8 shortcut)
 
     Assertion(ui->menu_panel != null);
 
+    UI_Key panel_key = UI_TopParent() ? UI_TopParent()->key : UI_KeyZero();
+
+    UI_SetNextTextSize(UI_MENU_FONT_SIZE);
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
     UI_SetNextHeight(UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
     UI_SetNextPad(UI_Em(0.4f));
     UI_SetNextCornerRadius(4.0f);
-    UI_SetNextBg(Theme_MenuItemBg);
 
     UI_BoxFlags flags = UI_BoxFlag_InternalDrawBackground | UI_BoxFlag_InternalDrawText | UI_BoxFlag_InternalDrawHotEffects;
     if(enabled)
@@ -6426,11 +7818,38 @@ UI_MenuItem(String8 label, B8 enabled, String8 shortcut)
 
     UI_Signal sig = UI_SignalFromBox(item);
 
+    UI_MenuRegisterEntry(item->key, panel_key, enabled, false);
+    UI_MenuKbApplyPendingSelection(item->key, panel_key, enabled);
+    B8 kb_selected = ui->menu_kb_mode && ui->menu_bar_menu_building &&
+                     UI_KeyMatch(item->key, ui->menu_kb_selected_key) && enabled;
+    if(kb_selected)
+    {
+        item->background = UI_BackgroundColor(Theme_Alpha(Theme_Accent, 0.24f));
+    }
+    else
+    {
+        B8 item_hovered = enabled && item->hovered && !ui->menu_kb_mode;
+        if(item_hovered)
+        {
+            item->background = UI_BackgroundColor(Theme_Alpha(Theme_Accent, 0.14f));
+        }
+    }
+
     // hovering a plain item closes any open submenu; items inside the submenu
-    // itself (submenu_open) must not clear the key that keeps it open
-    if(item->hovered && !ui->submenu_open)
+    // itself (submenu_open) must not clear the key that keeps it open. In
+    // keyboard menu mode the mouse doesn't override the keyboard selection.
+    if(item->hovered && !ui->submenu_open && !ui->menu_kb_mode)
     {
         ui->next_submenu_key = UI_KeyZero();
+    }
+
+    B8 kb_activate = ui->menu_kb_mode && ui->menu_bar_menu_building && enabled &&
+                     UI_KeyMatch(item->key, ui->menu_kb_activate_key);
+    if(kb_activate)
+    {
+        ui->menu_kb_restore_focus = true;
+        ui->menu_kb_activate_key = UI_KeyZero();
+        return true;
     }
 
     return enabled && UI_SigClicked(sig);
@@ -6455,14 +7874,16 @@ UI_MenuSubmenuBegin(String8 label)
 
     Assertion(ui->menu_panel != null);
 
+    UI_Key panel_key = UI_TopParent() ? UI_TopParent()->key : UI_KeyZero();
+
     String8 item_key = String8_Format(ui->frame_arena, "%.*s##submenu",
                                             (int)label.len, (char *)label.data);
 
+    UI_SetNextTextSize(UI_MENU_FONT_SIZE);
     UI_SetNextWidth(UI_Pct(1.0f, 1.0f));
     UI_SetNextHeight(UI_Px(UI_MENU_ITEM_HEIGHT, 1.0f));
     UI_SetNextPad(UI_Em(0.4f));
     UI_SetNextCornerRadius(4.0f);
-    UI_SetNextBg(Theme_MenuItemBg);
 
     UI_Box *item = UI_BoxMake(UI_BoxFlag_Clickable |
                               UI_BoxFlag_InternalDrawBackground |
@@ -6476,7 +7897,31 @@ UI_MenuSubmenuBegin(String8 label)
 
     UI_SignalFromBox(item);
 
-    if(item->hovered)
+    UI_MenuRegisterEntry(item->key, panel_key, true, true);
+    UI_MenuKbApplyPendingSelection(item->key, panel_key, true);
+    B8 kb_selected = ui->menu_kb_mode && ui->menu_bar_menu_building &&
+                     UI_KeyMatch(item->key, ui->menu_kb_selected_key);
+    if(kb_selected)
+    {
+        item->background = UI_BackgroundColor(Theme_Alpha(Theme_Accent, 0.24f));
+    }
+    else
+    {
+        B8 item_hovered = item->hovered && !ui->menu_kb_mode;
+        if(item_hovered)
+        {
+            item->background = UI_BackgroundColor(Theme_Alpha(Theme_Accent, 0.14f));
+        }
+    }
+
+    B8 kb_submenu_requested = ui->menu_kb_mode && UI_KeyMatch(ui->open_submenu_key, item->key);
+    if(kb_submenu_requested)
+    {
+        ui->next_submenu_key = item->key;
+    }
+
+    B8 hovered_submenu = item->hovered && !ui->menu_kb_mode;
+    if(hovered_submenu)
     {
         ui->next_submenu_key = item->key;
     }
@@ -6501,7 +7946,8 @@ UI_MenuSubmenuBegin(String8 label)
     UI_PopParent(); // leave the parent menu panel
 
     UI_Key sub_key = UI_KeyFromString(item->key, S("###subpanel"));
-    UI_MenuPanelMake(sub_key, V2(item->rect.p1.x - UI_Em(0.3f), item->rect.p0.y - UI_Em(0.2f)), UI_Em(7.5f));
+    ui->menu_build_parent_item_key = item->key;
+    UI_MenuPanelMake(sub_key, V2(item->rect.p1.x - UI_Em(0.3f), item->rect.p0.y - UI_Em(0.2f)), UI_Em(9.5f));
     ui->submenu_open = true;
 
     return true;
@@ -6522,6 +7968,7 @@ UI_MenuSubmenuEnd(void)
     UI_PopParent(); // popup root
     UI_PushParent(ui->menu_panel);
     ui->submenu_open = false;
+    ui->menu_build_parent_item_key = UI_KeyZero();
 }
 
 //

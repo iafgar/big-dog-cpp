@@ -28,8 +28,14 @@ El código de ejemplo vivo está en `demos/demo_ui.h` y el punto de integración
   la occlusión usan los rects calculados en el frame anterior; el layout nuevo se calcula
   al final del frame y `UI_Draw` pinta con esos rects frescos.
 - **Separación build / end / draw.** El builder solo declara; el layout, la animación, el
-  hot/active y la limpieza se resuelven en `UI_End`; la geometría se emite en `UI_Draw`
-  hacia un `R_DrawList`.
+  hot/active, la confirmación de foco/popup/scroll y la limpieza se resuelven en `UI_End`;
+  la geometría se emite en `UI_Draw` hacia un `R_DrawList`.
+- **Contrato de mutación.** Entre `UI_Begin` y `UI_Draw` inclusive, el estado autoritativo
+  de la app/modelo es solo lectura. Las mutaciones de la app ocurren en una única ventana
+  al inicio del frame (antes del build, p. ej. al aplicar acciones encoladas); durante el
+  build solo muta estado local de UI (buffers de edición, flags de gesto, hover/active de
+  cajas, cachés derivadas). El core registra pedidos de foco/popup/scroll y los confirma
+  juntos en `UI_End`; `UI_Draw` solo lee.
 
 ## 2. Ciclo de un frame
 
@@ -47,6 +53,37 @@ App_DrawFrame(&ui_list, &frame); // hook opcional de dibujo propio
 D3D11_DrawAndPresent(&ui_list, sync_present);
 ```
 
+En la app (`contador-desktop`) las acciones emitidas por widgets durante `App_Update` se
+encolan (`ContadorActionQueue`) y se aplican al inicio del `Contador_Build` siguiente,
+antes de construir UI. Así el frame actual (build → layout → draw) siempre ve un estado
+coherente, y el frame siguiente dibuja el resultado cuando `Host_RequestFrame()` despierta
+el loop.
+
+### Nota sobre state tearing
+
+**Definición informal:** es lo que pasa cuando un frame se dibuja con una mezcla de estado
+viejo y nuevo porque el estado de la app se muta mientras se construye o dibuja la UI. Si
+un mismo dato aparece en dos widgets, uno puede mostrar el valor anterior y el otro el
+nuevo dentro del mismo frame (por ejemplo, el topbar todavía dice "Guardado" mientras el
+inspector ya muestra el texto recién editado). La regla es simple: entre el build y el
+draw el estado autoritativo es de solo lectura; las mutaciones van en una ventana aparte.
+
+Hay dos approaches clásicos para mitigarlo:
+
+1. **Doble corrida (double run):** construir la UI juntando las acciones/intenciones sin
+   dibujar, aplicar las mutaciones y volver a construir (o al menos rehacer layout y
+   draw) en el mismo frame con el estado ya actualizado. No hay latencia de un frame, pero
+   se paga build/layout duplicado en los frames con acciones y el builder debe ser
+   idempotente y sin efectos laterales. Es la idea de "run the app logic twice" de Raph
+   Levien; conviene cuando la latencia de un frame importa mucho.
+2. **Un frame de retraso (1 frame delay):** el frame N construye y dibuja con el estado
+   confirmado al inicio; los widgets solo encolan acciones. Al inicio del frame N+1,
+   antes de construir UI, se aplican todas juntas y se pide otro frame con
+   `Host_RequestFrame()`. Cada frame es coherente por separado; el costo es ~1 frame de
+   latencia (~16 ms a 60 Hz). Es el approach que usamos hoy (`ContadorActionQueue` +
+   `Contador_ApplyPendingActions`), complementado con los pedidos de foco/popup/scroll
+   del core que se confirman en `UI_End` para no mutar estado compartido a mitad del build.
+
 ### `UI_Begin`
 
 - Inicializa el estado si hace falta (`UI_Init` una sola vez).
@@ -54,8 +91,8 @@ D3D11_DrawAndPresent(&ui_list, sync_present);
 - Guarda `font_atlas`, `viewport`, `input`, `dt`; acumula `time`.
 - Resuelve la occlusión del puntero con la geometría del frame anterior
   (`UI_PointerOwnerResolve`, ver §8).
-- Prepara eventos de teclado/texto del frame y limpia el estado por-frame de popups,
-  tooltips y hot candidato.
+- Prepara eventos de teclado/texto del frame, guarda la instantánea de popup/foco
+  confirmada y limpia el estado por-frame de popups, tooltips, hot candidato y pedidos.
 - Crea las tres **capas** (raíces del árbol, todas del tamaño del viewport) y deja activa
   la capa principal:
   - `root`: UI normal.
@@ -70,20 +107,28 @@ D3D11_DrawAndPresent(&ui_list, sync_present);
 - Los estilos se heredan por el **style stack** (`UI_Bg`, `UI_Pad`, `UI_TextSize`, …).
 - Las propiedades del *siguiente* box se fijan con `UI_SetNext*(...)`; se consumen al
   crear el box y se limpian (`UI_NextClear`) en `UI_BoxMakeFromKey`.
+- El builder lee el estado de interacción confirmado (`focus_key`, `open_popup_key`,
+  `hot_key`, `active_key`, offsets de scroll) y registra pedidos para el final del frame:
+  `UI_FocusSet/Clear`, `UI_PopupRequestOpen/Close`, pedidos de scrollbar. Los widgets de
+  conveniencia que reciben punteros (`UI_Checkbox`, `UI_Slider`, etc.) mutan solo estado
+  local pasado por el caller; el estado autoritativo de la app no se toca acá.
 
 ### `UI_End`
 
-1. `UI_ScrollUpdate()`: rueda del ratón al scrollable superior y suavizado de `view_off`.
+1. `UI_ScrollUpdate()`: aplica los pedidos de scrollbar/página encolados en el build, la
+   rueda del ratón y el suavizado de `view_off`, antes del layout.
 2. `UI_HoverTextFlush()`: construye el tooltip automático si corresponde.
 3. `UI_LayoutRoot()` para las tres capas (ver §6).
-4. Actualiza `hot_key` con el candidato del frame y resuelve `active_key` según
+4. `UI_TextBoxScrollUpdate()`: calcula `text_scroll_x/y` de los `TextInput` ya con el
+   layout nuevo (para que `UI_Draw` no mute estado).
+5. Actualiza `hot_key` con el candidato del frame y resuelve `active_key` según
    `left_pressed` / `left_released`.
-5. Ciclo de vida de popups: Escape cierra, click fuera cierra y traga el resto del click,
+6. Confirma los pedidos de foco (`focus_key`) y de popup (`open_popup_key` y submenús).
+7. Ciclo de vida de popups: Escape cierra, click fuera cierra y traga el resto del click,
    un popup que no se construyó este frame desaparece.
-6. `UI_FocusUpdate()`: navegación de foco por Tab/flechas en orden de build.
-7. `UI_Animate()`: interpola `hot_t` / `active_t` exponencialmente y actualiza
-   `hover_time`.
-8. `UI_Prune()`: libera las cajas que no se construyeron este frame.
+8. `UI_FocusUpdate()`: navegación de foco por Tab/flechas en orden de build.
+9. `UI_Animate()`: interpola `hot_t` / `active_t` exponencialmente.
+10. `UI_Prune()`: libera las cajas que no se construyeron este frame.
 
 ### `UI_Draw`
 
@@ -91,6 +136,9 @@ Recorre `root`, `popup_root` y `tooltip_root` en orden y, para cada box en orden
 (padre antes que hijos; hijos en orden de lista), emite fondo, imagen, `custom_draw`,
 scrollbar/slider/check, borde, grip, focus ring, texto y luego recursa en los hijos.
 El orden de build **es** el orden de pintado: lo construido después tapa lo anterior.
+`UI_Draw` no muta el árbol ni el estado de interacción (los offsets de texto y scroll ya
+quedaron resueltos en `UI_End`); los `custom_draw` deben leer estado inmutable durante el
+frame.
 
 ## 3. Estado y cache
 
@@ -333,7 +381,13 @@ Las capas se pintan completas en orden: `root`, `popup_root`, `tooltip_root`.
   mods, o `Text` con codepoint), up to `UI_MAX_EVENTS` (256). Se marcan como consumidos
   en `event_eaten[]`; `key_events_eaten` y `accept_eaten` avisan que un widget ya los usó.
 - `time`, `dt`, `focus_lost` (si se pierde foco, se limpian `focus_key`,
-  `accessibility_mode` y `active_key`).
+  `accessibility_mode`, `active_key`, el modo menú por teclado, la selección pendiente y el
+  candidato de tap de Alt).
+- `alt_down`, `alt_pressed` y `alt_released` reflejan el estado de Alt (incluido el tap
+  limpio que alterna el modo menú por teclado; Ctrl+Alt/AltGr no cuenta como tap).
+- `UI_WantsKeyboard()` refleja solo el foco confirmado al inicio del frame (un `TextInput`
+  enfocado), así que es determinista sin depender del orden de build. Los widgets que
+  necesitan evitar doble consumo de un evento miran `event_eaten[]`.
 
 ### Occlusión: `UI_PointerOwnerResolve` (en `UI_Begin`)
 
@@ -356,13 +410,23 @@ transparente. `UI_WantsKeyboard()` indica si la UI ya consumió teclado o hay un
   el orden de pintado (el de más arriba gana).
 - **Active**: si hay `left_pressed` y `hot_key` no es cero, `active_key = hot_key` y se
   guarda `drag_start`; se limpia en `left_released`.
-- **Focus**: `focus_key` es el foco de teclado/edición. Un click de mouse limpia el foco
-  previo y solo lo asigna a widgets con `FocusOnClick` (text inputs, slider, color picker,
-  canvas, tabla); botones, checkboxes y similares no retienen foco tras click. Tab/flechas
-  recorren los boxes `Focusable` en orden de build (salvo que un widget haya comido teclas)
-  y activan `accessibility_mode` para dibujar el anillo por teclado; Enter/space sobre un
-  focusable no-TextInput emite `Pressed | Clicked` solo en ese modo. Los botones `-`/`+`
-  del canvas devuelven el foco al viewport al activarse (por mouse o teclado).
+- **Focus**: `focus_key` es el foco confirmado de teclado/edición. `UI_FocusSet/Clear`
+  hechos durante el build registran un pedido (`next_focus_key`) que se confirma en
+  `UI_End`; los widgets del resto del frame siguen viendo el foco confirmado.
+  `UI_FocusEffectiveKey/Match` permiten consultar el foco efectivo incluyendo el pedido
+  para decisiones locales del mismo frame (p. ej. el rename inline de la app). Un click de
+  mouse limpia el foco previo antes del build y solo lo asigna a widgets con
+  `FocusOnClick` (text inputs, slider, color picker, canvas, tabla); botones, checkboxes y
+  similares no retienen foco tras click. Tab/flechas recorren los boxes `Focusable` en
+  orden de build (salvo que un widget haya comido teclas) y activan `accessibility_mode`
+  para dibujar el anillo por teclado; Enter/space sobre un focusable no-TextInput emite
+  `Pressed | Clicked` solo en ese modo. Los botones `-`/`+` del canvas devuelven el foco al
+  viewport al activarse (por mouse o teclado).
+- Con un popup/menú abierto (`open_popup_key != 0`) o en modo menú por teclado
+  (`menu_kb_mode`), `UI_FocusUpdate` no navega foco a controles de fondo y el anillo de
+  foco se suprime fuera de la capa de popups (salvo en los triggers del menu bar). Al
+  cerrar un menú por teclado se restaura el foco al trigger y se mantiene
+  `accessibility_mode`; al cerrar por click de mouse no se fuerza foco ni anillo.
 
 ### Señales (`UI_Signal`)
 
@@ -380,6 +444,13 @@ Mientras hay un popup abierto (`open_popup_key != 0`), todo box fuera de él (sa
 trigger) queda bloqueado; tras un click fuera, `suppress_input` traga el resto del click
 hasta soltar el botón. Un click con press+release en el mismo frame también dispara
 `Clicked` si el box es `Clickable`.
+
+`UI_DropdownToggle` y `UI_Select` no escriben `open_popup_key` en medio del build:
+registran un pedido con `UI_PopupRequestOpen/Close` y usan el estado efectivo para
+construir o no el popup ese frame; el cambio se confirma en `UI_End`. `UI_MenuOpen/Close`
+siguen siendo inmediatos para llamadas externas/pre-build (por ejemplo, acciones de la
+app); desde el builder se usa `UI_PopupRequestClose`. El texto de `UI_TextInput` se copia
+al `frame_arena` en cada build, por lo que `UI_Draw` no depende del buffer de edición vivo.
 
 ## 8. Scroll y scrollbars
 
@@ -399,6 +470,12 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
   un box flotante `ScrollbarX/Y`, dibuja el thumb con `UI_ScrollbarThumbDraw` y maneja
   drag/click en track en `UI_ScrollbarHandleInput`. Los estilos globales son
   `g_ui_scrollbar_*` (thickness/min-thumb/margin en em, colores track/thumb/hot/active).
+- `UI_ScrollbarHandleInput` no escribe offsets durante el build: encola pedidos
+  (`UI_ScrollRequestPush`: página solo ajusta el target; drag aplica target y `view_off`
+  juntos) que `UI_ScrollUpdate` aplica al inicio de `UI_End`, en la misma fase que la
+  rueda y antes del layout. `bar->scroll_drag` es estado local del widget.
+- Los `TextInput` calculan su `text_scroll_x/y` en `UI_End` (`UI_TextBoxScrollUpdate`)
+  después del layout; `UI_Draw` solo lee esos valores.
 - Para que la barra no tape el contenido, el scroll box lleva
   `UI_BoxFlag_ScrollbarGutter`: al construirse (antes de sus hijos) reserva
   `thickness + margin + gutter_gap` en `padding.r` (eje Y) o `padding.b` (eje X) si el
@@ -487,6 +564,49 @@ hasta soltar el botón. Un click con press+release en el mismo frame también di
 - `UI_MenuItem(label, enabled, shortcut)` devuelve `true` si se clickeó (y cierra el
   menú); `UI_MenuSeparator()`; `UI_MenuSubmenuBegin(label)` / `UI_MenuSubmenuEnd()`
   (un nivel de submenú); `UI_MenuRightLabel(text)` pinta atajos/flechas a la derecha.
+
+### Menu bar
+
+- `UI_MenuBarItem(key, label, enabled, mnemonic, &anchor)` construye un trigger plano de
+  barra de menús. `mnemonic` es una letra ASCII (p. ej. `'A'`, `'V'`, `'Y'`): se guarda el
+  índice de la primera aparición en `label` y el trigger es `Focusable` (entra en el orden
+  de Tab) cuando está habilitado. Click abre/cierra su dropdown; con un dropdown de menu
+  bar abierto, hover/click sobre otro trigger cambia el menú abierto (estilo Windows).
+  `anchor` recibe la posición debajo del trigger.
+- La letra mnemónica se subraya (línea de 1 px bajo el glifo) solo mientras Alt está
+  presionado, en modo menú por teclado (`menu_kb_mode`) o en `accessibility_mode`; con
+  mouse normal no se dibuja. El trigger enfocado/abierto se resalta con un tinte de
+  `Theme_Accent` (alfa 0.14); los ítems de menú usan fondo transparente por defecto y
+  tinte de `Theme_Accent` al estar hover/seleccionados (alfa 0.14/0.24).
+- `UI_MenuBarEnd()` se llama después de construir todos los triggers y antes de los
+  dropdowns. Procesa los eventos del frame y el estado de teclado: Alt+mnemónico, tap
+  limpio de Alt, `F10`, navegación de triggers con Izquierda/Derecha (wrap), Apertura con
+  Abajo/Enter/Espacio, `Esc` para salir del modo y `Tab`/`Tab`+Shift para cerrar y devolver
+  el foco al trigger. También resuelve la navegación del dropdown abierto (Arriba/Abajo,
+  Home/End, Enter/Espacio, Izquierda/Derecha para submenús/menú anterior, `Esc` por
+  niveles, Tab) usando el registro del frame anterior (`menu_entries_prev`), saltando
+  separadores y ítems deshabilitados. Enter/Espacio activa el ítem seleccionado por el
+  mismo camino que el click (`true` al caller, que encola la acción y pide cerrar); si el
+  ítem tiene submenú, Enter/Espacio lo abre igual que Derecha y selecciona su primer ítem
+  habilitado.
+- `UI_MenuBeginAt(key, anchor)` es como `UI_MenuBegin(key)` pero contempla el
+  popup pedido en el mismo frame (para abrir en el frame del click/hover/Alt+letra),
+  posiciona el panel en `anchor` y usa una key de panel separada de la key del
+  trigger. Se usa con `UI_MenuItem`/`UI_MenuSeparator`/submenús como cualquier
+  menú contextual. `UI_MenuItem` y `UI_MenuSubmenuBegin` registran sus entradas solo
+  cuando el dropdown pertenece al menu bar; el menú contextual del árbol conserva su
+  comportamiento de mouse/Esc.
+- Teclas del menu bar: `Alt+A`/`Alt+V`/`Alt+Y` abre/cierra o cambia de menú (sin Ctrl:
+  Ctrl+Alt/AltGr no dispara nada); `tap Alt` o `F10` (sin Ctrl; `Ctrl+F10` es la captura
+  de telemetría) entra/sale del modo menú; con un menú abierto el hover del mouse no pisa
+  la selección de teclado y mover el mouse o hacer click sale del modo teclado. Los
+  cambios de estado hechos en `UI_MenuBarEnd`/`UI_End` piden un frame extra (`request_extra_frame`)
+  para que el loop event-driven repinte el subrayado, el foco y el cierre sin depender de
+  otro input.
+- Los triggers se construyen en la barra; los dropdowns se construyen **después**
+  del árbol principal (igual que `UiTree_BuildContextMenu`), porque el
+  `UI_PointerOwnerResolve` del frame siguiente usa el orden de build como orden
+  de pintado y los popups deben quedar por encima de tabs/contenido.
 
 ### Tabla / data grid
 
@@ -598,8 +718,17 @@ if(UI_SigClicked(sig)) { /* ... */ }
   hit-testing/pintado y las keys anónimas.
 - **Olvidar `UI_Clip` + `AllowOverflow`** en un scrollable: el contenido se dibuja fuera
   y la rueda no scrollea.
-- **Modificar el árbol durante `UI_Draw`**: `UI_Draw` solo lee; cualquier cambio va en el
-  builder.
+- **Modificar el árbol o estado de cajas durante `UI_Draw`**: `UI_Draw` solo lee; cualquier
+  cambio va en el builder (o en `UI_End` si es derivado del layout, como los offsets de
+  texto/scroll). Los `custom_draw` deben leer estado que no cambie hasta después del draw.
+- **Mutar estado autoritativo de la app durante el build**: el contrato es que el estado
+  de la app/modelo queda inmutable entre `UI_Begin` y `UI_Draw`; las acciones de la app se
+  encolan y se aplican al inicio del frame siguiente (antes del build). Solo es válido
+  mutar estado local de UI (buffers de edición, flags de gesto, modal en edición, cachés
+  derivadas como texturas).
+- **Escribir `focus_key` u `open_popup_key` directo desde el builder o desde un módulo**:
+  usar `UI_FocusSet/Clear` y `UI_PopupRequestOpen/Close` (se confirman en `UI_End`); si
+  hace falta consultar el pedido en el mismo frame, usar `UI_FocusEffectiveKey/Match`.
 - **Popup que se deja de construir**: se cierra automáticamente en `UI_End`. Si debe
   seguir abierto, construirlo cada frame.
 - **Tamaño esperado vs. real con `UI_Pct` dentro de padre auto** (ver §5, pasada
@@ -699,7 +828,7 @@ Headers incluidos desde `fw.h` después de `ui.h` (todos agnósticos de la app):
 
 Headers de widgets:
 
-- `ui_theme.h`: paleta oscura (`Theme_*`), radios (`Theme_Radius_Sm/Md/Lg`),
+- `ui_theme.h`: paleta clara/oscura (`Theme_*`), radios (`Theme_Radius_Sm/Md/Lg`),
   `Theme_Alpha`, botones y botones chicos (`Theme_Button*`, `Ui_SmallButton*`, variantes
   `*Toggle`), `Ui_HeaderText`/`Ui_SectionLabel`, `Ui_HintText`, `Ui_WrappedText`,
   `Ui_AlertBox`, `UI_ImagePanel`, `Ui_ImageThumb` (miniatura enmarcada con fallback),

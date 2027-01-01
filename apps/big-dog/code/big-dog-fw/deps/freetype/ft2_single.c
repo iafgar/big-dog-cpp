@@ -1,3 +1,12 @@
+// Standalone FreeType translation unit. build.bat compiles this file as C
+// alongside the app TU (/MP) and links the result; it is not part of the unity
+// build. FT_MAKE_OPTION_SINGLE_OBJECT merges the enabled modules into one
+// object.
+
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+
 #define FT2_BUILD_LIBRARY
 #define FT_MAKE_OPTION_SINGLE_OBJECT
 #include "src/base/ftsystem.c"
@@ -20,3 +29,7 @@
 #include "src/psnames/psnames.c"
 #include "src/pshinter/pshinter.c"
 #include "src/smooth/smooth.c"
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif

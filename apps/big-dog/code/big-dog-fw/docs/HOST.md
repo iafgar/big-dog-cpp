@@ -6,8 +6,9 @@ módulos. La aplicación solo implementa hooks `App_*` en su archivo de entry e 
 
 ## 1. Archivos
 
-- `fw.h`: umbrella del framework. Incluye las implementaciones de deps (`ft_impl.h`,
-  `stb_image.h`, `stb_image_write.h`) y todos los módulos en orden de dependencia.
+- `fw.h`: umbrella del framework. Incluye las implementaciones de deps
+  (`stb_image.h`, `stb_image_write.h`) y todos los módulos en orden de dependencia.
+  FreeType se compila aparte como TU C propio (ver `BUILD.md`) y se linkea.
   No define el entry point; sirve para tests y herramientas que no necesitan ventana.
 - `host.h`: contrato host/app (structs, hooks y control del loop). No depende de Win32
   ni de D3D.

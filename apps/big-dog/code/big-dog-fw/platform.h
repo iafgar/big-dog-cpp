@@ -7,9 +7,19 @@
 #include <windows.h>
 #include <commdlg.h>
 #include "base.h"
+#include "telemetry.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+#if TELE_ENABLE && TELE_TRACE_PLATFORM
+#define PLATFORM_TELE_PUSH(name) Tele_PushScope(name)
+#define PLATFORM_TELE_POP() Tele_PopScope()
+#else
+#define PLATFORM_TELE_PUSH(name) ((void)0)
+#define PLATFORM_TELE_POP() ((void)0)
+#endif
 
 typedef struct PlatformState
 {
@@ -236,94 +246,113 @@ Time_GetElapsedMilliseconds(void)
 function B8
 Platform_FileLoad(Arena *arena, String8 filepath, File *file, ErrorStatus *err)
 {
-    if(!arena || !file)
-    {
-        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileLoad: invalid argument");
-        return false;
-    }
-
-    *file = {};
-
-    String16 wide_path = {};
-    if(!String16_FromUTF8(arena, filepath, &wide_path))
-    {
-        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8, "File path is not valid UTF-8");
-        return false;
-    }
-
-    U16 *wide_z = PushArray(arena, U16, wide_path.len + 1);
-    if(wide_path.len)
-    {
-        Platform_MemCopy(wide_z, wide_path.data, wide_path.len * sizeof(U16));
-    }
-    wide_z[wide_path.len] = 0;
-
-    HANDLE file_handle = CreateFileW(
-        (LPCWSTR)wide_z,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
-
-    if(file_handle == INVALID_HANDLE_VALUE)
-    {
-        U32 win_err = GetLastError();
-        ErrorCode code = (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
-                             ? ErrorCode_Platform_FileNotFound
-                             : ErrorCode_Platform_FileOpen;
-        ErrorStatus_SetWin32(err, code, win_err, "Could not open file '%.*s'",
-                            (int)filepath.len, (char *)filepath.data);
-        return false;
-    }
+    PLATFORM_TELE_PUSH("Platform_FileLoad");
 
     B8 ok = false;
-    LARGE_INTEGER file_size = {};
-    if(!GetFileSizeEx(file_handle, &file_size))
+    B8 args_valid = (arena != null) && (file != null);
+    if(!args_valid)
     {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
-                            "Could not get size of '%.*s'",
-                            (int)filepath.len, (char *)filepath.data);
-        goto cleanup;
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileLoad: invalid argument");
     }
-
-    file->size = (USize)file_size.QuadPart;
-    file->content = (U8 *)Arena_PushZero(arena, file->size + 1, 0);
-
-    // ReadFile takes a DWORD and may return short reads: loop in chunks.
-    U64 at = 0;
-    while(at < file->size)
+    else
     {
-        U64 remaining = file->size - at;
-        DWORD chunk = (DWORD)(remaining < 0x40000000 ? remaining : 0x40000000);
-        DWORD bytes_read = 0;
+        *file = {};
 
-        if(!ReadFile(file_handle, file->content + at, chunk, &bytes_read, NULL) || bytes_read == 0)
+        String16 wide_path = {};
+        B8 path_valid = String16_FromUTF8(arena, filepath, &wide_path);
+        if(!path_valid)
         {
-            U32 win_err = GetLastError();
-            if(win_err == 0) win_err = ERROR_HANDLE_EOF;
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
-                                "Read failed for '%.*s' at byte %llu",
-                                (int)filepath.len, (char *)filepath.data,
-                                (unsigned long long)at);
-            // undo exactly what was pushed, not just what was read.
-            Arena_Pop(arena, file->size + 1, 0);
-            *file = {};
-            goto cleanup;
+            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8, "File path is not valid UTF-8");
         }
+        else
+        {
+            U16 *wide_z = PushArray(arena, U16, wide_path.len + 1);
+            if(wide_path.len)
+            {
+                Platform_MemCopy(wide_z, wide_path.data, wide_path.len * sizeof(U16));
+            }
+            wide_z[wide_path.len] = 0;
 
-        at += bytes_read;
+            HANDLE file_handle = CreateFileW(
+                (LPCWSTR)wide_z,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                NULL,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+            );
+
+            B8 open_ok = (file_handle != INVALID_HANDLE_VALUE);
+            if(!open_ok)
+            {
+                U32 win_err = GetLastError();
+                ErrorCode code = (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
+                                     ? ErrorCode_Platform_FileNotFound
+                                     : ErrorCode_Platform_FileOpen;
+                ErrorStatus_SetWin32(err, code, win_err, "Could not open file '%.*s'",
+                                    (int)filepath.len, (char *)filepath.data);
+            }
+            else
+            {
+                LARGE_INTEGER file_size = {};
+                B8 size_ok = (GetFileSizeEx(file_handle, &file_size) != 0);
+                if(!size_ok)
+                {
+                    U32 win_err = GetLastError();
+                    ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
+                                        "Could not get size of '%.*s'",
+                                        (int)filepath.len, (char *)filepath.data);
+                }
+                else
+                {
+                    file->size = (USize)file_size.QuadPart;
+                    file->content = (U8 *)Arena_PushZero(arena, file->size + 1, 0);
+
+                    // ReadFile takes a DWORD and may return short reads: loop in chunks.
+                    U64 at = 0;
+                    B8 read_ok = true;
+                    while(read_ok && at < file->size)
+                    {
+                        U64 remaining = file->size - at;
+                        DWORD chunk = (DWORD)(remaining < 0x40000000 ? remaining : 0x40000000);
+                        DWORD bytes_read = 0;
+
+                        B8 chunk_ok = ReadFile(file_handle, file->content + at, chunk, &bytes_read, NULL) &&
+                                      bytes_read != 0;
+                        if(!chunk_ok)
+                        {
+                            U32 win_err = GetLastError();
+                            if(win_err == 0) win_err = ERROR_HANDLE_EOF;
+                            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileRead, win_err,
+                                                "Read failed for '%.*s' at byte %llu",
+                                                (int)filepath.len, (char *)filepath.data,
+                                                (unsigned long long)at);
+                            // undo exactly what was pushed, not just what was read.
+                            Arena_Pop(arena, file->size + 1, 0);
+                            *file = {};
+                            read_ok = false;
+                        }
+                        else
+                        {
+                            at += bytes_read;
+                        }
+                    }
+
+                    if(read_ok)
+                    {
+                        // ensure null termination in case the buffer is printed as text
+                        file->content[at] = '\0';
+                        ok = true;
+                    }
+                }
+
+                CloseHandle(file_handle);
+            }
+        }
     }
 
-    // ensure null termination in case the buffer is printed as text
-    file->content[at] = '\0';
-    ok = true;
-
-cleanup:
-    CloseHandle(file_handle);
+    PLATFORM_TELE_POP();
     return ok;
 }
 
@@ -394,187 +423,255 @@ Platform_WidePathZ(Arena *arena, String8 path, U16 **out_z, ErrorStatus *err)
 function B8
 Platform_FileGetInfo(String8 path, PlatformFileInfo *info, ErrorStatus *err)
 {
-    if(!info) return false;
-    *info = {};
+    PLATFORM_TELE_PUSH("Platform_FileGetInfo");
 
-    Arena temp = Arena_Alloc(Kibibyte(32), 8);
-    U16 *wide_z = null;
     B8 ok = false;
-    WIN32_FILE_ATTRIBUTE_DATA data = {};
-    if(!Platform_WidePathZ(&temp, path, &wide_z, err)) goto cleanup;
-
-    if(!GetFileAttributesExW((LPCWSTR)wide_z, GetFileExInfoStandard, &data))
+    if(info)
     {
-        U32 win_err = GetLastError();
-        if(win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
+        *info = {};
+
+        Arena temp = Arena_Alloc(Kibibyte(32), 8);
+        U16 *wide_z = null;
+        WIN32_FILE_ATTRIBUTE_DATA data = {};
+        B8 path_ok = Platform_WidePathZ(&temp, path, &wide_z, err);
+        if(path_ok)
         {
-            info->exists = false;
-            ok = true;
+            B8 attrs_ok = (GetFileAttributesExW((LPCWSTR)wide_z, GetFileExInfoStandard, &data) != 0);
+            if(!attrs_ok)
+            {
+                U32 win_err = GetLastError();
+                B8 not_found = (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND);
+                if(not_found)
+                {
+                    info->exists = false;
+                    ok = true;
+                }
+                else
+                {
+                    ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, win_err,
+                                         "Could not inspect '%.*s'", (int)path.len, (char *)path.data);
+                }
+            }
+            else
+            {
+                info->exists = true;
+                info->size = ((U64)data.nFileSizeHigh << 32) | (U64)data.nFileSizeLow;
+                info->mtime = ((U64)data.ftLastWriteTime.dwHighDateTime << 32) | (U64)data.ftLastWriteTime.dwLowDateTime;
+                ok = true;
+            }
         }
-        else
-        {
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, win_err,
-                                 "Could not inspect '%.*s'", (int)path.len, (char *)path.data);
-        }
-        goto cleanup;
+        Arena_Release(&temp);
     }
 
-    info->exists = true;
-    info->size = ((U64)data.nFileSizeHigh << 32) | (U64)data.nFileSizeLow;
-    info->mtime = ((U64)data.ftLastWriteTime.dwHighDateTime << 32) | (U64)data.ftLastWriteTime.dwLowDateTime;
-    ok = true;
-
-cleanup:
-    Arena_Release(&temp);
+    PLATFORM_TELE_POP();
     return ok;
 }
 
 function B8
 Platform_FileDelete(String8 path, ErrorStatus *err)
 {
+    PLATFORM_TELE_PUSH("Platform_FileDelete");
+
+    B8 ok = false;
     Arena temp = Arena_Alloc(Kibibyte(32), 8);
     U16 *wide_z = null;
-    B8 ok = false;
-    if(!Platform_WidePathZ(&temp, path, &wide_z, err)) goto cleanup;
-
-    if(!DeleteFileW((LPCWSTR)wide_z))
+    B8 path_ok = Platform_WidePathZ(&temp, path, &wide_z, err);
+    if(path_ok)
     {
-        U32 win_err = GetLastError();
-        if(win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND)
+        B8 deleted = (DeleteFileW((LPCWSTR)wide_z) != 0);
+        if(deleted)
         {
             ok = true;
-            goto cleanup;
         }
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
-                             "Could not delete '%.*s'", (int)path.len, (char *)path.data);
-        goto cleanup;
+        else
+        {
+            U32 win_err = GetLastError();
+            B8 not_found = (win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND);
+            if(not_found)
+            {
+                ok = true;
+            }
+            else
+            {
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
+                                     "Could not delete '%.*s'", (int)path.len, (char *)path.data);
+            }
+        }
     }
-    ok = true;
-
-cleanup:
     Arena_Release(&temp);
+
+    PLATFORM_TELE_POP();
     return ok;
 }
 
 function B8
 Platform_FileOpenAppend(String8 path, PlatformFileHandle *out, ErrorStatus *err)
 {
+    PLATFORM_TELE_PUSH("Platform_FileOpenAppend");
+
+    B8 ok = false;
     if(!out)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileOpenAppend: invalid output");
-        return false;
     }
-    *out = {};
-
-    Arena temp = Arena_Alloc(Kibibyte(32), 8);
-    U16 *wide_z = null;
-    B8 ok = false;
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    LARGE_INTEGER zero = {};
-    if(!Platform_WidePathZ(&temp, path, &wide_z, err)) goto cleanup;
-
-    handle = CreateFileW((LPCWSTR)wide_z,
-                         GENERIC_READ | GENERIC_WRITE,
-                         FILE_SHARE_READ,
-                         NULL,
-                         OPEN_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL,
-                         NULL);
-    if(handle == INVALID_HANDLE_VALUE)
+    else
     {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, win_err,
-                             "Could not open '%.*s' for append", (int)path.len, (char *)path.data);
-        goto cleanup;
+        *out = {};
+
+        Arena temp = Arena_Alloc(Kibibyte(32), 8);
+        U16 *wide_z = null;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        LARGE_INTEGER zero = {};
+        B8 path_ok = Platform_WidePathZ(&temp, path, &wide_z, err);
+        if(path_ok)
+        {
+            handle = CreateFileW((LPCWSTR)wide_z,
+                                 GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ,
+                                 NULL,
+                                 OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 NULL);
+            B8 handle_ok = (handle != INVALID_HANDLE_VALUE);
+            if(!handle_ok)
+            {
+                U32 win_err = GetLastError();
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, win_err,
+                                     "Could not open '%.*s' for append", (int)path.len, (char *)path.data);
+            }
+            else
+            {
+                B8 seek_ok = (SetFilePointerEx(handle, zero, NULL, FILE_END) != 0);
+                if(!seek_ok)
+                {
+                    U32 win_err = GetLastError();
+                    CloseHandle(handle);
+                    ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
+                                         "Could not seek to end of '%.*s'", (int)path.len, (char *)path.data);
+                }
+                else
+                {
+                    out->handle = (void *)handle;
+                    ok = true;
+                }
+            }
+        }
+        Arena_Release(&temp);
     }
 
-    if(!SetFilePointerEx(handle, zero, NULL, FILE_END))
-    {
-        U32 win_err = GetLastError();
-        CloseHandle(handle);
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
-                             "Could not seek to end of '%.*s'", (int)path.len, (char *)path.data);
-        goto cleanup;
-    }
-
-    out->handle = (void *)handle;
-    ok = true;
-
-cleanup:
-    Arena_Release(&temp);
+    PLATFORM_TELE_POP();
     return ok;
 }
 
 function B8
 Platform_FileWrite(PlatformFileHandle *file, const void *bytes, USize size, ErrorStatus *err)
 {
-    if(!file || !file->handle || (size > 0 && !bytes))
+    PLATFORM_TELE_PUSH("Platform_FileWrite");
+
+    B8 ok = false;
+    B8 args_valid = (file != null) && (file->handle != null) && (size == 0 || bytes != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileWrite: invalid argument");
-        return false;
     }
-    if(size == 0) return true;
-
-    HANDLE handle = (HANDLE)file->handle;
-    const U8 *src = (const U8 *)bytes;
-    USize at = 0;
-    while(at < size)
+    else if(size == 0)
     {
-        USize remaining = size - at;
-        DWORD chunk = (DWORD)(remaining < 0x40000000 ? remaining : 0x40000000);
-        DWORD written = 0;
-        if(!WriteFile(handle, src + at, chunk, &written, NULL) || written == 0)
-        {
-            U32 win_err = GetLastError();
-            if(win_err == 0) win_err = ERROR_WRITE_FAULT;
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
-                                 "Write failed at byte %llu", (unsigned long long)at);
-            return false;
-        }
-        at += written;
+        ok = true;
     }
-    return true;
+    else
+    {
+        HANDLE handle = (HANDLE)file->handle;
+        const U8 *src = (const U8 *)bytes;
+        USize at = 0;
+        ok = true;
+        while(ok && at < size)
+        {
+            USize remaining = size - at;
+            DWORD chunk = (DWORD)(remaining < 0x40000000 ? remaining : 0x40000000);
+            DWORD written = 0;
+            B8 write_ok = WriteFile(handle, src + at, chunk, &written, NULL) && written != 0;
+            if(!write_ok)
+            {
+                U32 win_err = GetLastError();
+                if(win_err == 0) win_err = ERROR_WRITE_FAULT;
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
+                                     "Write failed at byte %llu", (unsigned long long)at);
+                ok = false;
+            }
+            else
+            {
+                at += written;
+            }
+        }
+    }
+
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 function B8
 Platform_FileFlush(PlatformFileHandle *file, ErrorStatus *err)
 {
-    if(!file || !file->handle)
+    PLATFORM_TELE_PUSH("Platform_FileFlush");
+
+    B8 ok = false;
+    B8 args_valid = (file != null) && (file->handle != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileFlush: invalid argument");
-        return false;
     }
-    if(!FlushFileBuffers((HANDLE)file->handle))
+    else
     {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err, "Flush failed");
-        return false;
+        B8 flushed = (FlushFileBuffers((HANDLE)file->handle) != 0);
+        if(!flushed)
+        {
+            U32 win_err = GetLastError();
+            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err, "Flush failed");
+        }
+        else
+        {
+            ok = true;
+        }
     }
-    return true;
+
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 function B8
 Platform_FileTruncate(PlatformFileHandle *file, U64 size, ErrorStatus *err)
 {
-    if(!file || !file->handle)
+    PLATFORM_TELE_PUSH("Platform_FileTruncate");
+
+    B8 ok = false;
+    B8 args_valid = (file != null) && (file->handle != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_FileTruncate: invalid argument");
-        return false;
     }
-    HANDLE handle = (HANDLE)file->handle;
-    LARGE_INTEGER pos = {};
-    pos.QuadPart = (LONGLONG)size;
-    if(!SetFilePointerEx(handle, pos, NULL, FILE_BEGIN) ||
-       !SetEndOfFile(handle) ||
-       !SetFilePointerEx(handle, pos, NULL, FILE_BEGIN) ||
-       !FlushFileBuffers(handle))
+    else
     {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
-                             "Could not truncate file to %llu bytes", (unsigned long long)size);
-        return false;
+        HANDLE handle = (HANDLE)file->handle;
+        LARGE_INTEGER pos = {};
+        pos.QuadPart = (LONGLONG)size;
+        B8 truncated = SetFilePointerEx(handle, pos, NULL, FILE_BEGIN) &&
+                       SetEndOfFile(handle) &&
+                       SetFilePointerEx(handle, pos, NULL, FILE_BEGIN) &&
+                       FlushFileBuffers(handle);
+        if(!truncated)
+        {
+            U32 win_err = GetLastError();
+            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, win_err,
+                                 "Could not truncate file to %llu bytes", (unsigned long long)size);
+        }
+        else
+        {
+            ok = true;
+        }
     }
-    return true;
+
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 function void
@@ -741,374 +838,452 @@ Platform_DialogDpiAwarenessEnd(PlatformDialogDpiScope *scope)
 function B8
 Platform_DialogOpenFile(Arena *arena, PlatformFileDialogKind kind, B8 multi, PlatformPathList *out, ErrorStatus *err)
 {
-    if(!arena || !out)
+    PLATFORM_TELE_PUSH("Platform_DialogOpenFile");
+
+    B8 ok = false;
+    B8 args_valid = (arena != null) && (out != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_DialogOpenFile: invalid argument");
-        return false;
     }
-    *out = {};
-
-    static const WCHAR filter_projects[] = L"Proyectos (*.cbor; *.json)\0*.cbor;*.json\0Todos (*.*)\0*.*\0";
-    static const WCHAR filter_images[] = L"Im\u00e1genes (*.png; *.jpg; *.jpeg; *.bmp; *.gif; *.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga\0Todos (*.*)\0*.*\0";
-    static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
-
-    const WCHAR *filter = filter_projects;
-    if(kind == PlatformFileDialog_Images) filter = filter_images;
-    else if(kind == PlatformFileDialog_Audio) filter = filter_audio;
-
-    WCHAR file_buf[32768] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_platform.hwnd;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
-                (multi ? OFN_ALLOWMULTISELECT : 0);
-
-    PlatformDialogDpiScope dpi_scope = Platform_DialogDpiAwarenessBegin();
-    BOOL dialog_ok = GetOpenFileNameW(&ofn);
-    Platform_DialogDpiAwarenessEnd(&dpi_scope);
-
-    if(!dialog_ok)
+    else
     {
-        DWORD dialog_err = CommDlgExtendedError();
-        if(dialog_err != 0)
+        *out = {};
+
+        static const WCHAR filter_projects[] = L"Proyectos (*.cbor; *.json)\0*.cbor;*.json\0Todos (*.*)\0*.*\0";
+        static const WCHAR filter_images[] = L"Im\u00e1genes (*.png; *.jpg; *.jpeg; *.bmp; *.gif; *.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga\0Todos (*.*)\0*.*\0";
+        static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
+
+        const WCHAR *filter = filter_projects;
+        if(kind == PlatformFileDialog_Images) filter = filter_images;
+        else if(kind == PlatformFileDialog_Audio) filter = filter_audio;
+
+        WCHAR file_buf[32768] = {};
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_platform.hwnd;
+        ofn.lpstrFilter = filter;
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                    (multi ? OFN_ALLOWMULTISELECT : 0);
+
+        PlatformDialogDpiScope dpi_scope = Platform_DialogDpiAwarenessBegin();
+        BOOL dialog_ok = GetOpenFileNameW(&ofn);
+        Platform_DialogDpiAwarenessEnd(&dpi_scope);
+
+        if(!dialog_ok)
         {
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, (U32)dialog_err,
-                                 "Open file dialog failed (0x%X)", (unsigned)dialog_err);
+            DWORD dialog_err = CommDlgExtendedError();
+            if(dialog_err != 0)
+            {
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_FileOpen, (U32)dialog_err,
+                                     "Open file dialog failed (0x%X)", (unsigned)dialog_err);
+            }
         }
-        return false;
-    }
-
-    USize first_len = 0;
-    while(first_len < ArrayCount(file_buf) && file_buf[first_len] != 0) first_len += 1;
-    if(!multi || first_len + 1 >= ArrayCount(file_buf) || file_buf[first_len + 1] == 0)
-    {
-        String8 path = Platform_DialogPathClone(arena, file_buf, first_len, err);
-        if(ErrorStatus_IsNone(err))
+        else
         {
-            out->paths = PushArray(arena, String8, 1);
-            out->paths[0] = path;
-            out->count = (path.len > 0) ? 1 : 0;
-            return out->count > 0;
+            USize first_len = 0;
+            while(first_len < ArrayCount(file_buf) && file_buf[first_len] != 0) first_len += 1;
+            B8 single_select = !multi || first_len + 1 >= ArrayCount(file_buf) || file_buf[first_len + 1] == 0;
+            if(single_select)
+            {
+                String8 path = Platform_DialogPathClone(arena, file_buf, first_len, err);
+                B8 clone_ok = ErrorStatus_IsNone(err);
+                if(clone_ok)
+                {
+                    out->paths = PushArray(arena, String8, 1);
+                    out->paths[0] = path;
+                    out->count = (path.len > 0) ? 1 : 0;
+                    ok = (out->count > 0);
+                }
+            }
+            else
+            {
+                // Multi-select: directory\0file1\0file2\0\0
+                USize dir_len = first_len;
+                USize scan = dir_len + 1;
+                U32 count = 0;
+                while(scan < ArrayCount(file_buf) && file_buf[scan] != 0)
+                {
+                    count += 1;
+                    while(scan < ArrayCount(file_buf) && file_buf[scan] != 0) scan += 1;
+                    scan += 1;
+                }
+
+                if(count > 0)
+                {
+                    out->paths = PushArrayZero(arena, String8, count);
+                    out->count = count;
+                    scan = dir_len + 1;
+                    WCHAR combined[32768];
+                    B8 all_paths_ok = true;
+                    for(U32 i = 0; i < count && all_paths_ok; i += 1)
+                    {
+                        USize name_len = 0;
+                        while(scan + name_len < ArrayCount(file_buf) && file_buf[scan + name_len] != 0) name_len += 1;
+                        USize at = 0;
+                        for(USize k = 0; k < dir_len && at + 1 < ArrayCount(combined); k += 1) combined[at++] = file_buf[k];
+                        if(at > 0 && combined[at - 1] != L'\\' && combined[at - 1] != L'/')
+                        {
+                            if(at + 1 < ArrayCount(combined)) combined[at++] = L'\\';
+                        }
+                        for(USize k = 0; k < name_len && at + 1 < ArrayCount(combined); k += 1) combined[at++] = file_buf[scan + k];
+                        combined[at] = 0;
+                        String8 path = Platform_DialogPathClone(arena, combined, at, err);
+                        B8 clone_ok = ErrorStatus_IsNone(err);
+                        if(!clone_ok)
+                        {
+                            all_paths_ok = false;
+                        }
+                        else
+                        {
+                            out->paths[i] = path;
+                            scan += name_len + 1;
+                        }
+                    }
+                    ok = all_paths_ok;
+                }
+            }
         }
-        return false;
     }
 
-    // Multi-select: directory\0file1\0file2\0\0
-    USize dir_len = first_len;
-    USize scan = dir_len + 1;
-    U32 count = 0;
-    while(scan < ArrayCount(file_buf) && file_buf[scan] != 0)
-    {
-        count += 1;
-        while(scan < ArrayCount(file_buf) && file_buf[scan] != 0) scan += 1;
-        scan += 1;
-    }
-    if(count == 0) return false;
-
-    out->paths = PushArrayZero(arena, String8, count);
-    out->count = count;
-    scan = dir_len + 1;
-    WCHAR combined[32768];
-    for(U32 i = 0; i < count; i += 1)
-    {
-        USize name_len = 0;
-        while(scan + name_len < ArrayCount(file_buf) && file_buf[scan + name_len] != 0) name_len += 1;
-        USize at = 0;
-        for(USize k = 0; k < dir_len && at + 1 < ArrayCount(combined); k += 1) combined[at++] = file_buf[k];
-        if(at > 0 && combined[at - 1] != L'\\' && combined[at - 1] != L'/')
-        {
-            if(at + 1 < ArrayCount(combined)) combined[at++] = L'\\';
-        }
-        for(USize k = 0; k < name_len && at + 1 < ArrayCount(combined); k += 1) combined[at++] = file_buf[scan + k];
-        combined[at] = 0;
-        String8 path = Platform_DialogPathClone(arena, combined, at, err);
-        if(!ErrorStatus_IsNone(err)) return false;
-        out->paths[i] = path;
-        scan += name_len + 1;
-    }
-    return true;
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 function B8
 Platform_DialogSaveFile(Arena *arena, String8 default_name, PlatformFileDialogKind kind, String8 *out_path, ErrorStatus *err)
 {
-    if(!arena || !out_path)
+    PLATFORM_TELE_PUSH("Platform_DialogSaveFile");
+
+    B8 ok = false;
+    B8 args_valid = (arena != null) && (out_path != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_DialogSaveFile: invalid argument");
-        return false;
     }
-    *out_path = {};
-
-    static const WCHAR filter_projects[] = L"Proyectos (*.cbor)\0*.cbor\0Todos (*.*)\0*.*\0";
-    static const WCHAR filter_images[] = L"Im\u00e1genes PNG (*.png)\0*.png\0Todos (*.*)\0*.*\0";
-    static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
-
-    const WCHAR *filter = filter_projects;
-    const WCHAR *def_ext = L"cbor";
-    if(kind == PlatformFileDialog_Images) { filter = filter_images; def_ext = L"png"; }
-    else if(kind == PlatformFileDialog_Audio) { filter = filter_audio; def_ext = L"mp3"; }
-
-    WCHAR file_buf[32768] = {};
-    if(default_name.len > 0 && default_name.data)
+    else
     {
-        Arena temp = Arena_Alloc(Kibibyte(32), 8);
-        String16 wide = {};
-        if(String16_FromUTF8(&temp, default_name, &wide))
+        *out_path = {};
+
+        static const WCHAR filter_projects[] = L"Proyectos (*.cbor)\0*.cbor\0Todos (*.*)\0*.*\0";
+        static const WCHAR filter_images[] = L"Im\u00e1genes PNG (*.png)\0*.png\0Todos (*.*)\0*.*\0";
+        static const WCHAR filter_audio[] = L"Audio (*.mp3; *.wav)\0*.mp3;*.wav\0Todos (*.*)\0*.*\0";
+
+        const WCHAR *filter = filter_projects;
+        const WCHAR *def_ext = L"cbor";
+        if(kind == PlatformFileDialog_Images) { filter = filter_images; def_ext = L"png"; }
+        else if(kind == PlatformFileDialog_Audio) { filter = filter_audio; def_ext = L"mp3"; }
+
+        WCHAR file_buf[32768] = {};
+        if(default_name.len > 0 && default_name.data)
         {
-            USize copy_len = wide.len;
-            if(copy_len >= ArrayCount(file_buf)) copy_len = ArrayCount(file_buf) - 1;
-            for(USize i = 0; i < copy_len; i += 1) file_buf[i] = (WCHAR)wide.data[i];
-            file_buf[copy_len] = 0;
+            Arena temp = Arena_Alloc(Kibibyte(32), 8);
+            String16 wide = {};
+            if(String16_FromUTF8(&temp, default_name, &wide))
+            {
+                USize copy_len = wide.len;
+                if(copy_len >= ArrayCount(file_buf)) copy_len = ArrayCount(file_buf) - 1;
+                for(USize i = 0; i < copy_len; i += 1) file_buf[i] = (WCHAR)wide.data[i];
+                file_buf[copy_len] = 0;
+            }
+            Arena_Release(&temp);
         }
-        Arena_Release(&temp);
+
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_platform.hwnd;
+        ofn.lpstrFilter = filter;
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
+        ofn.lpstrDefExt = def_ext;
+        ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        PlatformDialogDpiScope dpi_scope = Platform_DialogDpiAwarenessBegin();
+        BOOL dialog_ok = GetSaveFileNameW(&ofn);
+        Platform_DialogDpiAwarenessEnd(&dpi_scope);
+
+        if(!dialog_ok)
+        {
+            DWORD dialog_err = CommDlgExtendedError();
+            if(dialog_err != 0)
+            {
+                ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, (U32)dialog_err,
+                                     "Save file dialog failed (0x%X)", (unsigned)dialog_err);
+            }
+        }
+        else
+        {
+            USize len = 0;
+            while(len < ArrayCount(file_buf) && file_buf[len] != 0) len += 1;
+            String8 path = Platform_DialogPathClone(arena, file_buf, len, err);
+            B8 clone_ok = ErrorStatus_IsNone(err);
+            if(clone_ok)
+            {
+                *out_path = path;
+                ok = (path.len > 0);
+            }
+        }
     }
 
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_platform.hwnd;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = (DWORD)ArrayCount(file_buf);
-    ofn.lpstrDefExt = def_ext;
-    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    PlatformDialogDpiScope dpi_scope = Platform_DialogDpiAwarenessBegin();
-    BOOL dialog_ok = GetSaveFileNameW(&ofn);
-    Platform_DialogDpiAwarenessEnd(&dpi_scope);
-
-    if(!dialog_ok)
-    {
-        DWORD dialog_err = CommDlgExtendedError();
-        if(dialog_err != 0)
-        {
-            ErrorStatus_SetWin32(err, ErrorCode_Platform_FileWrite, (U32)dialog_err,
-                                 "Save file dialog failed (0x%X)", (unsigned)dialog_err);
-        }
-        return false;
-    }
-
-    USize len = 0;
-    while(len < ArrayCount(file_buf) && file_buf[len] != 0) len += 1;
-    String8 path = Platform_DialogPathClone(arena, file_buf, len, err);
-    if(!ErrorStatus_IsNone(err)) return false;
-    *out_path = path;
-    return path.len > 0;
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 
 function B8
 Platform_TextFileLoad(Arena *arena, String8 path, TextEncoding hint, TextFile *out, ErrorStatus *err)
 {
-    if(!arena || !out)
+    PLATFORM_TELE_PUSH("Platform_TextFileLoad");
+
+    B8 ok = false;
+    B8 args_valid = (arena != null) && (out != null);
+    if(!args_valid)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_TextFileLoad: invalid argument");
-        return false;
-    }
-    *out = {};
-
-    File raw = {};
-    if(!Platform_FileLoad(arena, path, &raw, err))
-    {
-        return false;
-    }
-
-    String8 bytes = {raw.content, raw.size};
-    TextEncoding source = hint;
-    B8 had_bom = false;
-    USize bom_len = 0;
-    TextEncoding bom_encoding = TextEncoding_Auto;
-
-    if(bytes.len >= 3 && bytes.data[0] == 0xEF && bytes.data[1] == 0xBB && bytes.data[2] == 0xBF)
-    {
-        bom_encoding = TextEncoding_Utf8;
-        bom_len = 3;
-    }
-    else if(bytes.len >= 2 && bytes.data[0] == 0xFF && bytes.data[1] == 0xFE)
-    {
-        bom_encoding = TextEncoding_Utf16LE;
-        bom_len = 2;
-    }
-    else if(bytes.len >= 2 && bytes.data[0] == 0xFE && bytes.data[1] == 0xFF)
-    {
-        bom_encoding = TextEncoding_Utf16BE;
-        bom_len = 2;
-    }
-
-    if(bom_len > 0)
-    {
-        if(hint != TextEncoding_Auto && hint != bom_encoding)
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
-                            "File '%.*s' has a BOM that conflicts with the requested encoding",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-        source = bom_encoding;
-        had_bom = true;
-    }
-
-    if(source == TextEncoding_Auto)
-    {
-        String8 body = {bytes.data + bom_len, bytes.len - bom_len};
-        B8 detected_utf16 = false;
-
-        // NUL bytes are unusual in UTF-8 text and are a strong signal for
-        // ASCII-heavy UTF-16. Check that pattern before accepting UTF-8, which
-        // otherwise considers NUL a valid codepoint.
-        B8 has_nul = false;
-        for(USize i = 0; i < body.len; ++i)
-        {
-            if(body.data[i] == 0)
-            {
-                has_nul = true;
-                break;
-            }
-        }
-
-        if(has_nul && body.len >= 2 && (body.len % 2) == 0)
-        {
-            USize units = body.len / 2;
-            USize even_zero = 0;
-            USize odd_zero = 0;
-            for(USize i = 0; i < body.len; i += 2)
-            {
-                if(body.data[i] == 0) even_zero += 1;
-                if(body.data[i + 1] == 0) odd_zero += 1;
-            }
-
-            TextEncoding guess = TextEncoding_Auto;
-            if(odd_zero > units / 4 && even_zero < odd_zero)
-            {
-                guess = TextEncoding_Utf16LE;
-            }
-            else if(even_zero > units / 4 && odd_zero < even_zero)
-            {
-                guess = TextEncoding_Utf16BE;
-            }
-
-            if(guess != TextEncoding_Auto)
-            {
-                U16 *units_mem = PushArray(arena, U16, units);
-                for(USize i = 0; i < units; ++i)
-                {
-                    U8 a = body.data[i * 2];
-                    U8 b = body.data[i * 2 + 1];
-                    units_mem[i] = (guess == TextEncoding_Utf16LE)
-                                       ? (U16)((U16)a | ((U16)b << 8))
-                                       : (U16)(((U16)a << 8) | (U16)b);
-                }
-                String16 trial = {units_mem, units};
-                if(String16_Validate(trial))
-                {
-                    source = guess;
-                    detected_utf16 = true;
-                }
-            }
-        }
-
-        if(!detected_utf16)
-        {
-            USize bad_offset = 0;
-            if(String8_ValidateUTF8(body, &bad_offset))
-            {
-                source = TextEncoding_Utf8;
-            }
-            else
-            {
-                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
-                                "File '%.*s' is not valid UTF-8 (byte %llu)",
-                                (int)path.len, (char *)path.data,
-                                (unsigned long long)bad_offset);
-                return false;
-            }
-        }
-    }
-
-    if(source == TextEncoding_Utf8)
-    {
-        String8 body = {bytes.data + bom_len, bytes.len - bom_len};
-        USize bad_offset = 0;
-        if(!String8_ValidateUTF8(body, &bad_offset))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
-                            "File '%.*s' is not valid UTF-8 (byte %llu)",
-                            (int)path.len, (char *)path.data,
-                            (unsigned long long)bad_offset);
-            return false;
-        }
-        out->text = body;
-    }
-    else if(source == TextEncoding_Utf16LE || source == TextEncoding_Utf16BE)
-    {
-        USize body_len = bytes.len - bom_len;
-        if(body_len % 2 != 0)
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' has an odd byte count for UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-
-        USize units = body_len / 2;
-        U16 *units_mem = PushArray(arena, U16, units);
-        for(USize i = 0; i < units; ++i)
-        {
-            U8 a = bytes.data[bom_len + i * 2];
-            U8 b = bytes.data[bom_len + i * 2 + 1];
-            units_mem[i] = (source == TextEncoding_Utf16LE)
-                               ? (U16)((U16)a | ((U16)b << 8))
-                               : (U16)(((U16)a << 8) | (U16)b);
-        }
-
-        String16 s16 = {units_mem, units};
-        if(!String16_Validate(s16))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' contains invalid UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-
-        String8 utf8 = {};
-        if(!String8_FromUTF16(arena, s16, &utf8))
-        {
-            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                            "File '%.*s' could not be converted from UTF-16",
-                            (int)path.len, (char *)path.data);
-            return false;
-        }
-        out->text = utf8;
     }
     else
     {
-        ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
-                        "File '%.*s' requested an unsupported text encoding",
-                        (int)path.len, (char *)path.data);
-        return false;
+        *out = {};
+
+        File raw = {};
+        B8 loaded = Platform_FileLoad(arena, path, &raw, err);
+        if(loaded)
+        {
+            String8 bytes = {raw.content, raw.size};
+            TextEncoding source = hint;
+            B8 had_bom = false;
+            USize bom_len = 0;
+            TextEncoding bom_encoding = TextEncoding_Auto;
+
+            if(bytes.len >= 3 && bytes.data[0] == 0xEF && bytes.data[1] == 0xBB && bytes.data[2] == 0xBF)
+            {
+                bom_encoding = TextEncoding_Utf8;
+                bom_len = 3;
+            }
+            else if(bytes.len >= 2 && bytes.data[0] == 0xFF && bytes.data[1] == 0xFE)
+            {
+                bom_encoding = TextEncoding_Utf16LE;
+                bom_len = 2;
+            }
+            else if(bytes.len >= 2 && bytes.data[0] == 0xFE && bytes.data[1] == 0xFF)
+            {
+                bom_encoding = TextEncoding_Utf16BE;
+                bom_len = 2;
+            }
+
+            B8 encoding_ok = true;
+            if(bom_len > 0)
+            {
+                B8 hint_conflict = (hint != TextEncoding_Auto) && (hint != bom_encoding);
+                if(hint_conflict)
+                {
+                    ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
+                                    "File '%.*s' has a BOM that conflicts with the requested encoding",
+                                    (int)path.len, (char *)path.data);
+                    encoding_ok = false;
+                }
+                else
+                {
+                    source = bom_encoding;
+                    had_bom = true;
+                }
+            }
+
+            if(encoding_ok && source == TextEncoding_Auto)
+            {
+                String8 body = {bytes.data + bom_len, bytes.len - bom_len};
+                B8 detected_utf16 = false;
+
+                // NUL bytes are unusual in UTF-8 text and are a strong signal for
+                // ASCII-heavy UTF-16. Check that pattern before accepting UTF-8, which
+                // otherwise considers NUL a valid codepoint.
+                B8 has_nul = false;
+                for(USize i = 0; i < body.len; ++i)
+                {
+                    if(body.data[i] == 0)
+                    {
+                        has_nul = true;
+                        break;
+                    }
+                }
+
+                if(has_nul && body.len >= 2 && (body.len % 2) == 0)
+                {
+                    USize units = body.len / 2;
+                    USize even_zero = 0;
+                    USize odd_zero = 0;
+                    for(USize i = 0; i < body.len; i += 2)
+                    {
+                        if(body.data[i] == 0) even_zero += 1;
+                        if(body.data[i + 1] == 0) odd_zero += 1;
+                    }
+
+                    TextEncoding guess = TextEncoding_Auto;
+                    if(odd_zero > units / 4 && even_zero < odd_zero)
+                    {
+                        guess = TextEncoding_Utf16LE;
+                    }
+                    else if(even_zero > units / 4 && odd_zero < even_zero)
+                    {
+                        guess = TextEncoding_Utf16BE;
+                    }
+
+                    if(guess != TextEncoding_Auto)
+                    {
+                        U16 *units_mem = PushArray(arena, U16, units);
+                        for(USize i = 0; i < units; ++i)
+                        {
+                            U8 a = body.data[i * 2];
+                            U8 b = body.data[i * 2 + 1];
+                            units_mem[i] = (guess == TextEncoding_Utf16LE)
+                                               ? (U16)((U16)a | ((U16)b << 8))
+                                               : (U16)(((U16)a << 8) | (U16)b);
+                        }
+                        String16 trial = {units_mem, units};
+                        if(String16_Validate(trial))
+                        {
+                            source = guess;
+                            detected_utf16 = true;
+                        }
+                    }
+                }
+
+                if(!detected_utf16)
+                {
+                    USize bad_offset = 0;
+                    B8 valid_utf8 = String8_ValidateUTF8(body, &bad_offset);
+                    if(valid_utf8)
+                    {
+                        source = TextEncoding_Utf8;
+                    }
+                    else
+                    {
+                        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
+                                        "File '%.*s' is not valid UTF-8 (byte %llu)",
+                                        (int)path.len, (char *)path.data,
+                                        (unsigned long long)bad_offset);
+                        encoding_ok = false;
+                    }
+                }
+            }
+
+            if(encoding_ok)
+            {
+                if(source == TextEncoding_Utf8)
+                {
+                    String8 body = {bytes.data + bom_len, bytes.len - bom_len};
+                    USize bad_offset = 0;
+                    B8 valid_utf8 = String8_ValidateUTF8(body, &bad_offset);
+                    if(!valid_utf8)
+                    {
+                        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
+                                        "File '%.*s' is not valid UTF-8 (byte %llu)",
+                                        (int)path.len, (char *)path.data,
+                                        (unsigned long long)bad_offset);
+                        encoding_ok = false;
+                    }
+                    else
+                    {
+                        out->text = body;
+                    }
+                }
+                else if(source == TextEncoding_Utf16LE || source == TextEncoding_Utf16BE)
+                {
+                    USize body_len = bytes.len - bom_len;
+                    B8 even_length = (body_len % 2) == 0;
+                    if(!even_length)
+                    {
+                        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
+                                        "File '%.*s' has an odd byte count for UTF-16",
+                                        (int)path.len, (char *)path.data);
+                        encoding_ok = false;
+                    }
+                    else
+                    {
+                        USize units = body_len / 2;
+                        U16 *units_mem = PushArray(arena, U16, units);
+                        for(USize i = 0; i < units; ++i)
+                        {
+                            U8 a = bytes.data[bom_len + i * 2];
+                            U8 b = bytes.data[bom_len + i * 2 + 1];
+                            units_mem[i] = (source == TextEncoding_Utf16LE)
+                                               ? (U16)((U16)a | ((U16)b << 8))
+                                               : (U16)(((U16)a << 8) | (U16)b);
+                        }
+
+                        String16 s16 = {units_mem, units};
+                        B8 valid_utf16 = String16_Validate(s16);
+                        if(!valid_utf16)
+                        {
+                            ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
+                                            "File '%.*s' contains invalid UTF-16",
+                                            (int)path.len, (char *)path.data);
+                            encoding_ok = false;
+                        }
+                        else
+                        {
+                            String8 utf8 = {};
+                            B8 converted = String8_FromUTF16(arena, s16, &utf8);
+                            if(!converted)
+                            {
+                                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
+                                                "File '%.*s' could not be converted from UTF-16",
+                                                (int)path.len, (char *)path.data);
+                                encoding_ok = false;
+                            }
+                            else
+                            {
+                                out->text = utf8;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    ErrorStatus_Set(err, ErrorCode_Text_UnknownEncoding,
+                                    "File '%.*s' requested an unsupported text encoding",
+                                    (int)path.len, (char *)path.data);
+                    encoding_ok = false;
+                }
+            }
+
+            if(encoding_ok)
+            {
+                out->source = source;
+                out->had_bom = had_bom;
+                ok = true;
+            }
+        }
     }
 
-    out->source = source;
-    out->had_bom = had_bom;
-    return true;
+    PLATFORM_TELE_POP();
+    return ok;
 }
 
 
 function B8
 Platform_PumpMessages(MSG *msg)
 {
-    while(PeekMessageW(msg, NULL, 0, 0, PM_REMOVE))
+    PLATFORM_TELE_PUSH("Platform_PumpMessages");
+
+    B8 keep_pumping = true;
+    while(keep_pumping && PeekMessageW(msg, NULL, 0, 0, PM_REMOVE))
     {
         if(msg->message == WM_QUIT)
         {
             g_platform.running = false;
-            return false;
+            keep_pumping = false;
         }
-        TranslateMessage(msg);
-        DispatchMessageW(msg);
+        else
+        {
+            TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
     }
+
+    PLATFORM_TELE_POP();
     return g_platform.running;
 }
 
@@ -1119,32 +1294,40 @@ Platform_PumpMessages(MSG *msg)
 function B8
 Platform_WaitForFrameSlot(MSG *msg, HANDLE frame_latency_waitable)
 {
-    if(!frame_latency_waitable)
-    {
-        return g_platform.running;
-    }
+    PLATFORM_TELE_PUSH("Platform_WaitForFrameSlot");
 
+    B8 result = g_platform.running;
+    B8 keep_waiting = (frame_latency_waitable != null);
     HANDLE waits[1] = {frame_latency_waitable};
-    for(;;)
+    while(keep_waiting)
     {
         DWORD wait_result = MsgWaitForMultipleObjectsEx(1, waits, 100, QS_ALLINPUT,
                                                         MWMO_INPUTAVAILABLE);
         if(wait_result == WAIT_OBJECT_0)
         {
-            return g_platform.running;
+            result = g_platform.running;
+            keep_waiting = false;
         }
-        if(wait_result == WAIT_OBJECT_0 + 1)
+        else if(wait_result == WAIT_OBJECT_0 + 1)
         {
-            if(!Platform_PumpMessages(msg))
+            B8 pumped = Platform_PumpMessages(msg);
+            if(!pumped)
             {
-                return false;
+                result = false;
+                keep_waiting = false;
             }
-            continue;
         }
-        // Timeout, failure or device loss: proceed; the present path reports
-        // the actual error.
-        return g_platform.running;
+        else
+        {
+            // Timeout, failure or device loss: proceed; the present path reports
+            // the actual error.
+            result = g_platform.running;
+            keep_waiting = false;
+        }
     }
+
+    PLATFORM_TELE_POP();
+    return result;
 }
 
 // GAME mode: waits for the next 60 Hz frame deadline while pumping input.
@@ -1152,41 +1335,50 @@ Platform_WaitForFrameSlot(MSG *msg, HANDLE frame_latency_waitable)
 function B8
 Platform_WaitForGameFrame(MSG *msg)
 {
-    for(;;)
+    PLATFORM_TELE_PUSH("Platform_WaitForGameFrame");
+
+    B8 result = g_platform.running;
+    B8 keep_waiting = true;
+    while(keep_waiting)
     {
         S64 now = Time_GetTicks();
         S64 remaining = g_platform.next_game_frame - now;
         if(remaining <= 0)
         {
-            return g_platform.running;
+            result = g_platform.running;
+            keep_waiting = false;
         }
-
-        F64 remaining_s = Time_TicksToSeconds(remaining);
-        DWORD wait_ms = (DWORD)(remaining_s * 1000.0 + 0.999);
-        if(wait_ms == 0) wait_ms = 1;
-
-        DWORD wait_result = MsgWaitForMultipleObjectsEx(0, NULL, wait_ms,
-                                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if(wait_result == WAIT_OBJECT_0)
+        else
         {
-            if(!Platform_PumpMessages(msg))
+            F64 remaining_s = Time_TicksToSeconds(remaining);
+            DWORD wait_ms = (DWORD)(remaining_s * 1000.0 + 0.999);
+            if(wait_ms == 0) wait_ms = 1;
+
+            DWORD wait_result = MsgWaitForMultipleObjectsEx(0, NULL, wait_ms,
+                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if(wait_result == WAIT_OBJECT_0)
             {
-                return false;
+                B8 pumped = Platform_PumpMessages(msg);
+                if(!pumped)
+                {
+                    result = false;
+                    keep_waiting = false;
+                }
+                // Input arrived; keep waiting until the frame deadline so frames
+                // stay paced at 60 Hz instead of firing once per message.
             }
-            // Input arrived; keep waiting until the frame deadline so frames
-            // stay paced at 60 Hz instead of firing once per message.
-            continue;
+            else
+            {
+                // Timeout, failure or unexpected wake: proceed; the frame loop and
+                // present path report real errors.
+                result = g_platform.running;
+                keep_waiting = false;
+            }
         }
-
-        if(wait_result == WAIT_TIMEOUT)
-        {
-            return g_platform.running;
-        }
-
-        // Timeout, failure or unexpected wake: proceed; the frame loop and
-        // present path report real errors.
-        return g_platform.running;
     }
+
+    PLATFORM_TELE_POP();
+    return result;
 }
 
 
@@ -1197,128 +1389,143 @@ Platform_WaitForGameFrame(MSG *msg)
 function String8
 Platform_ClipboardGetText(Arena *arena, ErrorStatus *err)
 {
-    String8 result = {};
+    PLATFORM_TELE_PUSH("Platform_ClipboardGetText");
 
+    String8 result = {};
     if(!arena)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_ClipboardGetText: invalid arena");
-        return result;
     }
-
-    if(!OpenClipboard(g_platform.hwnd))
+    else
     {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
-                            "Could not open clipboard");
-        return result;
-    }
-
-    HANDLE handle = GetClipboardData(CF_UNICODETEXT);
-    if(handle)
-    {
-        const wchar_t *wide = (const wchar_t *)GlobalLock(handle);
-        if(wide)
-        {
-            USize wide_len = 0;
-            while(wide[wide_len]) wide_len += 1;
-
-            String16 source = {(U16 *)wide, wide_len};
-            String8 converted = {};
-            if(String8_FromUTF16(arena, source, &converted))
-            {
-                result = converted;
-            }
-            else
-            {
-                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
-                                "Clipboard text contains invalid UTF-16");
-            }
-
-            GlobalUnlock(handle);
-        }
-        else
+        B8 clipboard_open = (OpenClipboard(g_platform.hwnd) != 0);
+        if(!clipboard_open)
         {
             U32 win_err = GetLastError();
             ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
-                                "Could not lock clipboard text");
+                                "Could not open clipboard");
+        }
+        else
+        {
+            HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+            if(handle)
+            {
+                const wchar_t *wide = (const wchar_t *)GlobalLock(handle);
+                if(wide)
+                {
+                    USize wide_len = 0;
+                    while(wide[wide_len]) wide_len += 1;
+
+                    String16 source = {(U16 *)wide, wide_len};
+                    String8 converted = {};
+                    B8 converted_ok = String8_FromUTF16(arena, source, &converted);
+                    if(converted_ok)
+                    {
+                        result = converted;
+                    }
+                    else
+                    {
+                        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf16,
+                                        "Clipboard text contains invalid UTF-16");
+                    }
+
+                    GlobalUnlock(handle);
+                }
+                else
+                {
+                    U32 win_err = GetLastError();
+                    ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                        "Could not lock clipboard text");
+                }
+            }
+
+            CloseClipboard();
         }
     }
 
-    CloseClipboard();
+    PLATFORM_TELE_POP();
     return result;
 }
 
 function B8
 Platform_ClipboardSetText(Arena *arena, String8 text, ErrorStatus *err)
 {
+    PLATFORM_TELE_PUSH("Platform_ClipboardSetText");
+
+    B8 ok = false;
     if(!arena)
     {
         ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Platform_ClipboardSetText: invalid arena");
-        return false;
-    }
-
-    if(!OpenClipboard(g_platform.hwnd))
-    {
-        U32 win_err = GetLastError();
-        ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
-                            "Could not open clipboard");
-        return false;
-    }
-
-    EmptyClipboard();
-
-    String16 wide = {};
-    if(!String16_FromUTF8(arena, text, &wide))
-    {
-        ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
-                        "Clipboard text is not valid UTF-8");
-        CloseClipboard();
-        return false;
-    }
-
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(U16) * (wide.len + 1));
-    B8 ok = false;
-
-    if(!memory)
-    {
-        ErrorStatus_Set(err, ErrorCode_OutOfMemory, "GlobalAlloc failed for clipboard text");
     }
     else
     {
-        U16 *dst = (U16 *)GlobalLock(memory);
-        if(dst)
-        {
-            if(wide.len)
-            {
-                Platform_MemCopy(dst, wide.data, wide.len * sizeof(U16));
-            }
-            dst[wide.len] = 0;
-
-            GlobalUnlock(memory);
-
-            // on success the clipboard owns the memory
-            if(SetClipboardData(CF_UNICODETEXT, memory))
-            {
-                ok = true;
-            }
-            else
-            {
-                U32 win_err = GetLastError();
-                ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
-                                    "SetClipboardData failed");
-                GlobalFree(memory);
-            }
-        }
-        else
+        B8 clipboard_open = (OpenClipboard(g_platform.hwnd) != 0);
+        if(!clipboard_open)
         {
             U32 win_err = GetLastError();
             ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
-                                "Could not lock clipboard memory");
-            GlobalFree(memory);
+                                "Could not open clipboard");
+        }
+        else
+        {
+            EmptyClipboard();
+
+            String16 wide = {};
+            B8 convert_ok = String16_FromUTF8(arena, text, &wide);
+            if(!convert_ok)
+            {
+                ErrorStatus_Set(err, ErrorCode_Text_InvalidUtf8,
+                                "Clipboard text is not valid UTF-8");
+            }
+            else
+            {
+                HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, sizeof(U16) * (wide.len + 1));
+                if(!memory)
+                {
+                    ErrorStatus_Set(err, ErrorCode_OutOfMemory, "GlobalAlloc failed for clipboard text");
+                }
+                else
+                {
+                    U16 *dst = (U16 *)GlobalLock(memory);
+                    if(dst)
+                    {
+                        if(wide.len)
+                        {
+                            Platform_MemCopy(dst, wide.data, wide.len * sizeof(U16));
+                        }
+                        dst[wide.len] = 0;
+
+                        GlobalUnlock(memory);
+
+                        // on success the clipboard owns the memory
+                        B8 clipboard_set = (SetClipboardData(CF_UNICODETEXT, memory) != 0);
+                        if(clipboard_set)
+                        {
+                            ok = true;
+                        }
+                        else
+                        {
+                            U32 win_err = GetLastError();
+                            ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                                "SetClipboardData failed");
+                            GlobalFree(memory);
+                        }
+                    }
+                    else
+                    {
+                        U32 win_err = GetLastError();
+                        ErrorStatus_SetWin32(err, ErrorCode_Platform_Clipboard, win_err,
+                                            "Could not lock clipboard memory");
+                        GlobalFree(memory);
+                    }
+                }
+            }
+
+            CloseClipboard();
         }
     }
 
-    CloseClipboard();
+    PLATFORM_TELE_POP();
     return ok;
 }
 
@@ -1446,6 +1653,39 @@ Platform_Path(char *buffer, USize cap, const char *relative)
     String8Buffer_PushCString(null, &result, g_platform_exe_dir);
     String8Buffer_PushCString(null, &result, relative);
     return buffer;
+}
+
+// Windows app theme preference (Settings > Personalization > Colors). Cached;
+// Platform_RefreshSystemTheme invalidates it when WM_SETTINGCHANGE arrives.
+global_var B8 g_platform_system_theme_valid = false;
+global_var B8 g_platform_system_prefers_dark = false;
+
+function B8
+Platform_SystemPrefersDark(void)
+{
+    if(!g_platform_system_theme_valid)
+    {
+        g_platform_system_theme_valid = true;
+        g_platform_system_prefers_dark = false;
+
+        DWORD apps_use_light = 1;
+        DWORD size = sizeof(apps_use_light);
+        LONG result = RegGetValueW(HKEY_CURRENT_USER,
+                                   L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                   L"AppsUseLightTheme",
+                                   RRF_RT_REG_DWORD, NULL, &apps_use_light, &size);
+        if(result == ERROR_SUCCESS)
+        {
+            g_platform_system_prefers_dark = (apps_use_light == 0);
+        }
+    }
+    return g_platform_system_prefers_dark;
+}
+
+function void
+Platform_RefreshSystemTheme(void)
+{
+    g_platform_system_theme_valid = false;
 }
 
 

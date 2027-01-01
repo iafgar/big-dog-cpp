@@ -24,6 +24,10 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+// FT_New_Library/FT_Add_Default_Modules and FT_Get_Advance live in these
+// headers; FT_FREETYPE_H does not pull them in.
+#include FT_MODULE_H
+#include FT_ADVANCES_H
 
 //
 // Limits / configuration
