@@ -4,6 +4,9 @@
 // de los helpers de texturas e iconos que usa.
 
 #include "demo_audio_viz.h"
+#include "demo_3d.h"
+
+#define DEMO_TAB_COUNT 3
 
 //
 // PANEL TEMPORAL DE WIDGETS (movido desde main.cpp)
@@ -142,9 +145,31 @@ global_var B8 g_demo_close_hint;
 
 global_var AudioClip g_demo_audio_tone;
 global_var AudioHandle g_demo_audio_loop = AUDIO_HANDLE_INVALID;
-global_var U32 g_demo_main_tab = 0; // 0 = polígonos, 1 = visualizador de audio
-global_var U32 g_demo_tab_order[2] = {0, 1};
+global_var U32 g_demo_main_tab = 0; // 0 = polígonos, 1 = audio, 2 = escena 3D
+global_var U32 g_demo_tab_order[DEMO_TAB_COUNT] = {0, 1, 2};
 global_var UI_TabStripState g_demo_tab_strip_state;
+
+function String8
+DemoUI_TabLabel(U32 tab_id)
+{
+    switch(tab_id)
+    {
+        case 1: return S("Visualizador MP3");
+        case 2: return S("Escena 3D");
+        default: return S("Polígonos");
+    }
+}
+
+function String8
+DemoUI_TabTitle(U32 tab_id)
+{
+    switch(tab_id)
+    {
+        case 1: return S("Audio");
+        case 2: return S("Escena 3D");
+        default: return S("Polígonos 2D");
+    }
+}
 
 function F32
 DemoUI_Cross(Vec2F32 a, Vec2F32 b, Vec2F32 c)
@@ -617,7 +642,7 @@ DemoUI_Build(void)
         {
             UI_TextSize(22.0f)
             {
-                UI_Text(g_demo_main_tab == 0 ? S("Polígonos 2D") : S("Audio"));
+                UI_Text(DemoUI_TabTitle(g_demo_main_tab));
             }
 
             if(g_demo_main_tab == 0)
@@ -719,9 +744,34 @@ DemoUI_Build(void)
                 UI_Text(String8_Format(g_ui.frame_arena, "polígonos: %u", g_demo_poly_count));
             }
             }
-            else
+            else if(g_demo_main_tab == 1)
             {
                 DemoAudioViz_BuildSidebar();
+            }
+            else
+            {
+                UI_Checkbox(&g_demo3d.animating, S("Animar"));
+                UI_Checkbox(&g_demo3d.elephant_walk, S("Animar elefante"));
+                UI_Checkbox(&g_demo3d.use_point_lights, S("Point lights"));
+                UI_Checkbox(&g_demo3d.use_noise, S("Perlin noise"));
+                UI_Checkbox(&g_demo3d.show_grid, S("Grilla"));
+                UI_Checkbox(&g_demo3d.show_axes, S("Ejes"));
+                UI_Checkbox(&g_demo3d.show_edges, S("Aristas"));
+                UI_Checkbox(&g_demo3d.show_wireframe, S("Wireframe"));
+                UI_TextSize(14.0f)
+                {
+                    UI_Text(S("GLB: árbol y elefante."));
+                    UI_Text(S("3 point lights orbitando."));
+                    UI_Text(S("Texturas moduladas por Perlin."));
+                }
+                UI_TextSize(13.0f)
+                {
+                    UI_TextColor(Theme_Muted)
+                    {
+                        UI_Text(S("Cámara orbital, paso fijo."));
+                        UI_Text(S("El 3D se dibuja antes de la UI."));
+                    }
+                }
             }
         }
         UI_Scrollbar(sidebar, Axis2_Y);
@@ -739,18 +789,19 @@ DemoUI_Build(void)
             UI_Box *strip = UI_TabStripBegin(UI_KeyFromString(right->key, S("###demo_main_tabs")),
                                              strip_opt, &g_demo_tab_strip_state);
 
-            for(U32 tab_i = 0; tab_i < 2; tab_i += 1)
+            for(U32 tab_i = 0; tab_i < DEMO_TAB_COUNT; tab_i += 1)
             {
                 U32 tab_id = g_demo_tab_order[tab_i];
 
                 UI_TabItemOpt tab_opt = {};
-                tab_opt.label = tab_id == 0 ? S("Polígonos") : S("Visualizador MP3");
+                tab_opt.label = DemoUI_TabLabel(tab_id);
                 tab_opt.active = (g_demo_main_tab == tab_id);
                 tab_opt.closable = false;
 
-                UI_Key tab_key = tab_id == 0
-                                     ? UI_KeyFromString(strip->key, S("###tab_polygons"))
-                                     : UI_KeyFromString(strip->key, S("###tab_audio"));
+                const char *key_suffix = "###tab_polygons";
+                if(tab_id == 1) key_suffix = "###tab_audio";
+                if(tab_id == 2) key_suffix = "###tab_3d";
+                UI_Key tab_key = UI_KeyFromString(strip->key, String8_FromCString(key_suffix));
                 UI_TabItemResult tab = UI_TabItem(tab_key, tab_opt);
                 if(UI_SigClicked(tab.sig))
                 {
@@ -759,7 +810,7 @@ DemoUI_Build(void)
             }
 
             UI_TabStripResult strip_result = UI_TabStripEnd();
-            if(strip_result.activate_index >= 0 && strip_result.activate_index < 2)
+            if(strip_result.activate_index >= 0 && strip_result.activate_index < (S32)DEMO_TAB_COUNT)
             {
                 g_demo_main_tab = g_demo_tab_order[strip_result.activate_index];
             }
@@ -767,7 +818,7 @@ DemoUI_Build(void)
             {
                 S32 from = strip_result.move_from;
                 S32 to = strip_result.move_to;
-                if(from < 2 && to < 2 && from != to)
+                if(from < (S32)DEMO_TAB_COUNT && to < (S32)DEMO_TAB_COUNT && from != to)
                 {
                     U32 moved = g_demo_tab_order[from];
                     if(from < to)
@@ -799,6 +850,13 @@ DemoUI_Build(void)
             if(g_demo_main_tab == 1)
             {
                 DemoAudioViz_BuildMain();
+            }
+            else if(g_demo_main_tab == 2)
+            {
+                UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
+                UI_SetNextPrefSize(Axis2_Y, UI_Fill(1.0f, 1.0f));
+                UI_SetNextPad(0.0f);
+                UI_BoxMake(0, S("###demo_3d_content"));
             }
             else
             {

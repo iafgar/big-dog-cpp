@@ -32,6 +32,8 @@ typedef struct PlatformState
 } PlatformState;
 
 global_var PlatformState g_platform;
+// Automation/CLI mode: error dialogs must never block a headless process.
+global_var B8 g_platform_suppress_dialogs = false;
 #define Platform_MemAlloc(size) __Platform_MemAlloc((size), __FILE__, __FUNCTION__, __LINE__)
 #define Platform_MemFree(mem) __Platform_MemFree((mem), __FILE__, __FUNCTION__, __LINE__)
 
@@ -138,6 +140,10 @@ Platform_LogWrite(LogLevel level, String8 message)
 function void
 Platform_ErrorDialog(String8 title, String8 message)
 {
+    if(g_platform_suppress_dialogs)
+    {
+        return;
+    }
     if(!g_platform.scratch.base)
     {
         return;

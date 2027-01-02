@@ -187,6 +187,7 @@ global_var const USize USize_Max = 0xFFFFFFFFFFFFFFFFu;
 
 
 #include "math.h"
+#include "math3d.h"
 
 
 //
@@ -1848,6 +1849,7 @@ typedef enum ErrorFacility
     ErrorFacility_Image,
     ErrorFacility_Audio,
     ErrorFacility_App,
+    ErrorFacility_GLTF,
 } ErrorFacility;
 
 #define ErrorCode_Make(facility, index) ((((ErrorCode)(facility)) << 16) | (ErrorCode)(index))
@@ -1878,6 +1880,10 @@ global_var const ErrorCode ErrorCode_Image_Invalid = ErrorCode_Make(ErrorFacilit
 global_var const ErrorCode ErrorCode_Audio_Device = ErrorCode_Make(ErrorFacility_Audio, 1);
 global_var const ErrorCode ErrorCode_Audio_Decode = ErrorCode_Make(ErrorFacility_Audio, 2);
 global_var const ErrorCode ErrorCode_Audio_UnsupportedFormat = ErrorCode_Make(ErrorFacility_Audio, 3);
+
+global_var const ErrorCode ErrorCode_GLTF_Parse = ErrorCode_Make(ErrorFacility_GLTF, 1);
+global_var const ErrorCode ErrorCode_GLTF_InvalidData = ErrorCode_Make(ErrorFacility_GLTF, 2);
+global_var const ErrorCode ErrorCode_GLTF_Unsupported = ErrorCode_Make(ErrorFacility_GLTF, 3);
 
 global_var const ErrorCode ErrorCode_D3D11_CreateDevice = ErrorCode_Make(ErrorFacility_D3D11, 1);
 global_var const ErrorCode ErrorCode_D3D11_CreateSwapChain = ErrorCode_Make(ErrorFacility_D3D11, 2);

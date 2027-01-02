@@ -20,6 +20,7 @@ App_Config(void)
     config.window_title = S("big-dog framework");
     config.mode = HostMode_App;
     config.theme = ThemeMode_Light;
+    config.depth_stencil = HostToggle_On;
     config.default_font_size = APP_CONF_FONT_SIZE_DEFAULT;
     config.fonts = g_config_fonts;
     config.font_count = ArrayCount(g_config_fonts);
@@ -31,7 +32,37 @@ App_Config(void)
 function B8
 App_Init(ErrorStatus *err)
 {
-    (void)err;
+    if(g_host_cli.has_tab)
+    {
+        const char *tab = g_host_cli.tab;
+        U32 mapped_tab = 0;
+        B8 known = true;
+        if(Host_StrEqNoCase(tab, "polygons") || Host_StrEqNoCase(tab, "2d") || Host_StrEqNoCase(tab, "0"))
+        {
+            mapped_tab = 0;
+        }
+        else if(Host_StrEqNoCase(tab, "audio") || Host_StrEqNoCase(tab, "1"))
+        {
+            mapped_tab = 1;
+        }
+        else if(Host_StrEqNoCase(tab, "3d") || Host_StrEqNoCase(tab, "2"))
+        {
+            mapped_tab = 2;
+        }
+        else
+        {
+            known = false;
+        }
+
+        if(!known)
+        {
+            ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                            "Unknown --tab '%s' (expected polygons|audio|3d)", tab);
+            return false;
+        }
+        g_demo_main_tab = mapped_tab;
+        Log_WriteF(LogLevel_Info, "[app] tab=%s (%u)", tab, (unsigned)mapped_tab);
+    }
 
     // Fonts offered by the text panel dropdown: primary bundled font (loaded
     // by the host) plus system UI faces that exist on this machine, skipped
@@ -79,6 +110,7 @@ App_Init(ErrorStatus *err)
                (unsigned)g_demo_font_count, (double)Render_UiScale());
 
     DemoUI_Init(&g_host.assets);
+    Demo3D_Init(&g_host.assets);
     return true;
 }
 
@@ -93,7 +125,20 @@ function void
 App_Update(const HostFrame *frame)
 {
     DemoAudioViz_Update(frame->dt);
+    if(g_demo_main_tab == 2)
+    {
+        Demo3D_Update(frame->dt);
+    }
     DemoUI_Build();
+}
+
+function void
+App_DrawScene(R3D_DrawList *scene, const HostFrame *frame)
+{
+    if(g_demo_main_tab == 2)
+    {
+        Demo3D_BuildScene(scene, &g_host.frame, frame);
+    }
 }
 
 function void
@@ -115,12 +160,14 @@ App_NextWakeMs(U64 now_ms)
 {
     (void)now_ms;
     U32 wake_ms = UI_NextWakeMs();
-    if(DemoAudioViz_IsPlaying())
+    B8 audio_animating = DemoAudioViz_IsPlaying();
+    B8 scene_animating = g_demo_main_tab == 2 && g_demo3d.animating;
+    if(audio_animating || scene_animating)
     {
-        const U32 viz_frame_ms = 16;
-        if(wake_ms == HOST_WAKE_NEVER_MS || wake_ms > viz_frame_ms)
+        const U32 frame_ms = 16;
+        if(wake_ms == HOST_WAKE_NEVER_MS || wake_ms > frame_ms)
         {
-            wake_ms = viz_frame_ms;
+            wake_ms = frame_ms;
         }
     }
     return wake_ms;
@@ -129,5 +176,6 @@ App_NextWakeMs(U64 now_ms)
 function void
 App_Shutdown(void)
 {
+    Demo3D_Shutdown();
     DemoUI_Shutdown();
 }

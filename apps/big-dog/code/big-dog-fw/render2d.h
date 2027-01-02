@@ -9,6 +9,7 @@
 
 #include "base.h"
 #include "font.h"
+#include "texture.h"
 
 // An opaque GPU texture. The renderer never touches the backend types; `srv`
 // and `sampler` are owned by the app (D3D11) and only passed through.
@@ -23,7 +24,10 @@ typedef struct R_Texture
 // texture creation/destruction; callers stay independent of the backend API.
 function void R_TextureRelease(R_Texture *texture);
 function B8 R_TextureFromPixels(const void *pixels, U32 width, U32 height, B8 nearest, R_Texture *out, ErrorStatus *err);
+function B8 R_TextureFromPixelsRepeat(const void *pixels, U32 width, U32 height, B8 nearest, R_Texture *out, ErrorStatus *err);
 function B8 R_TextureFromImageMemory(const void *bytes, USize size, B8 nearest, R_Texture *out, ErrorStatus *err);
+function B8 R_TextureFromPixelsEx(const void *pixels, U32 width, U32 height, R_TextureOptions options, R_Texture *out, ErrorStatus *err);
+function B8 R_TextureFromImageMemoryEx(const void *bytes, USize size, R_TextureOptions options, R_Texture *out, ErrorStatus *err);
 
 struct R_Vertex
 {

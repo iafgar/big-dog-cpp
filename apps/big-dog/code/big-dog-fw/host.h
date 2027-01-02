@@ -9,6 +9,68 @@
 #include "ui_palette.h"
 
 #define HOST_WAKE_NEVER_MS 0xFFFFFFFFu
+#define HOST_CLI_MAX_PROBES 16
+#define HOST_CLI_PATH_CAP 1024
+#define HOST_CLI_TAB_CAP 32
+
+//
+// Command-line / headless capture configuration.
+// Zero-initialized means "no CLI overrides": normal GUI behavior unchanged.
+//
+
+typedef enum HostCliDriver
+{
+    HostCliDriver_Auto = 0,
+    HostCliDriver_Hardware = 1,
+    HostCliDriver_Warp = 2,
+} HostCliDriver;
+
+typedef struct HostCliProbe
+{
+    S32 x;
+    S32 y;
+    U8 r;
+    U8 g;
+    U8 b;
+    U32 tolerance;
+} HostCliProbe;
+
+typedef struct HostCli
+{
+    B8 any; // at least one command-line argument was supplied
+    B8 has_headless;
+    B8 headless;
+    B8 has_tab;
+    char tab[HOST_CLI_TAB_CAP];
+    B8 has_frames;
+    U32 frames;
+    B8 has_fixed_dt;
+    F64 fixed_dt;
+    B8 has_exit_after_ms;
+    U32 exit_after_ms;
+    B8 has_auto_screenshot;
+    F32 auto_screenshot_seconds;
+    B8 has_screenshot;
+    char screenshot[HOST_CLI_PATH_CAP];
+    U32 probe_count;
+    HostCliProbe probes[HOST_CLI_MAX_PROBES];
+    B8 has_msaa;
+    U32 msaa_samples;
+    B8 has_size;
+    S32 window_width;
+    S32 window_height;
+    B8 has_driver;
+    HostCliDriver d3d_driver;
+    B8 has_audio;
+    B8 audio;
+    B8 has_vsync;
+    B8 vsync;
+    B8 has_log_file;
+    char log_file[HOST_CLI_PATH_CAP];
+    B8 no_input;
+} HostCli;
+
+global_var HostCli g_host_cli = {};
 
 //
 // Frame loop control
@@ -112,6 +174,7 @@ typedef struct HostFrame
 } HostFrame;
 
 struct R_DrawList;
+struct R3D_DrawList;
 
 //
 // Application hooks (direct symbols, defined by the application entry file)
@@ -121,6 +184,7 @@ function AppConfig App_Config(void);
 function B8 App_Init(ErrorStatus *err);
 function void App_ProcessInput(const HostInput *input);
 function void App_Update(const HostFrame *frame);
+function void App_DrawScene(R3D_DrawList *scene, const HostFrame *frame);
 function void App_DrawFrame(R_DrawList *draw_list, const HostFrame *frame);
 function B8 App_OnCloseRequest(void);
 function U32 App_NextWakeMs(U64 now_ms);

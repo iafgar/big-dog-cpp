@@ -255,6 +255,12 @@ Documentación detallada de los módulos del framework (en `apps/big-dog/code/bi
   matemáticas, hashing, memoria/arenas, strings, errores/logging, archivos y arrays.
 - [`apps/big-dog/code/big-dog-fw/docs/RENDERER.md`](apps/big-dog/code/big-dog-fw/docs/RENDERER.md) — renderer 2D batched
   (`R_DrawList`), primitivas, fuentes/atlas y backend D3D11.
+- [`apps/big-dog/code/big-dog-fw/docs/RENDER3D.md`](apps/big-dog/code/big-dog-fw/docs/RENDER3D.md) — renderer 3D mínimo:
+  math/cámara, geometría procedural, pipeline depth/cull y demo 3D.
+- [`apps/big-dog/code/big-dog-fw/docs/GLTF.md`](apps/big-dog/code/big-dog-fw/docs/GLTF.md) — loader GLB/glTF
+  estático (`cgltf`): mallas CPU, colores lineales y límites.
+- [`apps/big-dog/code/big-dog-fw/docs/ROADMAP.md`](apps/big-dog/code/big-dog-fw/docs/ROADMAP.md) — roadmap de paridad
+  funcional con three.js: faltantes, evaluación, prioridades y features a evitar.
 - [`apps/big-dog/code/big-dog-fw/docs/HOST.md`](apps/big-dog/code/big-dog-fw/docs/HOST.md) — host del framework,
   hooks `App_*`, ciclo de vida y configuración runtime.
 - [`apps/big-dog/code/big-dog-fw/docs/AUDIO.md`](apps/big-dog/code/big-dog-fw/docs/AUDIO.md) — audio: clips PCM,

@@ -39,6 +39,8 @@
 #include "audio.h"
 #include "font.h"
 #include "render2d.h"
+#include "render3d.h"
+#include "gltf.h"
 #include "ui.h"
 #include "ui_legacy.h"
 #include "icons.h"

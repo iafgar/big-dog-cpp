@@ -7,9 +7,15 @@
 
 #include "fw.h"
 #include <windowsx.h> // GET_X_LPARAM / GET_Y_LPARAM
+#include <shellapi.h> // CommandLineToArgvW
+
+#pragma comment(lib, "shell32.lib")
 
 #define HOST_INPUT_KEYBOARD_KEYS_COUNT 256
 #define HOST_INPUT_MOUSE_KEYS_COUNT 5
+
+#define HOST_CLI_FIXED_DT_MIN 0.0001
+#define HOST_CLI_FIXED_DT_MAX 10.0
 
 struct HostInputState
 {
@@ -72,6 +78,20 @@ struct HostApp
     B8 auto_screenshot_done;
 };
 global_var HostApp g_host = {};
+
+// Deterministic/headless execution state. Zero-initialized means normal
+// wall-clock GUI frames.
+typedef struct HostDeterministicState
+{
+    B8 deterministic;
+    B8 no_input;
+    F64 fixed_dt;
+    F64 fixed_elapsed;
+    U32 frame_count;
+    U64 frame_index;
+} HostDeterministicState;
+
+global_var HostDeterministicState g_host_det = {};
 
 static const UINT HOST_FALLBACK_FRAME_CAP_LIMIT = 1000;
 static const wchar_t HOST_WINDOW_CLASS_NAME[] = L"D3D11_C_API_Window";
@@ -388,9 +408,40 @@ Host_IsAltLetterOrDigit(UINT key)
 
 function void Host_RenderFrame(B8 continuous_frame, B8 sync_present);
 
+function B8
+Host_IsInputMessage(UINT msg)
+{
+    B8 is_input = msg == WM_KEYDOWN ||
+                  msg == WM_KEYUP ||
+                  msg == WM_SYSKEYDOWN ||
+                  msg == WM_SYSKEYUP ||
+                  msg == WM_SYSCHAR ||
+                  msg == WM_CHAR ||
+                  msg == WM_KILLFOCUS ||
+                  msg == WM_MOUSEMOVE ||
+                  msg == WM_LBUTTONDOWN ||
+                  msg == WM_LBUTTONUP ||
+                  msg == WM_RBUTTONDOWN ||
+                  msg == WM_RBUTTONUP ||
+                  msg == WM_MBUTTONDOWN ||
+                  msg == WM_MBUTTONUP ||
+                  msg == WM_MOUSEWHEEL;
+    return is_input;
+}
+
 function LRESULT CALLBACK
 Host_WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
+    B8 drop_input = g_host_det.deterministic || g_host_det.no_input;
+    if(drop_input && Host_IsInputMessage(msg))
+    {
+        return 0;
+    }
+    if(g_host_det.deterministic && msg == WM_DPICHANGED)
+    {
+        return 0;
+    }
+
     switch(msg)
     {
     case WM_CLOSE:
@@ -649,6 +700,10 @@ Host_WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     } break;
     case WM_SIZE:
     {
+        if(g_host_det.deterministic)
+        {
+            return 0;
+        }
         if(g_render.swap_chain && wparam != SIZE_MINIMIZED)
         {
             UINT width = LOWORD(lparam);
@@ -838,6 +893,9 @@ Host_DrawFrame(F64 elapsed_seconds, B8 sync_present, const HostFrame *frame)
     Tele_PushFunc();
     (void)elapsed_seconds;
 
+    R3D_DrawList scene3d = {};
+    App_DrawScene(&scene3d, frame);
+
     R_DrawList ui_list;
     F32 ui_scale = Render_UiScale();
     F32 ui_w = (F32)g_render.render_width / ui_scale;
@@ -847,25 +905,40 @@ Host_DrawFrame(F64 elapsed_seconds, B8 sync_present, const HostFrame *frame)
     UI_Draw(&ui_list);
     App_DrawFrame(&ui_list, frame);
 
-    D3D11_DrawAndPresent(&ui_list, sync_present);
+    D3D11_DrawAndPresent(&ui_list, &scene3d, sync_present);
 
     if(g_host.input.pressed[VK_F12])
     {
-        char shot_path[MAX_PATH];
+        char shot_path[HOST_CLI_PATH_CAP];
         Platform_Path(shot_path, sizeof(shot_path), "screenshot.png");
-        D3D11_SaveScreenshot(shot_path);
+        if(!D3D11_SaveScreenshot(shot_path))
+        {
+            Log_WriteF(LogLevel_Error, "[capture] F12 screenshot failed: %s", shot_path);
+        }
     }
 
     F32 auto_seconds = g_host.settings.auto_screenshot_seconds;
     B8 auto_screenshot_due = auto_seconds > 0.0f &&
                              !g_host.auto_screenshot_done &&
-                             elapsed_seconds >= auto_seconds;
+                             elapsed_seconds >= (F64)auto_seconds;
     if(auto_screenshot_due)
     {
         g_host.auto_screenshot_done = true;
-        char shot_path[MAX_PATH];
-        Platform_Path(shot_path, sizeof(shot_path), "screenshot.png");
-        D3D11_SaveScreenshot(shot_path);
+        char shot_path[HOST_CLI_PATH_CAP];
+        B8 use_cli_path = g_host_det.deterministic && g_host_cli.has_screenshot;
+        if(use_cli_path)
+        {
+            Platform_MemCopy(shot_path, g_host_cli.screenshot,
+                             String8_CStringLength(g_host_cli.screenshot) + 1);
+        }
+        else
+        {
+            Platform_Path(shot_path, sizeof(shot_path), "screenshot.png");
+        }
+        if(!D3D11_SaveScreenshot(shot_path))
+        {
+            Log_WriteF(LogLevel_Error, "[capture] auto screenshot failed: %s", shot_path);
+        }
     }
 
     Tele_PopFunc();
@@ -881,34 +954,62 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
 
     g_host.in_frame = true;
 
-    // Smooth frame
-    S64 now = Time_GetTicks();
-    F64 delta = Time_TicksToSeconds(now - g_host.previous_frame);
-    B8 game_mode = (g_host.settings.mode == HostMode_Game);
-    B8 use_fallback_cap = !game_mode &&
-                          !g_host.settings.vsync &&
-                          g_host.settings.fallback_frame_cap > 0;
-    if(use_fallback_cap)
+    B8 deterministic = g_host_det.deterministic;
+    B8 no_input = deterministic || g_host_det.no_input;
+    F64 delta = 0.0;
+    F64 elapsed = 0.0;
+    if(deterministic)
     {
-        F64 target = 1.0 / (F64)g_host.settings.fallback_frame_cap;
-        if(delta < target)
+        // Deterministic frames ignore wall clock entirely: fixed step, no
+        // sleep/waitable pacing and elapsed derived from the frame index.
+        delta = g_host_det.fixed_dt;
+        elapsed = (F64)(g_host_det.frame_index + 1) * g_host_det.fixed_dt;
+        g_host_det.fixed_elapsed = elapsed;
+        g_host_loop.now_ms = (U64)(elapsed * 1000.0 + 0.5);
+    }
+    else
+    {
+        // Smooth frame
+        S64 now = Time_GetTicks();
+        delta = Time_TicksToSeconds(now - g_host.previous_frame);
+        B8 game_mode = (g_host.settings.mode == HostMode_Game);
+        B8 use_fallback_cap = !game_mode &&
+                              !g_host.settings.vsync &&
+                              g_host.settings.fallback_frame_cap > 0;
+        if(use_fallback_cap)
         {
-            DWORD sleep_ms = (DWORD)((target - delta) * 1000.0);
-            if(sleep_ms > 0)
+            F64 target = 1.0 / (F64)g_host.settings.fallback_frame_cap;
+            if(delta < target)
             {
-                Sleep(sleep_ms);
-            }
+                DWORD sleep_ms = (DWORD)((target - delta) * 1000.0);
+                if(sleep_ms > 0)
+                {
+                    Sleep(sleep_ms);
+                }
 
-            do
-            {
-                now = Time_GetTicks();
-                delta = Time_TicksToSeconds(now - g_host.previous_frame);
-            } while(delta < target);
+                do
+                {
+                    now = Time_GetTicks();
+                    delta = Time_TicksToSeconds(now - g_host.previous_frame);
+                } while(delta < target);
+            }
         }
+
+        g_host.previous_frame = now;
+        elapsed = Time_TicksToSeconds(now - g_platform.start_time);
     }
 
-    g_host.previous_frame = now;
-    F64 elapsed = Time_TicksToSeconds(now - g_platform.start_time);
+    if(no_input)
+    {
+        // Headless deterministic and --no-input: zero input state, no mouse
+        // hover/transitions and no OS key state reads.
+        Platform_MemZero(&g_host.input, sizeof(g_host.input));
+        g_host.input.mouse_x = -1;
+        g_host.input.mouse_y = -1;
+        g_host.input_changed = false;
+        g_host.input_event_count = 0;
+        g_host.pending_high_surrogate = 0;
+    }
 
     // per-frame arena: strings, the box list and UI geometry all come from
     // here and are dropped once per frame.
@@ -918,13 +1019,22 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
     Tele_PushScope("Input");
     // the UI lives in render space; APP mode maps 1:1 to the client area.
     UI_Input ui_input = {};
-    ui_input.mouse = Render_DisplayToRender(V2((F32)g_host.input.mouse_x,
-                                                 (F32)g_host.input.mouse_y));
+    if(no_input)
+    {
+        ui_input.mouse = V2(-1.0f, -1.0f);
+        ui_input.mouse_delta = V2(0.0f, 0.0f);
+        g_host.prev_mouse = ui_input.mouse;
+    }
+    else
+    {
+        ui_input.mouse = Render_DisplayToRender(V2((F32)g_host.input.mouse_x,
+                                                     (F32)g_host.input.mouse_y));
 
-    Vec2F32 mouse_delta = Vec2F32_Sub(ui_input.mouse, g_host.prev_mouse);
-    ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
-                              Clamp(-200.0f, mouse_delta.y, 200.0f));
-    g_host.prev_mouse = ui_input.mouse;
+        Vec2F32 mouse_delta = Vec2F32_Sub(ui_input.mouse, g_host.prev_mouse);
+        ui_input.mouse_delta = V2(Clamp(-200.0f, mouse_delta.x, 200.0f),
+                                  Clamp(-200.0f, mouse_delta.y, 200.0f));
+        g_host.prev_mouse = ui_input.mouse;
+    }
 
     ui_input.left_down = g_host.input.mouse_down[0];
     ui_input.left_pressed = g_host.input.mouse_pressed[0];
@@ -934,8 +1044,8 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
     ui_input.wheel = g_host.input.wheel;
 
     B8 alt_held = g_host.input.down[VK_MENU];
-    B8 ctrl_held = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
-                   g_host.input.down[VK_CONTROL];
+    B8 ctrl_held = no_input ? false : (((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
+                                       g_host.input.down[VK_CONTROL]);
     ui_input.tab_pressed = g_host.input.pressed[VK_TAB] && !alt_held;
     ui_input.nav_prev_pressed = (g_host.input.pressed[VK_LEFT] ||
                                  g_host.input.pressed[VK_UP] ||
@@ -948,7 +1058,8 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
                                g_host.input.pressed[VK_SPACE]) &&
                               !alt_held;
     ui_input.cancel_pressed = g_host.input.pressed[VK_ESCAPE] && !alt_held;
-    ui_input.shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0 || g_host.input.down[VK_SHIFT];
+    ui_input.shift_down = no_input ? false :
+                          (((GetKeyState(VK_SHIFT) & 0x8000) != 0) || g_host.input.down[VK_SHIFT]);
     ui_input.alt_down = alt_held;
     // Ctrl+Alt is AltGr on Spanish/LatAm layouts: it must not count as a clean
     // Alt tap even if the Alt key itself arrived as VK_MENU.
@@ -1036,6 +1147,11 @@ Host_RenderFrame(B8 continuous_frame, B8 sync_present)
         g_platform.running = false;
     }
 
+    if(deterministic)
+    {
+        g_host_det.frame_index += 1;
+    }
+
     g_host.in_frame = false;
 }
 
@@ -1065,6 +1181,915 @@ Host_ConvertTitleToWide(Arena *arena, String8 utf8, WCHAR *out, int cap)
     return true;
 }
 
+//
+// CLI parsing / logging / headless capture
+//
+
+function B8
+Host_StrEqNoCase(const char *a, const char *b)
+{
+    if(!a || !b)
+    {
+        return false;
+    }
+    while(*a && *b)
+    {
+        char ca = *a;
+        char cb = *b;
+        if(ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+        if(cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+        if(ca != cb)
+        {
+            return false;
+        }
+        a += 1;
+        b += 1;
+    }
+    B8 equal = (*a == 0 && *b == 0);
+    return equal;
+}
+
+function B8
+Host_CliArgToString(Arena *arena, const WCHAR *wide, String8 *out)
+{
+    USize len = 0;
+    while(wide[len] != 0) len += 1;
+    String16 src = {(U16 *)wide, len};
+    String8 utf8 = {};
+    if(!String8_FromUTF16(arena, src, &utf8))
+    {
+        return false;
+    }
+    String8 z = String8_CloneZ(arena, utf8);
+    if(!z.data)
+    {
+        return false;
+    }
+    *out = z;
+    return true;
+}
+
+function B8
+Host_CliNextArg(Arena *arena, int argc, LPWSTR *argv, int *index,
+                const char *option, String8 *out, ErrorStatus *err)
+{
+    if(*index + 1 >= argc)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "missing value for %s", option);
+        return false;
+    }
+    *index += 1;
+    if(!Host_CliArgToString(arena, argv[*index], out))
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "invalid UTF-8 in value for %s", option);
+        return false;
+    }
+    return true;
+}
+
+function B8
+Host_CliCopyField(char *dst, USize cap, String8 src, const char *option, ErrorStatus *err)
+{
+    if(src.len == 0)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "%s requires a non-empty value", option);
+        return false;
+    }
+    if(src.len >= cap)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "value for %s is too long", option);
+        return false;
+    }
+    Platform_MemCopy(dst, src.data, src.len);
+    dst[src.len] = 0;
+    return true;
+}
+
+function B8
+Host_CliParseU64Range(const char *s, USize len, U64 *out)
+{
+    if(len == 0 || !s)
+    {
+        return false;
+    }
+    U64 value = 0;
+    for(USize i = 0; i < len; i += 1)
+    {
+        char c = s[i];
+        if(c < '0' || c > '9')
+        {
+            return false;
+        }
+        U64 digit = (U64)(c - '0');
+        if(value > (0xFFFFFFFFFFFFFFFFULL - digit) / 10ULL)
+        {
+            return false;
+        }
+        value = value * 10ULL + digit;
+    }
+    *out = value;
+    return true;
+}
+
+function B8
+Host_CliParseF64(const char *s, USize len, F64 *out)
+{
+    if(len == 0 || !s)
+    {
+        return false;
+    }
+    USize i = 0;
+    B8 negative = false;
+    if(s[i] == '+' || s[i] == '-')
+    {
+        negative = (s[i] == '-');
+        i += 1;
+    }
+
+    B8 any_digit = false;
+    F64 value = 0.0;
+    while(i < len && s[i] >= '0' && s[i] <= '9')
+    {
+        value = value * 10.0 + (F64)(s[i] - '0');
+        any_digit = true;
+        i += 1;
+    }
+    if(i < len && s[i] == '.')
+    {
+        i += 1;
+        F64 scale = 0.1;
+        while(i < len && s[i] >= '0' && s[i] <= '9')
+        {
+            value += (F64)(s[i] - '0') * scale;
+            scale *= 0.1;
+            any_digit = true;
+            i += 1;
+        }
+    }
+    if(!any_digit)
+    {
+        return false;
+    }
+    if(i < len && (s[i] == 'e' || s[i] == 'E'))
+    {
+        i += 1;
+        B8 exp_negative = false;
+        if(i < len && (s[i] == '+' || s[i] == '-'))
+        {
+            exp_negative = (s[i] == '-');
+            i += 1;
+        }
+        U64 exponent = 0;
+        B8 exp_digit = false;
+        while(i < len && s[i] >= '0' && s[i] <= '9')
+        {
+            exp_digit = true;
+            if(exponent < 1000ULL)
+            {
+                exponent = exponent * 10ULL + (U64)(s[i] - '0');
+            }
+            i += 1;
+        }
+        if(!exp_digit || exponent > 400ULL)
+        {
+            return false;
+        }
+        for(U64 e = 0; e < exponent; e += 1)
+        {
+            if(exp_negative) value /= 10.0;
+            else value *= 10.0;
+        }
+    }
+    if(i != len)
+    {
+        return false;
+    }
+    if(negative)
+    {
+        value = -value;
+    }
+    if(!isfinite(value))
+    {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+function S32
+Host_CliHexDigit(char c)
+{
+    if(c >= '0' && c <= '9') return (S32)(c - '0');
+    if(c >= 'a' && c <= 'f') return (S32)(c - 'a') + 10;
+    if(c >= 'A' && c <= 'F') return (S32)(c - 'A') + 10;
+    return -1;
+}
+
+function B8
+Host_CliParseProbe(const char *s, USize len, HostCliProbe *out, ErrorStatus *err)
+{
+    USize c1 = 0;
+    while(c1 < len && s[c1] != ',') c1 += 1;
+    if(c1 == len)
+    {
+        goto invalid;
+    }
+    USize c2 = c1 + 1;
+    while(c2 < len && s[c2] != ',') c2 += 1;
+    if(c2 == len)
+    {
+        goto invalid;
+    }
+
+    USize color_start = c2 + 1;
+    USize c3 = color_start;
+    while(c3 < len && s[c3] != ',') c3 += 1;
+    USize color_len = c3 - color_start;
+
+    U64 x = 0;
+    U64 y = 0;
+    if(!Host_CliParseU64Range(s, c1, &x) || x > 0x7FFFFFFFULL)
+    {
+        goto invalid;
+    }
+    if(!Host_CliParseU64Range(s + c1 + 1, c2 - (c1 + 1), &y) || y > 0x7FFFFFFFULL)
+    {
+        goto invalid;
+    }
+    if(color_len != 7 || s[color_start] != '#')
+    {
+        goto invalid;
+    }
+
+    U8 rgb[3] = {};
+    for(U32 i = 0; i < 3; i += 1)
+    {
+        S32 hi = Host_CliHexDigit(s[color_start + 1 + i * 2]);
+        S32 lo = Host_CliHexDigit(s[color_start + 2 + i * 2]);
+        if(hi < 0 || lo < 0)
+        {
+            goto invalid;
+        }
+        rgb[i] = (U8)((hi << 4) | lo);
+    }
+
+    U64 tolerance = 2;
+    if(c3 < len)
+    {
+        if(!Host_CliParseU64Range(s + c3 + 1, len - (c3 + 1), &tolerance) || tolerance > 255ULL)
+        {
+            goto invalid;
+        }
+    }
+
+    out->x = (S32)x;
+    out->y = (S32)y;
+    out->r = rgb[0];
+    out->g = rgb[1];
+    out->b = rgb[2];
+    out->tolerance = (U32)tolerance;
+    return true;
+
+invalid:
+    ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                    "invalid --probe '%.*s' (expected x,y,#RRGGBB[,tol])", (int)len, s);
+    return false;
+}
+
+function B8
+Host_CliParseCommandLine(HostCli *out, ErrorStatus *err)
+{
+    if(!out)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "Host_CliParseCommandLine: invalid output");
+        return false;
+    }
+    Platform_MemZero(out, sizeof(*out));
+    out->fixed_dt = 1.0 / 60.0;
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if(!argv)
+    {
+        ErrorStatus_Set(err, ErrorCode_InvalidArgument, "CommandLineToArgvW failed");
+        return false;
+    }
+    if(argc > 1)
+    {
+        out->any = true;
+    }
+
+    Arena temp = Arena_Alloc(Mebibyte(8), 8);
+    B8 ok = true;
+
+    for(int i = 1; i < argc && ok; i += 1)
+    {
+        String8 arg = {};
+        if(!Host_CliArgToString(&temp, argv[i], &arg))
+        {
+            ErrorStatus_Set(err, ErrorCode_InvalidArgument, "invalid UTF-8 in argument");
+            ok = false;
+            break;
+        }
+
+        if(String8_Equal(arg, S("--headless")))
+        {
+            out->has_headless = true;
+            out->headless = true;
+        }
+        else if(String8_Equal(arg, S("--tab")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--tab", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            if(!Host_CliCopyField(out->tab, sizeof(out->tab), val, "--tab", err))
+            {
+                ok = false;
+                break;
+            }
+            out->has_tab = true;
+        }
+        else if(String8_Equal(arg, S("--frames")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--frames", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            U64 frames = 0;
+            B8 valid = Host_CliParseU64Range((const char *)val.data, val.len, &frames) &&
+                       frames >= 1ULL && frames <= 0xFFFFFFFFULL;
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "--frames expects an integer frame count >= 1");
+                ok = false;
+                break;
+            }
+            out->has_frames = true;
+            out->frames = (U32)frames;
+        }
+        else if(String8_Equal(arg, S("--fixed-dt")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--fixed-dt", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            F64 dt = 0.0;
+            B8 valid = Host_CliParseF64((const char *)val.data, val.len, &dt) &&
+                       dt >= HOST_CLI_FIXED_DT_MIN && dt <= HOST_CLI_FIXED_DT_MAX;
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "--fixed-dt must be between %.4f and %.1f seconds",
+                                (double)HOST_CLI_FIXED_DT_MIN, (double)HOST_CLI_FIXED_DT_MAX);
+                ok = false;
+                break;
+            }
+            out->has_fixed_dt = true;
+            out->fixed_dt = dt;
+        }
+        else if(String8_Equal(arg, S("--exit-after")) || String8_Equal(arg, S("--exit-after-ms")))
+        {
+            const char *opt_name = String8_Equal(arg, S("--exit-after"))
+                                       ? "--exit-after" : "--exit-after-ms";
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, opt_name, &val, err))
+            {
+                ok = false;
+                break;
+            }
+            U64 ms = 0;
+            if(!Host_CliParseU64Range((const char *)val.data, val.len, &ms) ||
+               ms < 1ULL || ms > 0xFFFFFFFFULL)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "%s expects an integer millisecond count >= 1", opt_name);
+                ok = false;
+                break;
+            }
+            out->has_exit_after_ms = true;
+            out->exit_after_ms = (U32)ms;
+        }
+        else if(String8_Equal(arg, S("--auto-screenshot")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--auto-screenshot", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            F64 seconds = 0.0;
+            F64 min_seconds = (F64)APP_CONF_AUTO_SCREENSHOT_SECONDS_MIN;
+            F64 max_seconds = (F64)APP_CONF_AUTO_SCREENSHOT_SECONDS_MAX;
+            B8 valid = Host_CliParseF64((const char *)val.data, val.len, &seconds) &&
+                       seconds >= min_seconds && seconds <= max_seconds;
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "--auto-screenshot must be between %.0f and %.0f seconds",
+                                (double)min_seconds, (double)max_seconds);
+                ok = false;
+                break;
+            }
+            out->has_auto_screenshot = true;
+            out->auto_screenshot_seconds = (F32)seconds;
+        }
+        else if(String8_Equal(arg, S("--screenshot")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--screenshot", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            if(!Host_CliCopyField(out->screenshot, sizeof(out->screenshot), val, "--screenshot", err))
+            {
+                ok = false;
+                break;
+            }
+            out->has_screenshot = true;
+        }
+        else if(String8_Equal(arg, S("--probe")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--probe", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            if(out->probe_count >= HOST_CLI_MAX_PROBES)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "too many --probe arguments (max %u)", (unsigned)HOST_CLI_MAX_PROBES);
+                ok = false;
+                break;
+            }
+            HostCliProbe probe = {};
+            if(!Host_CliParseProbe((const char *)val.data, val.len, &probe, err))
+            {
+                ok = false;
+                break;
+            }
+            out->probes[out->probe_count] = probe;
+            out->probe_count += 1;
+        }
+        else if(String8_Equal(arg, S("--msaa")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--msaa", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            U64 samples = 0;
+            B8 valid = Host_CliParseU64Range((const char *)val.data, val.len, &samples) &&
+                       samples >= (U64)APP_CONF_MSAA_MIN && samples <= (U64)APP_CONF_MSAA_MAX;
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument, "--msaa must be between %d and %d",
+                                (int)APP_CONF_MSAA_MIN, (int)APP_CONF_MSAA_MAX);
+                ok = false;
+                break;
+            }
+            out->has_msaa = true;
+            out->msaa_samples = (U32)samples;
+        }
+        else if(String8_Equal(arg, S("--size")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--size", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            USize sep = 0;
+            while(sep < val.len && val.data[sep] != 'x' && val.data[sep] != 'X') sep += 1;
+            U64 width = 0;
+            U64 height = 0;
+            B8 valid = sep < val.len &&
+                       Host_CliParseU64Range((const char *)val.data, sep, &width) &&
+                       Host_CliParseU64Range((const char *)val.data + sep + 1, val.len - sep - 1, &height) &&
+                       width >= (U64)APP_CONF_WINDOW_WIDTH_MIN && width <= (U64)APP_CONF_WINDOW_WIDTH_MAX &&
+                       height >= (U64)APP_CONF_WINDOW_HEIGHT_MIN && height <= (U64)APP_CONF_WINDOW_HEIGHT_MAX;
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "--size expects WxH with W in [%d..%d], H in [%d..%d]",
+                                (int)APP_CONF_WINDOW_WIDTH_MIN, (int)APP_CONF_WINDOW_WIDTH_MAX,
+                                (int)APP_CONF_WINDOW_HEIGHT_MIN, (int)APP_CONF_WINDOW_HEIGHT_MAX);
+                ok = false;
+                break;
+            }
+            out->has_size = true;
+            out->window_width = (S32)width;
+            out->window_height = (S32)height;
+        }
+        else if(String8_Equal(arg, S("--d3d-driver")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--d3d-driver", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            const char *driver_name = (const char *)val.data;
+            if(Host_StrEqNoCase(driver_name, "auto"))
+            {
+                out->d3d_driver = HostCliDriver_Auto;
+            }
+            else if(Host_StrEqNoCase(driver_name, "hardware"))
+            {
+                out->d3d_driver = HostCliDriver_Hardware;
+            }
+            else if(Host_StrEqNoCase(driver_name, "warp"))
+            {
+                out->d3d_driver = HostCliDriver_Warp;
+            }
+            else
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument,
+                                "--d3d-driver must be auto, hardware or warp");
+                ok = false;
+                break;
+            }
+            out->has_driver = true;
+        }
+        else if(String8_Equal(arg, S("--audio")) || String8_Equal(arg, S("--vsync")))
+        {
+            B8 is_audio = String8_Equal(arg, S("--audio"));
+            const char *opt_name = is_audio ? "--audio" : "--vsync";
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, opt_name, &val, err))
+            {
+                ok = false;
+                break;
+            }
+            B8 valid = val.len == 1 && (val.data[0] == '0' || val.data[0] == '1');
+            if(!valid)
+            {
+                ErrorStatus_Set(err, ErrorCode_InvalidArgument, "%s must be 0 or 1", opt_name);
+                ok = false;
+                break;
+            }
+            B8 enabled = val.data[0] == '1';
+            if(is_audio)
+            {
+                out->has_audio = true;
+                out->audio = enabled;
+            }
+            else
+            {
+                out->has_vsync = true;
+                out->vsync = enabled;
+            }
+        }
+        else if(String8_Equal(arg, S("--log-file")))
+        {
+            String8 val = {};
+            if(!Host_CliNextArg(&temp, argc, argv, &i, "--log-file", &val, err))
+            {
+                ok = false;
+                break;
+            }
+            if(!Host_CliCopyField(out->log_file, sizeof(out->log_file), val, "--log-file", err))
+            {
+                ok = false;
+                break;
+            }
+            out->has_log_file = true;
+        }
+        else if(String8_Equal(arg, S("--no-input")))
+        {
+            out->no_input = true;
+        }
+        else
+        {
+            ErrorStatus_Set(err, ErrorCode_InvalidArgument, "unknown argument '%.*s'",
+                            (int)arg.len, (char *)arg.data);
+            ok = false;
+            break;
+        }
+    }
+
+    Arena_Release(&temp);
+    LocalFree(argv);
+    return ok;
+}
+
+function B8
+Host_CliIsAutomation(const HostCli *cli)
+{
+    if(!cli) return false;
+    B8 automation = cli->headless ||
+                    cli->has_frames ||
+                    cli->has_exit_after_ms ||
+                    cli->has_screenshot ||
+                    cli->probe_count > 0;
+    return automation;
+}
+
+function void
+Host_ApplyCliOverrides(const HostCli *cli, HostSettings *settings)
+{
+    if(!cli || !settings)
+    {
+        return;
+    }
+    if(cli->has_size)
+    {
+        settings->window_width = cli->window_width;
+        settings->window_height = cli->window_height;
+    }
+    if(cli->has_msaa)
+    {
+        settings->msaa_samples = cli->msaa_samples;
+    }
+    if(cli->has_auto_screenshot)
+    {
+        settings->auto_screenshot_seconds = cli->auto_screenshot_seconds;
+    }
+    if(cli->has_audio)
+    {
+        settings->audio = cli->audio;
+    }
+    if(cli->has_vsync)
+    {
+        settings->vsync = cli->vsync;
+    }
+    if(cli->headless)
+    {
+        settings->vsync = false;
+        if(!cli->has_audio)
+        {
+            settings->audio = false;
+        }
+    }
+}
+
+global_var B8 g_host_log_redirected = false;
+
+function B8
+Host_RedirectLogFile(const char *path)
+{
+    if(g_host_log_redirected)
+    {
+        return true;
+    }
+    if(!path || path[0] == '\0')
+    {
+        return false;
+    }
+    FILE *out = freopen(path, "w", stdout);
+    if(!out)
+    {
+        return false;
+    }
+    FILE *err_stream = freopen(path, "a", stderr);
+    if(!err_stream)
+    {
+        return false;
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    g_host_log_redirected = true;
+    return true;
+}
+
+function B8
+Host_SetupLogging(const HostCli *cli)
+{
+    if(cli && cli->has_log_file)
+    {
+        return Host_RedirectLogFile(cli->log_file);
+    }
+    if(g_host.settings.console)
+    {
+        char log_path[MAX_PATH];
+        Platform_Path(log_path, sizeof(log_path), "app_log.txt");
+        return Host_RedirectLogFile(log_path);
+    }
+    return true;
+}
+
+function void
+Host_CloseLog(void)
+{
+    if(!g_host_log_redirected)
+    {
+        return;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    fclose(stdout);
+    fclose(stderr);
+    g_host_log_redirected = false;
+}
+
+function const char *
+Host_CliDriverName(U32 driver)
+{
+    if(driver == (U32)HostCliDriver_Warp) return "warp";
+    if(driver == (U32)HostCliDriver_Hardware) return "hardware";
+    return "auto";
+}
+
+function int
+Host_CliFinalize(const HostCli *cli, int exit_code)
+{
+    if(!cli)
+    {
+        return exit_code;
+    }
+    B8 need_capture = cli->has_screenshot ? true : false;
+    B8 has_probes = cli->probe_count > 0 ? true : false;
+    if(!need_capture && !has_probes)
+    {
+        return exit_code;
+    }
+
+    int result = exit_code;
+    Arena temp = Arena_Alloc(0, 0);
+    U32 width = 0;
+    U32 height = 0;
+    U8 *rgba = null;
+    ErrorStatus err = {};
+    B8 readback_ok = D3D11_ReadbackInternal(&temp, &width, &height, &rgba, &err);
+    if(!readback_ok)
+    {
+        ErrorStatus_AddContext(&err, "Host_CliFinalize");
+        ErrorStatus_Report(&err);
+        Log_WriteF(LogLevel_Error, "[capture] readback failed");
+        if(result == 0)
+        {
+            result = 4;
+        }
+        Arena_Release(&temp);
+        return result;
+    }
+
+    if(need_capture)
+    {
+        int written = stbi_write_png(cli->screenshot, (int)width, (int)height, 4,
+                                     rgba, (int)((USize)width * 4));
+        if(!written)
+        {
+            Log_WriteF(LogLevel_Error, "[capture] failed to write '%s'", cli->screenshot);
+            if(result == 0)
+            {
+                result = 4;
+            }
+        }
+        else
+        {
+            U64 hash = Hash_FNV1A(rgba, (USize)width * (USize)height * 4, 0);
+            Log_WriteF(LogLevel_Info, "[capture] wrote %s %ux%u hash=%016llX",
+                       cli->screenshot, (unsigned)width, (unsigned)height,
+                       (unsigned long long)hash);
+        }
+    }
+
+    if(has_probes)
+    {
+        B8 probe_failed = false;
+        for(U32 i = 0; i < cli->probe_count; i += 1)
+        {
+            const HostCliProbe *probe = &cli->probes[i];
+            B8 in_bounds = probe->x >= 0 && probe->y >= 0 &&
+                           (U32)probe->x < width && (U32)probe->y < height;
+            if(!in_bounds)
+            {
+                Log_WriteF(LogLevel_Error,
+                           "[probe] %d,%d expected=#%02X%02X%02X actual=OOB tol=%u FAIL",
+                           (int)probe->x, (int)probe->y,
+                           (unsigned)probe->r, (unsigned)probe->g, (unsigned)probe->b,
+                           (unsigned)probe->tolerance);
+                probe_failed = true;
+                continue;
+            }
+
+            USize offset = ((USize)probe->y * (USize)width + (USize)probe->x) * 4;
+            U8 ar = rgba[offset + 0];
+            U8 ag = rgba[offset + 1];
+            U8 ab = rgba[offset + 2];
+
+            S32 dr = (S32)ar - (S32)probe->r;
+            if(dr < 0) dr = -dr;
+            S32 dg = (S32)ag - (S32)probe->g;
+            if(dg < 0) dg = -dg;
+            S32 db = (S32)ab - (S32)probe->b;
+            if(db < 0) db = -db;
+            U32 diff = (U32)dr;
+            if((U32)dg > diff) diff = (U32)dg;
+            if((U32)db > diff) diff = (U32)db;
+
+            B8 pass = diff <= probe->tolerance;
+            LogLevel level = pass ? LogLevel_Info : LogLevel_Error;
+            Log_WriteF(level,
+                       "[probe] %d,%d expected=#%02X%02X%02X actual=#%02X%02X%02X tol=%u %s",
+                       (int)probe->x, (int)probe->y,
+                       (unsigned)probe->r, (unsigned)probe->g, (unsigned)probe->b,
+                       (unsigned)ar, (unsigned)ag, (unsigned)ab,
+                       (unsigned)probe->tolerance,
+                       pass ? "PASS" : "FAIL");
+            if(!pass)
+            {
+                probe_failed = true;
+            }
+        }
+        if(probe_failed && result == 0)
+        {
+            result = 3;
+        }
+    }
+
+    Arena_Release(&temp);
+    return result;
+}
+
+function void
+Host_RunDeterministicLoop(HWND hwnd, const HostCli *cli, int *exit_code)
+{
+    F64 fixed_dt = (cli->has_fixed_dt && cli->fixed_dt > 0.0) ? cli->fixed_dt : (1.0 / 60.0);
+    U32 frame_count = 1;
+    if(cli->has_frames)
+    {
+        frame_count = cli->frames;
+    }
+    else if(cli->has_exit_after_ms)
+    {
+        F64 ms_per_frame = fixed_dt * 1000.0;
+        F64 derived = ceil((F64)cli->exit_after_ms / ms_per_frame);
+        if(derived < 1.0) derived = 1.0;
+        if(derived > (F64)0xFFFFFFFFu) derived = (F64)0xFFFFFFFFu;
+        frame_count = (U32)derived;
+    }
+
+    g_host_det = {};
+    g_host_det.deterministic = true;
+    g_host_det.no_input = true;
+    g_host_det.fixed_dt = fixed_dt;
+    g_host_det.frame_count = frame_count;
+    g_host_det.frame_index = 0;
+    g_host_det.fixed_elapsed = 0.0;
+
+    g_platform.running = true;
+    g_platform.start_time = Time_GetTicks();
+    g_host.previous_frame = g_platform.start_time;
+    g_platform.next_game_frame = g_platform.start_time;
+    g_host_loop.needs_frame = true;
+
+    Log_WriteF(LogLevel_Info, "[headless] frames=%u fixed_dt=%.6f",
+               (unsigned)frame_count, (double)fixed_dt);
+
+    B8 device_failure = false;
+    for(U32 i = 0; i < frame_count; i += 1)
+    {
+        MSG msg = {};
+        if(!Platform_PumpMessages(&msg))
+        {
+            break;
+        }
+        if(Host_TakeQuitRequest())
+        {
+            break;
+        }
+
+        Tele_FrameBegin();
+        Host_RenderFrame(true, false);
+        Tele_FrameSetCounters(g_render.render_metrics.draw_calls,
+                              g_render.render_metrics.commands,
+                              g_render.render_metrics.vertices);
+        Tele_FrameEnd();
+
+        if(g_render.device_lost)
+        {
+            device_failure = true;
+            break;
+        }
+        if(Host_TakeQuitRequest())
+        {
+            break;
+        }
+    }
+
+    if(hwnd)
+    {
+        DestroyWindow(hwnd);
+    }
+    g_platform.running = false;
+    if(device_failure && exit_code && *exit_code == 0)
+    {
+        *exit_code = 1;
+    }
+}
+
 int WINAPI
 wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 {
@@ -1074,35 +2099,89 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     Platform_ResolveExeDir();
     Platform_EnableDpiAwareness();
 
+    ErrorStatus cli_err = {};
+    if(!Host_CliParseCommandLine(&g_host_cli, &cli_err))
+    {
+        if(g_host_cli.has_log_file)
+        {
+            Host_RedirectLogFile(g_host_cli.log_file);
+        }
+        String8 cli_msg = ErrorStatus_Message(&cli_err);
+        Log_WriteF(LogLevel_Error, "[cli] %.*s", (int)cli_msg.len, (char *)cli_msg.data);
+        Host_CloseLog();
+        return 2;
+    }
+
     AppConfig app_config = App_Config();
     Host_ResolveConfig(&app_config, &g_host.settings);
-    g_assert_console = g_host.settings.console;
+    Host_ApplyCliOverrides(&g_host_cli, &g_host.settings);
+
+    B8 automation = Host_CliIsAutomation(&g_host_cli);
+    B8 suppress_dialogs = (automation || g_host_cli.any) ? true : false;
+    if(suppress_dialogs)
+    {
+        g_platform_suppress_dialogs = true;
+    }
+    if(suppress_dialogs)
+    {
+        g_assert_console = true;
+    }
+    else
+    {
+        g_assert_console = g_host.settings.console;
+    }
+
+    if(!Host_SetupLogging(&g_host_cli))
+    {
+        fprintf(stderr, "[cli] could not open log file '%s'\n",
+                g_host_cli.has_log_file ? g_host_cli.log_file : "app_log.txt");
+        Host_CloseLog();
+        return 1;
+    }
+    Log_WriteF(LogLevel_Info,
+               "[cli] any=%d headless=%d tab=%s frames=%u fixed_dt=%.6f "
+               "exit_after_ms=%u auto_screenshot=%.3f msaa=%u "
+               "size=%dx%d d3d_driver=%s audio=%d vsync=%d probes=%u screenshot=%s log_file=%s",
+               (int)g_host_cli.any, (int)g_host_cli.headless,
+               g_host_cli.has_tab ? g_host_cli.tab : "default",
+               (unsigned)g_host_cli.frames, (double)g_host_cli.fixed_dt,
+               (unsigned)g_host_cli.exit_after_ms,
+               (double)g_host_cli.auto_screenshot_seconds,
+               (unsigned)g_host.settings.msaa_samples,
+               (int)g_host.settings.window_width, (int)g_host.settings.window_height,
+               Host_CliDriverName((U32)g_host_cli.d3d_driver),
+               g_host_cli.has_audio ? (int)g_host_cli.audio : -1,
+               g_host_cli.has_vsync ? (int)g_host_cli.vsync : -1,
+               (unsigned)g_host_cli.probe_count,
+               g_host_cli.has_screenshot ? g_host_cli.screenshot : "",
+               g_host_cli.has_log_file ? g_host_cli.log_file : "");
+
+    g_host_det = {};
+    g_host_det.no_input = g_host_cli.no_input;
+    g_host_det.deterministic = false;
 
     Theme_SetMode(g_host.settings.theme);
 
-    g_render.ui_scale = (F32)Platform_GetSystemDpi() / 96.0f;
-    if(g_render.ui_scale <= 0.0f)
+    if(g_host_cli.headless)
     {
         g_render.ui_scale = 1.0f;
+    }
+    else
+    {
+        g_render.ui_scale = (F32)Platform_GetSystemDpi() / 96.0f;
+        if(g_render.ui_scale <= 0.0f)
+        {
+            g_render.ui_scale = 1.0f;
+        }
     }
     Render_Configure(g_host.settings.mode, g_host.settings.vsync,
                      g_host.settings.msaa_samples, g_host.settings.depth_stencil,
                      g_host.settings.virtual_aspect_ratio,
                      g_host.settings.virtual_reference_height);
+    Render_SetHeadless(g_host_cli.headless ? true : false);
+    Render_SetDriver((RenderDriver)g_host_cli.d3d_driver);
 
     Time_Init();
-
-    if(g_host.settings.console)
-    {
-        // No console window: assertions and diagnostics go to a log file next
-        // to the executable (the process' working directory). With console off,
-        // assertion failures are shown in a Windows dialog instead.
-        char log_path[MAX_PATH];
-        Platform_Path(log_path, sizeof(log_path), "app_log.txt");
-        freopen(log_path, "w", stdout);
-        freopen(log_path, "a", stderr);
-        setvbuf(stdout, NULL, _IONBF, 0);
-    }
 
     g_host.persist = Arena_Alloc(0, 0);
     g_host.frame = Arena_Alloc(0, 0);
@@ -1164,6 +2243,26 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         else
         {
             g_platform.hwnd = hwnd;
+            if(g_host_cli.headless)
+            {
+                RECT client = {};
+                GetClientRect(hwnd, &client);
+                LONG client_w = client.right - client.left;
+                LONG client_h = client.bottom - client.top;
+                B8 client_matches = client_w == (LONG)g_host.settings.window_width &&
+                                    client_h == (LONG)g_host.settings.window_height;
+                if(!client_matches)
+                {
+                    RECT fixed_rect = {0, 0,
+                                       (LONG)g_host.settings.window_width,
+                                       (LONG)g_host.settings.window_height};
+                    AdjustWindowRect(&fixed_rect, WS_OVERLAPPEDWINDOW, FALSE);
+                    SetWindowPos(hwnd, NULL, 0, 0,
+                                 fixed_rect.right - fixed_rect.left,
+                                 fixed_rect.bottom - fixed_rect.top,
+                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
         }
     }
 
@@ -1225,7 +2324,7 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
 
-    if(startup_ok)
+    if(startup_ok && !g_host_cli.headless)
     {
         Tele_PushScope("Window.Show");
         ShowWindow(hwnd, show_cmd);
@@ -1245,16 +2344,33 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
     if(startup_ok)
     {
+    if(g_host_cli.headless)
+    {
+        Host_RunDeterministicLoop(hwnd, &g_host_cli, &exit_code);
+    }
+    else
+    {
     g_platform.running = true;
     g_platform.start_time = Time_GetTicks();
     g_host.previous_frame = g_platform.start_time;
     g_platform.next_game_frame = g_platform.start_time;
     g_host_loop.needs_frame = true;
 
+    U32 frame_limit = g_host_cli.has_frames ? g_host_cli.frames : 0;
+    U32 frames_rendered = 0;
+    B8 has_ms_limit = g_host_cli.has_exit_after_ms ? true : false;
+    F64 ms_limit = (F64)g_host_cli.exit_after_ms;
+
     B8 game_mode = (g_host.settings.mode == HostMode_Game);
 
     while(g_platform.running)
     {
+        if(has_ms_limit && (F64)Time_GetElapsedMilliseconds() >= ms_limit)
+        {
+            g_platform.running = false;
+            DestroyWindow(hwnd);
+            break;
+        }
         if(game_mode)
         {
             // GAME mode: continuous frames at the configured rate. Clear the
@@ -1290,17 +2406,35 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             // minimized there is nothing to draw: only wait for messages.
             if(!g_host_loop.needs_frame)
             {
+                U64 now_ms = Time_GetElapsedMilliseconds();
+                DWORD remaining_wait = INFINITE;
+                if(has_ms_limit)
+                {
+                    F64 remaining = ms_limit - (F64)now_ms;
+                    if(remaining <= 0.0)
+                    {
+                        remaining_wait = 0;
+                    }
+                    else if(remaining >= 4294967294.0)
+                    {
+                        remaining_wait = 0xFFFFFFFEu;
+                    }
+                    else
+                    {
+                        remaining_wait = (DWORD)(remaining + 0.999);
+                    }
+                }
+
                 if(IsIconic(hwnd))
                 {
-                    MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    MsgWaitForMultipleObjectsEx(0, NULL, remaining_wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 }
                 else
                 {
-                    U64 now_ms = Time_GetElapsedMilliseconds();
                     U32 wake_ms = App_NextWakeMs(now_ms);
                     if(wake_ms == HOST_WAKE_NEVER_MS)
                     {
-                        MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                        MsgWaitForMultipleObjectsEx(0, NULL, remaining_wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     }
                     else if(wake_ms == 0)
                     {
@@ -1308,7 +2442,12 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
                     }
                     else
                     {
-                        DWORD wait_result = MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)wake_ms,
+                        DWORD wait_ms = (DWORD)wake_ms;
+                        if(has_ms_limit && remaining_wait < wait_ms)
+                        {
+                            wait_ms = remaining_wait;
+                        }
+                        DWORD wait_result = MsgWaitForMultipleObjectsEx(0, NULL, wait_ms,
                                                                         QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                         if(wait_result == WAIT_TIMEOUT)
                         {
@@ -1321,6 +2460,12 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
             // Keep the cached timestamp fresh for platform callbacks such as
             // WM_CLOSE, which can run while no frame has been built recently.
             g_host_loop.now_ms = Time_GetElapsedMilliseconds();
+            if(has_ms_limit && (F64)g_host_loop.now_ms >= ms_limit)
+            {
+                g_platform.running = false;
+                DestroyWindow(hwnd);
+                break;
+            }
 
             // Input transitions belong to the frame that consumes them: clear
             // them only right before pumping, never while idling or after the
@@ -1378,6 +2523,11 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
 
         Tele_FrameBegin();
         Host_RenderFrame(continuous, sync_present);
+        frames_rendered += 1;
+        if(frame_limit > 0 && frames_rendered >= frame_limit)
+        {
+            Host_RequestQuit();
+        }
         if(Host_TakeQuitRequest())
         {
             DestroyWindow(hwnd);
@@ -1400,6 +2550,10 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         {
             g_host_loop.needs_frame = true;
         }
+        if(frame_limit > 0 && frames_rendered < frame_limit)
+        {
+            g_host_loop.needs_frame = true;
+        }
 
         if(game_mode)
         {
@@ -1417,7 +2571,21 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
         }
     }
 
-    exit_code = (int)msg.wParam;
+    if(exit_code == 0 && msg.message == WM_QUIT)
+    {
+        exit_code = (int)msg.wParam;
+    }
+    if(exit_code == 0 && g_render.device_lost)
+    {
+        exit_code = 1;
+    }
+    }
+    }
+
+    if(startup_ok && exit_code == 0 &&
+       (g_host_cli.has_screenshot || g_host_cli.probe_count > 0))
+    {
+        exit_code = Host_CliFinalize(&g_host_cli, exit_code);
     }
 
     Tele_ShutdownBegin();
@@ -1446,5 +2614,6 @@ wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd)
     }
 
     Tele_ShutdownEnd();
+    Host_CloseLog();
     return exit_code;
 }

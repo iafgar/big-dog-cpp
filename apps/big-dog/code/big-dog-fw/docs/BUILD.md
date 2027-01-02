@@ -14,7 +14,15 @@ aparte en la misma invocación de `cl` (`/MP`).
 - `apps/big-dog/build.bat`: wrapper estable que solo define el source, output y
   directorio de build de la app y llama al script del framework.
 - `apps/big-dog/test.bat`: wrapper que compila y corre los tests usando el mismo
-  script del framework (mismos flags e includes).
+  script del framework (mismos flags e includes). Sigue siendo solo CPU y no
+  invoca tests GPU.
+- `apps/big-dog/test_gpu.bat`: test GPU opt-in (smoke headless con WARP). Compila
+  `framework.exe` y `tests/png_diff_test.cpp`, corre el tab 3D oculto con
+  `--headless --frames 30 --msaa 1 --size 1280x720 --d3d-driver warp`, valida
+  exit code/log/screenshot y un probe. Artefactos en `BUILD.out/gpu_artifacts/`.
+  Si existe `tests/golden/tab3d_1280x720.png` compara con `png_diff_test.exe`
+  (`--tol 2 --max-bad-pixels 0`); `/update-golden` copia la captura actual al
+  golden. No se ejecuta desde `test.bat`.
 
 Actualizar el framework = reemplazar `big-dog-fw/` (código, deps, docs y build). No hay
 que tocar `build.bat`, `test.bat` ni `main.cpp` de la app salvo que cambie la app.
@@ -35,11 +43,14 @@ Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
 
 - Compilación: las implementaciones de deps se incluyen desde `fw.h`
   (`STB_IMAGE_IMPLEMENTATION`, `STB_IMAGE_WRITE_IMPLEMENTATION`,
-  `JSON_IMPLEMENTATION`). La excepción es
+  `JSON_IMPLEMENTATION`) o desde el propio header de módulo como `audio.h`
+  (`DR_MP3_IMPLEMENTATION`) y `gltf.h` (`CGLTF_IMPLEMENTATION`, `deps/cgltf/`).
+  La excepción es
   FreeType: `build.bat` compila `deps/freetype/ft2_single.c` como TU C aparte en la
   misma invocación de `cl` (`/MP`) y lo linkea. Agregar una dep nueva es agregar su
-  carpeta en `deps/`, incluir su implementación en `fw.h` y su header de módulo en el
-  orden correcto (o sumar un TU C como FreeType si es cara de compilar).
+  carpeta en `deps/`, incluir su implementación en `fw.h` (o en su header de módulo)
+  y su header de módulo en el orden correcto (o sumar un TU C como FreeType si es
+  cara de compilar).
 - Include dirs: los `/I` de deps vendorizadas (hoy FreeType) viven en
   `big-dog-fw/build.bat`.
 - Librerías del sistema: se declaran con `#pragma comment(lib, "...")` en el header que
@@ -52,7 +63,8 @@ Argumentos: `run`, `/silent`, `/no-time`, `/no-cls`.
   (`AppConfig`, ver `HOST.md`).
 
 Deps propias: `deps/json.h` es un parser/DOM/writer JSON standalone
-(header-only, allocator custom); ver `JSON.md`.
+(header-only, allocator custom); ver `JSON.md`. `deps/cgltf/` (v1.15, MIT) es el
+loader single-header de glTF/GLB; ver `GLTF.md`.
 
 ## 4. Audio
 

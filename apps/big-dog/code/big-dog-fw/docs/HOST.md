@@ -106,3 +106,73 @@ warning.
 - El host reporta errores de inicialización con log + diálogo + exit code.
 - `App_ProcessInput`, `App_Update`, `App_DrawFrame`, `App_OnCloseRequest`,
   `App_NextWakeMs` y `App_Shutdown` no pueden fallar por contrato.
+
+## 6. CLI, modo headless y captura determinista
+
+`g_host_cli` (`HostCli` en `host.h`) se parsea al inicio con
+`CommandLineToArgvW`. Un `HostCli` zero-initialized significa GUI normal sin
+overrides. Los argumentos desconocidos, valores faltantes o fuera de rango son
+error de uso (exit code 2). Precedencia: defaults de `config.h` -> `AppConfig` ->
+`Host_ResolveConfig` -> overrides CLI.
+
+| Flag | Descripción |
+|---|---|
+| `--headless` | Sin ventana visible; ventana oculta con cliente fijo, `ui_scale=1`, sin input, sin sleep/waitable/vsync/present. |
+| `--tab <polygons\|audio\|3d>` | Tab inicial del demo (`2d`/`0`, `audio`/`1`, `3d`/`2`); desconocido falla en `App_Init` (exit 1). |
+| `--frames N` | Corre exactamente `N` frames (determinista en headless). |
+| `--fixed-dt <sec>` | Paso fijo en headless; default `1/60`; rango `0.0001..10`. |
+| `--exit-after <ms>` / `--exit-after-ms <ms>` | Límite en milisegundos. En headless deriva `frames = ceil(ms / (fixed_dt*1000))`; en GUI normal termina al vencer y acorta el wait de idle. |
+| `--auto-screenshot <sec>` | Segundos (0..3600; `0` válido) para screenshot automático. |
+| `--screenshot <path>` | PNG de captura final; ruta relativa al CWD o absoluta (no se antepone el exe dir). |
+| `--probe x,y,#RRGGBB[,tol]` | Repetible (máx. 16); `tol` default 2. Verifica el píxel RGBA8 del target interno. |
+| `--msaa <1..8>` | Override de `msaa_samples` (validado contra `APP_CONF_MSAA_*`). |
+| `--size <W>x<H>` | Override de tamaño de ventana/cliente (validado contra `APP_CONF_WINDOW_*`). |
+| `--d3d-driver <auto\|hardware\|warp>` | Driver D3D11; `warp` no hace fallback a hardware. Se loguea el driver real. |
+| `--audio <0\|1>` | Override de audio; en headless el default es off salvo `--audio 1`. |
+| `--vsync <0\|1>` | Override de vsync (en headless siempre off). |
+| `--log-file <path>` | Redirige stdout/stderr al path explícito (CWD-relativo o absoluto); si falta se mantiene `app_log.txt` en el exe dir cuando `console` está on. |
+| `--no-input` | Descarta mensajes de input y fuerza snapshot de input neutro. |
+
+En modo automatización (headless o `--frames`/`--exit-after`/`--screenshot`/
+`--probe`, y en general cualquier invocación con argumentos CLI) se suprime
+`Platform_ErrorDialog` (`g_platform_suppress_dialogs`) y se fuerza
+`g_assert_console = true` para que ningún diálogo bloquee el proceso.
+
+`--headless` usa `Host_RunDeterministicLoop`: sin `--frames` ni
+`--exit-after-ms` corre 1 frame; bombea solo mensajes pendientes y renderiza con
+`dt = fixed_dt`, `elapsed_seconds = (frame_index + 1) * fixed_dt`, `now_ms`
+derivado y sin leer reloj/input del OS. El present/blit de display se saltea
+después de resolver MSAA en `internal_texture` (el swapchain se sigue creando
+sobre la ventana oculta). Al finalizar el loop, antes de liberar D3D,
+`Host_CliFinalize` hace readback (`D3D11_ReadbackInternal`, copia staging a un
+buffer RGBA8 tight en arena), escribe `--screenshot` con `stbi_write_png` y
+evalúa los probes sobre esos mismos bytes:
+
+- Captura: loguea `[capture] wrote <path> <W>x<H> hash=<FNV1a64>`.
+- Probe: loguea `[probe] x,y expected=#RRGGBB actual=#RRGGBB tol=N PASS|FAIL`
+  (o `actual=OOB` si está fuera de rango); diff máximo por canal <= `tol`.
+
+`D3D11_SaveScreenshot(path)` devuelve `B8` y usa el mismo readback; F12 y
+`auto_screenshot_seconds` loguean el fallo si no se pudo escribir.
+
+### Exit codes
+
+| Código | Significado |
+|---|---|
+| 0 | Éxito. |
+| 1 | Fallo de startup, `App_Init`, runtime o device D3D11 perdido. |
+| 2 | Error de parseo/uso de CLI (flag desconocido, valor inválido/faltante, rango). |
+| 3 | Probe mismatch. |
+| 4 | Fallo de captura (readback/escritura PNG). Si hay mismatch y fallo de captura a la vez, prevalece 4; si ya había un error 1 se preserva. |
+
+### Caveats de determinismo
+
+- El render headless sigue necesitando una estación de escritorio/Win32 válida
+  para crear la ventana oculta y el device D3D11 (no es un backend offscreen
+  puro). Para CI sin GPU usar `--d3d-driver warp`.
+- El DPI se fuerza a 1 en headless y se recomienda `--msaa 1` para capturas
+  reproducibles; MSAA >1 depende del resolve del driver.
+- El timestep fijo y el input cero hacen determinista el estado de la app, pero
+  diferencias de driver/GPU (WARP vs hardware), versión de fuente o DPI de
+  sistema pueden cambiar píxeles. Para goldens usar siempre WARP y el mismo
+  tamaño/fuentes.

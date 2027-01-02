@@ -3,6 +3,8 @@
 Documenta cómo funciona la capa de render 2D: `render2d.h` construye una lista de
 geometría (`R_DrawList`) en CPU y el backend D3D11 de `render_d3d11.h`
 (`D3D11_DrawDrawList`) la consume. La carga/medición de fuentes vive en `font.h`.
+El renderer 3D mínimo (`render3d.h`, pase previo a la UI) está documentado en
+[`RENDER3D.md`](RENDER3D.md).
 
 > **Nota sobre telemetry:** `telemetry.h` y las métricas que dependen de él (`R_Metrics`,
 > scopes `Tele_*`, captura CSV) son **temporales** y en breve se van a reemplazar. La
@@ -197,13 +199,36 @@ interna de FreeType vive en un pool respaldado por el arena del proyecto
 ### `R_Texture` y ciclo de vida
 
 - `R_Texture { void *srv; void *sampler; U32 width, height; }`. La app usa el borde
-  agnóstico `R_TextureFromPixels`, `R_TextureFromImageMemory` y `R_TextureRelease`
-  (declarados en `render2d.h`), implementados sobre el backend en `render_d3d11.h`:
-  - `D3D11_TextureFromPixels(pixels, width, height, nearest, &out, &err)`: crea textura
-    RGBA8, SRV y sampler (point si `nearest`, linear si no; address CLAMP).
-  - `D3D11_TextureLoadImage(path, nearest, &out, &err)`: carga imagen (PNG vía
-    stb_image) y delega en `FromPixels`.
-  - `D3D11_TextureRelease(&tex)`: libera sampler y SRV.
+  agnóstico declarado en `render2d.h` e implementado en `render_d3d11.h`:
+  - `R_TextureFromPixelsEx(pixels, width, height, options, &out, &err)` y
+    `R_TextureFromImageMemoryEx(bytes, size, options, &out, &err)` crean textura + SRV +
+    sampler con `R_TextureOptions` (`texture.h`, incluido por `render2d.h`).
+  - Wrappers legacy: `R_TextureFromPixels`, `R_TextureFromPixelsRepeat`,
+    `R_TextureFromImageMemory` mapean con `R_TextureOptionsFromLegacy(nearest, repeat)`:
+    filtros linear/nearest, wrap clamp/repeat, color Space sRGB, sin mips ni anisotropía.
+  - `D3D11_TextureLoadImage(path, nearest, &out, &err)` carga imagen (PNG vía stb_image) y
+    delega en el camino legacy; `D3D11_TextureRelease(&tex)` / `R_TextureRelease(&tex)`
+    liberan sampler y SRV.
+- `R_TextureOptions` (zero-init = linear/linear/mip linear, clamp/clamp, sRGB, sin mips,
+  sin anisotropía): `min_filter`/`mag_filter` (`Linear`/`Nearest`), `mip_filter`
+  (`Linear`/`Nearest`), `wrap_u`/`wrap_v` (`Clamp`/`Repeat`/`Mirror`), `color_space`
+  (`Srgb`/`Linear`), `generate_mipmaps`, `anisotropic` y `max_anisotropy` (0/omitido usa 8,
+  clamp 1..16).
+- Creación D3D11 (`D3D11_TextureFromPixelsOptions`):
+  - Textura inmutable (`MipLevels = levels`, `ArraySize = 1`, `SampleDesc.Count = 1`)
+    con formato `R8G8B8A8_UNORM_SRGB` para `Srgb` o `R8G8B8A8_UNORM` para `Linear`
+    (D3D11 no permite crear un SRV `_SRGB` sobre un recurso tipado `UNORM`, así que el
+    formato del recurso sigue a `color_space`). Si `generate_mipmaps`, se genera la
+    cadena CPU con `R_TextureDownsampleRGBA8` (box 2×2 con clamp de bordes impares;
+    decodifica/recodifica sRGB por canal según `color_space`, alpha lineal) y se sube
+    hasta 15 subrecursos; el buffer temporal se libera después del upload.
+  - SRV con el mismo formato que el recurso (`_SRGB` decodifica y filtra/mipea en lineal;
+    `UNORM` deja bytes crudos); `MostDetailedMip = 0`, `MipLevels = levels`.
+  - Sampler: `AddressU/V` según `wrap_u/v` (CLAMP/WRAP/MIRROR), `AddressW = CLAMP`;
+    `Filter` mapea las combinaciones min/mag/mip a `D3D11_FILTER_*` o
+    `D3D11_FILTER_ANISOTROPIC` si `anisotropic`; `MinLOD = 0`, `MaxLOD = FLT_MAX`,
+    `MipLODBias = 0`. Errores de creación liberan textura/SRV/sampler/mips y reportan
+    `ErrorStatus`.
 - El sampler viaja **dentro** de `R_Texture`: la UI usa linear y los sprites pixel art
   pueden usar nearest sin cambiar el pipeline. El backend bindea `srv` + `sampler` por
   comando cuando cambia la textura.
@@ -218,11 +243,13 @@ interna de FreeType vive en un pool respaldado por el arena del proyecto
   Render_UiScale()`) y `R_DrawList.pixel_scale` escala el scissor en el backend. El
   ratón se convierte a lógico con `Render_DisplayToRender`. Al cambiar de DPI se
   actualiza `g_render.ui_scale` y `TT_FontAtlasSetScale` (resetea caché de glifos).
-- El target interno es `R8G8B8A8_UNORM_SRGB`: el shader de UI convierte colores sRGB a
-  lineal en el vertex shader y las muestras de textura en el pixel shader; el blend ocurre
-  en lineal y el hardware escribe sRGB. El blit convierte lineal→sRGB antes de escribir
-  en el back buffer UNORM. Los glifos son cobertura pura (`tex_weight = 2`), así que su
-  alpha se compone en lineal sin parches de contraste.
+- El target interno es `R8G8B8A8_UNORM_SRGB`: el shader de UI convierte colores de
+  vértice sRGB a lineal en el vertex shader; las muestras de textura ya llegan lineales
+  desde el SRV `_SRGB` (o crudas si la textura es `Linear`), sin decodificación manual en
+  el pixel shader. El blend ocurre en lineal y el hardware escribe sRGB. El blit
+  convierte lineal→sRGB antes de escribir en el back buffer UNORM. Los glifos son
+  cobertura pura (`tex_weight = 2`), así que su alpha se compone en lineal sin parches de
+  contraste.
 - Con `msaa_samples` configurado en `AppConfig` (default `APP_CONF_MSAA_DEFAULT=1`), el
   render target interno usa MSAA en color. El depth/stencil target es opcional:
   `depth_stencil` en `AppConfig` (default off,
@@ -292,7 +319,9 @@ Un backend alternativo (Vulkan/GL/Metal) debe:
   de sprites ni merge de comandos.
 - El texto se trunca geométricamente con `...`; el clipping duro es por scissor
   (`R_SetClip`).
-- No hay mipmaps explícitos en el pipeline de UI (sampler linear con `MaxLOD` alto).
+- El pipeline de UI no genera mipmaps por defecto (sampler linear con `MaxLOD` alto); las
+  texturas creadas con `R_TextureOptions.generate_mipmaps` usan la cadena CPU generada al
+  subirlas. Sin LOD bias, UV transform ni texturas comprimidas/arrays.
 - `R_Metrics`/tiempos dependen de telemetry, que es **temporal** y se reemplazará.
 - La memoria de `R_DrawList` y de sus arrays crece en el arena del frame y se descarta al
   resetearlo.
