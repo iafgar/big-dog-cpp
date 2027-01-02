@@ -155,6 +155,8 @@ typedef struct GLTF_Mesh
     GLTF_SamplerInfo base_color_sampler; // meaningful when has_base_color_texture
     U32 skin_index;            // GLTF_Model.skins index when skinned
     GLTF_VertexSkin *skin_vertices; // one per vertex when skinned
+    Vec3F32 emissive;          // linear rgb: emissiveFactor * emissiveStrength
+    B8 has_emissive;           // true when any emissive component is > 0
 } GLTF_Mesh;
 
 typedef struct GLTF_Model
@@ -1184,6 +1186,8 @@ GLTF_ConvertPrimitive(Arena *arena, const cgltf_primitive *primitive,
     B8 unlit = false;
     GLTF_AlphaMode alpha_mode = GLTF_AlphaMode_Opaque;
     F32 alpha_cutoff = 0.5f;
+    Vec3F32 emissive = V3(0.0f, 0.0f, 0.0f);
+    B8 has_emissive = false;
     if(primitive->material)
     {
         const cgltf_material *material = primitive->material;
@@ -1193,6 +1197,23 @@ GLTF_ConvertPrimitive(Arena *arena, const cgltf_primitive *primitive,
         unlit = material->unlit != 0;
         alpha_mode = GLTF_MapAlphaMode(material->alpha_mode);
         alpha_cutoff = material->alpha_cutoff;
+
+        F32 emissive_strength = 1.0f;
+        B8 has_emissive_strength_ext = material->has_emissive_strength != 0;
+        if(has_emissive_strength_ext)
+        {
+            emissive_strength = material->emissive_strength.emissive_strength;
+        }
+        const cgltf_float *emissive_factor = material->emissive_factor;
+        F32 emissive_r = emissive_factor[0] * emissive_strength;
+        F32 emissive_g = emissive_factor[1] * emissive_strength;
+        F32 emissive_b = emissive_factor[2] * emissive_strength;
+        B8 emissive_nonzero = emissive_r > 0.0f || emissive_g > 0.0f || emissive_b > 0.0f;
+        if(emissive_nonzero)
+        {
+            emissive = V3(emissive_r, emissive_g, emissive_b);
+            has_emissive = true;
+        }
         if(!GLTF_LoadBaseColorTexture(arena,
                                       &material->pbr_metallic_roughness.base_color_texture,
                                       out, err))
@@ -1213,6 +1234,8 @@ GLTF_ConvertPrimitive(Arena *arena, const cgltf_primitive *primitive,
     out->alpha_cutoff = alpha_cutoff;
     out->skin_index = skinned ? skin_index : 0u;
     out->skin_vertices = skin_vertices;
+    out->emissive = emissive;
+    out->has_emissive = has_emissive;
     return true;
 }
 

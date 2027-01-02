@@ -763,6 +763,9 @@ DemoUI_Build(void)
                 UI_Checkbox(&g_demo3d.elephant_walk, S("Animar elefante"));
                 UI_Checkbox(&g_demo3d.use_point_lights, S("Point lights"));
                 UI_Checkbox(&g_demo3d.use_noise, S("Perlin noise"));
+                UI_Checkbox(&g_demo3d.use_specular, S("Specular"));
+                UI_Checkbox(&g_demo3d.use_normal_debug, S("Normal debug"));
+                UI_Checkbox(&g_demo3d.use_fog, S("Niebla"));
                 UI_Checkbox(&g_demo3d.show_grid, S("Grilla"));
                 UI_Checkbox(&g_demo3d.show_axes, S("Ejes"));
                 UI_Checkbox(&g_demo3d.show_edges, S("Aristas"));

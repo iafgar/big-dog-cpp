@@ -76,6 +76,51 @@ D3D11 / target sRGB         se dibuja antes del pase 2D/UI
   `DoubleSided` desactiva backface culling; `Transparent` activa blending
   (`alpha_blend`) y escribe depth off. El cutoff viaja en `extra_params.z` del
   constant buffer.
+- Extensiones de material (bits nuevos `1u<<6..1u<<8`, sin renumerar los
+  anteriores; campos agregados al final de `R3D_Material` con cero = apagado):
+  - `R3D_MaterialFlag_Specular` (`specular_color` + `shininess`, default `32` si
+    `shininess <= 0`; helper `R3D_MaterialPhong(color, specular, shininess)`):
+    Blinn-Phong aditivo para la directional y cada point light:
+    `pow(saturate(dot(N,H)), shininess) * spec_color * light_color * ndl` con
+    `H = normalize(L + V)`, `V = normalize(camera_pos - world_pos)`. El color
+    especular sigue el espacio de `color` (`LinearColor` → crudo, si no
+    `SrgbToLinear`); la directional incluye `light_color.a` y las point lights
+    usan atenuación e intensidad. No se divide por PI y el highlight no se
+    multiplica por el albedo. `spec_color`/shininess se limpian a cero si el
+    flag no está (en `R3D_PushGPUMesh`).
+  - `R3D_MaterialFlag_Emissive` (`emissive` + `emissive_intensity`, default `1`
+    si `<= 0`): suma `emissive * intensity` después del lit; se ignora si
+    `Unlit` está activo (resuelve a cero en `R3D_PushGPUMesh`). Mismo espacio
+    de color que `Specular`.
+  - `R3D_MaterialFlag_NormalDebug` (helper `R3D_MaterialNormalDebug(color)`):
+    después de base color/textura y alpha discard, transforma la normal a view
+    space con las filas de `dl->view`, la invierte si es back face y escribe
+    `SrgbToLinear(vn * 0.5 + 0.5)` con `color.a` (el target es sRGB, por lo que
+    el PNG resultante guarda `0.5 + 0.5*n` directo). Saltea noise, luces,
+    emissive y fog.
+  - `R3D_Cmd` resuelve `specular_color/shininess/emissive/emissive_intensity`
+    al hacer push; `R3D_PushGPUMesh` no cambia el orden de los flags
+    existentes. `R3D_Begin` guarda `dl->view = identidad` y `R3D_SetCamera`
+    almacena la view recibida.
+- Fog simple por escena (zero-init `has_fog == false` = sin fog):
+  `R3D_SetFogLinear(dl, color, start, end)` (modo 1; si `end <= start` se
+  clampea `end = start + 1e-3`), `R3D_SetFogExp2(dl, color, density)` (modo 2;
+  `density` negativa se clampea a 0) y `R3D_ClearFog(dl)`. `fog_color` es sRGB
+  como luces/materiales. Factores CPU: `R3D_FogFactorLinear(dist, start, end) =
+  saturate((end - dist) / (end - start))` y `R3D_FogFactorExp2(dist, density) =
+  saturate(exp(-(density * dist)^2))` (mismas fórmulas que three.js). En el
+  shader el fog se aplica después de lit/emissive a todos los draws 3D
+  (incluidos unlit y líneas), con `dist = length(camera_pos - world_pos)`:
+  `lerp(SrgbToLinear(fog_color.rgb), lit_color, f)`; `NormalDebug` lo saltea y
+  el alpha no cambia.
+- Constant buffer 3D (`Mesh3DConstants` / `D3D11_Mesh3DConstants`, 544 bytes,
+  `static_assert` de tamaño): después de `extra_params` (offset 400) agrega en
+  orden `camera_pos`, `view_row0/1/2`, `specular_color` (rgb, a=shininess),
+  `emissive_color` (rgb, a=intensidad), `params2` (x specular, y emissive, z
+  normal debug, w sin uso/0) y `fog_color`/`fog_params` (x modo 0/1/2, y start,
+  z end, w density). Las filas de view se suben desde la `Mat4F32` column-major
+  (`row0 = m[0],m[4],m[8]`, etc.); los colores de material respetan
+  `params.w` (`LinearColor`).
 - UVs usan la convención de textura D3D (`v=0` arriba). Las texturas usan
   `R_TextureOptions` (`texture.h`): SRV `_SRGB` para texturas sRGB (el hardware
   decodifica y filtra/mipea en lineal; el shader ya no llama `SrgbToLinear` sobre
@@ -122,7 +167,7 @@ D3D11 / target sRGB         se dibuja antes del pase 2D/UI
   sucesivas.
 - `R_Vertex`/`R_DrawList` 2D no cambian. El pase 3D usa su propio vertex layout
   (`pos3 + normal3 + uv2 + color4` = 48 bytes), índice U16 y un constant buffer
-  de 400 bytes actualizado por draw.
+  de 544 bytes actualizado por draw.
 - Topología: `R3D_Topology_Triangles = 0` (default por zero-init) y
   `R3D_Topology_Lines = 1` (lista de segmentos independientes, `LINELIST`). El
   índice debe ser múltiplo de 3 o de 2 respectivamente y mínimo 3/2;
@@ -231,13 +276,19 @@ R3D_GPUMeshRelease(&mesh);
   (sRGB, wrap/filtros/mips del sampler glTF; si falla sólo loguea warning y
   sigue con vertex/base color). La metadata glTF se mapea
   a `R3D_Material`: `LinearColor`, `Unlit`, `DoubleSided`, `Textured`,
-  `AlphaTest` + `alpha_cutoff` (`Mask`) y `Transparent` (`Blend`). Si falla la
+  `AlphaTest` + `alpha_cutoff` (`Mask`) y `Transparent` (`Blend`); si
+  `mesh->has_emissive` agrega `Emissive` con `mesh->emissive` (lineal, strength
+  ya plegada) e `emissive_intensity = 1`. Si falla la
   carga GLB o la creación de alguna malla GPU, el modelo queda no cargado y se
   liberan las mallas parciales. También hay cubo texturizado con checker
   procedural, esfera, piso, tres point lights de colores orbitando, modulación
   Perlin y cámara orbital con paso fijo (`DEMO3D_FIXED_STEP`). Se muestra en la
   pestaña "Escena 3D" (`g_demo_main_tab == 2`); "Animar", "Animar elefante",
-  "Point lights" y "Perlin noise" permiten pausar/cambiar el demo. Para el
+  "Point lights" y "Perlin noise" permiten pausar/cambiar el demo. Los toggles
+  "Specular" (default on; `R3D_MaterialPhong` en esfera y flag Specular en el
+  cubo; los GLB quedan Lambert), "Normal debug" (default off; agrega el flag a
+  esfera/cubo) y "Niebla" (default off; `R3D_SetFogLinear` con color y rango de
+  escena) se agregan al sidebar sin tocar cámara/picking/skinning. Para el
   elefante, tras cargarlo se prepara `GLTF_Pose`, se busca `Walk` (fallback
   índice 0), y se reservan matrices de joints + vértices skinned en el arena de
   assets; cada frame `Demo3D_UpdateElephant(sim_time)` evalúa la pose (animación
@@ -335,9 +386,10 @@ R3D_GPUMeshRelease(&mesh);
   ni `Points`, sin stipple/dashes. `R3D_MakeEdges` usa soldadura O(n²) con
   tolerancia fija `1e-4` pensada para mallas de demo chicas; no es un weld
   general para modelos GLB grandes.
-- Un directional light + ambiente + hasta 4 point lights sin sombras; sin
-  specular/PBR.
+- Un directional light + ambiente + hasta 4 point lights sin sombras; Phong
+  specular/emissive son extensiones simples por material (no PBR ni tone
+  mapping; tone mapping queda diferido).
 - Los draw commands no hacen batching por material/estado todavía: cada malla
   es un draw call con su propio update de constant buffer.
 - `D3D11_Mesh3DConstants` debe mantenerse en sync con `Mesh3DConstants` del
-  HLSL (hay `static_assert` de tamaño 400 bytes).
+  HLSL (hay `static_assert` de tamaño 544 bytes).

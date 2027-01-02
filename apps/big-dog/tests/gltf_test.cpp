@@ -66,6 +66,10 @@ CheckMeshBasics(const GLTF_Mesh *mesh)
     Check(mesh->base_color_sampler.wrap_t == GLTF_WrapMode_Repeat);
     Check(mesh->base_color_sampler.min_filter == GLTF_FilterMode_Undefined);
     Check(mesh->base_color_sampler.mag_filter == GLTF_FilterMode_Undefined);
+    Check(!mesh->has_emissive);
+    Check(Near(mesh->emissive.x, 0.0f, 0.0001f));
+    Check(Near(mesh->emissive.y, 0.0f, 0.0001f));
+    Check(Near(mesh->emissive.z, 0.0f, 0.0001f));
 
     for(U32 i = 0; i < mesh->data.index_count; i += 1)
     {
@@ -249,7 +253,7 @@ TestMaterialTexture(Arena *arena)
     static const char kJson[] =
         "{"
         "\"asset\":{\"version\":\"2.0\"},"
-        "\"extensionsUsed\":[\"KHR_materials_unlit\"],"
+        "\"extensionsUsed\":[\"KHR_materials_unlit\",\"KHR_materials_emissive_strength\"],"
         "\"buffers\":[{\"byteLength\":128}],"
         "\"bufferViews\":["
         "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962},"
@@ -269,17 +273,23 @@ TestMaterialTexture(Arena *arena)
         "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
         "\"indices\":3,\"material\":0},"
         "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
-        "\"indices\":3,\"material\":1}"
+        "\"indices\":3,\"material\":1},"
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2},"
+        "\"indices\":3,\"material\":2}"
         "]}],"
         "\"materials\":["
         "{\"pbrMetallicRoughness\":{"
         "\"baseColorFactor\":[0.25,0.5,0.75,0.5],"
         "\"baseColorTexture\":{\"index\":0,\"texCoord\":0}"
         "},"
+        "\"emissiveFactor\":[0.25,0.5,0.75],"
         "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25,\"doubleSided\":true,"
-        "\"extensions\":{\"KHR_materials_unlit\":{}}},"
+        "\"extensions\":{\"KHR_materials_unlit\":{},"
+        "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":2.0}}},"
         "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]},"
-        "\"alphaMode\":\"BLEND\"}"
+        "\"alphaMode\":\"BLEND\"},"
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,0.5,0.5,1]},"
+        "\"emissiveFactor\":[0.1,0.2,0.3]}"
         "],"
         "\"textures\":[{\"source\":0,\"sampler\":0}],"
         "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
@@ -319,8 +329,8 @@ TestMaterialTexture(Arena *arena)
     ErrorStatus err = {};
     Check(GLTF_LoadFromMemory(arena, glb, glb_size, &model, &err));
     Check(ErrorStatus_IsNone(&err));
-    Check(model.mesh_count == 2);
-    if(model.mesh_count != 2)
+    Check(model.mesh_count == 3);
+    if(model.mesh_count != 3)
     {
         return;
     }
@@ -340,6 +350,10 @@ TestMaterialTexture(Arena *arena)
     Check(Near(textured->base_color.b, 0.75f, 0.0001f));
     Check(Near(textured->base_color.a, 0.5f, 0.0001f));
 
+    Check(textured->has_emissive);
+    Check(Near(textured->emissive.x, 0.5f, 0.0001f));
+    Check(Near(textured->emissive.y, 1.0f, 0.0001f));
+    Check(Near(textured->emissive.z, 1.5f, 0.0001f));
     Check(textured->has_base_color_texture);
     Check(textured->base_color_texcoord == 0);
     Check(textured->base_color_image_bytes != null);
@@ -435,6 +449,19 @@ TestMaterialTexture(Arena *arena)
     Check(plain->base_color_sampler.wrap_t == GLTF_WrapMode_Repeat);
     Check(plain->base_color_sampler.min_filter == GLTF_FilterMode_Undefined);
     Check(plain->base_color_sampler.mag_filter == GLTF_FilterMode_Undefined);
+    Check(!plain->has_emissive);
+    Check(Near(plain->emissive.x, 0.0f, 0.0001f));
+    Check(Near(plain->emissive.y, 0.0f, 0.0001f));
+    Check(Near(plain->emissive.z, 0.0f, 0.0001f));
+
+    // Emissive without KHR_materials_emissive_strength uses strength 1.
+    const GLTF_Mesh *emissive_only = &model.meshes[2];
+    Check(emissive_only->data.vertex_count == 3);
+    Check(emissive_only->data.index_count == 3);
+    Check(emissive_only->has_emissive);
+    Check(Near(emissive_only->emissive.x, 0.1f, 0.0001f));
+    Check(Near(emissive_only->emissive.y, 0.2f, 0.0001f));
+    Check(Near(emissive_only->emissive.z, 0.3f, 0.0001f));
 }
 
 function void

@@ -57,6 +57,26 @@ typedef struct Raster3D_State
     Vec4F32 ambient_color;     // linear rgb
     Vec3F32 light_dir;         // world-space direction toward light
     Vec4F32 light_color;       // linear rgb, a = intensity
+
+    // Material extensions (zero-init off). Colors are linear RGB, like the
+    // existing light/ambient state; the GPU path converts sRGB inputs.
+    B8 specular;               // add Blinn-Phong highlight when lit
+    Vec3F32 specular_color;    // linear rgb
+    F32 shininess;             // <= 0 means 32 when specular
+    B8 emissive;               // add emissive when lit
+    Vec3F32 emissive_color;    // linear rgb
+    F32 emissive_intensity;    // <= 0 means 1 when emissive
+    B8 normal_debug;           // output view-space encoded normal, no lighting/fog
+    Mat4F32 view;              // world -> view (used when has_view)
+    B8 has_view;
+    Vec3F32 camera_pos;        // world-space eye for specular/fog
+    B8 has_camera_pos;
+    B8 has_fog;
+    U8 fog_mode;               // 1 linear, 2 exp2 (0 = off)
+    Vec4F32 fog_color;         // linear rgb, a unused
+    F32 fog_start;
+    F32 fog_end;
+    F32 fog_density;
 } Raster3D_State;
 
 typedef struct Raster3D_ScreenVert
@@ -67,6 +87,7 @@ typedef struct Raster3D_ScreenVert
     F32 u, v;
     F32 r, g, b, a;
     Vec3F32 normal;
+    Vec3F32 world_pos;
 } Raster3D_ScreenVert;
 
 function B8
@@ -175,7 +196,7 @@ Raster3D_SampleTexture(const Raster3D_Texture *texture, F32 u, F32 v)
 }
 
 function B8
-Raster3D_ProjectVertex(const R3D_Vertex *v, Mat4F32 mvp, Mat3F32 normal_mat,
+Raster3D_ProjectVertex(const R3D_Vertex *v, Mat4F32 mvp, Mat4F32 model, Mat3F32 normal_mat,
                        U32 width, U32 height, Raster3D_ScreenVert *out)
 {
     F32 cx = mvp.m[0] * v->x + mvp.m[4] * v->y + mvp.m[8] * v->z + mvp.m[12];
@@ -213,6 +234,7 @@ Raster3D_ProjectVertex(const R3D_Vertex *v, Mat4F32 mvp, Mat3F32 normal_mat,
     Vec3F32 n = V3(v->nx, v->ny, v->nz);
     Vec3F32 wn = Mat3F32_TransformDirection(normal_mat, n);
     out->normal = Vec3F32_Normalize(wn);
+    out->world_pos = Mat4F32_TransformPoint(model, V3(v->x, v->y, v->z));
     return true;
 }
 
@@ -337,6 +359,9 @@ Raster3D_RasterTriangle(Raster3D_Target *target, Raster3D_ScreenVert a, Raster3D
                              pc0 * a.g + pc1 * b.g + pc2 * c.g,
                              pc0 * a.b + pc1 * b.b + pc2 * c.b,
                              pc0 * a.a + pc1 * b.a + pc2 * c.a);
+            Vec3F32 world_pos = V3(pc0 * a.world_pos.x + pc1 * b.world_pos.x + pc2 * c.world_pos.x,
+                                   pc0 * a.world_pos.y + pc1 * b.world_pos.y + pc2 * c.world_pos.y,
+                                   pc0 * a.world_pos.z + pc1 * b.world_pos.z + pc2 * c.world_pos.z);
 
             if(state->texture)
             {
@@ -347,7 +372,38 @@ Raster3D_RasterTriangle(Raster3D_Target *target, Raster3D_ScreenVert a, Raster3D
                 src.a *= texel.a;
             }
 
-            if(state->lit)
+            B8 skip_material = state->normal_debug != 0;
+            if(skip_material)
+            {
+                // Encoded view-space normal in linear target space so PNG
+                // output bytes match 0.5 + 0.5*n (sRGB encode round-trips).
+                Vec3F32 n = V3(pc0 * a.normal.x + pc1 * b.normal.x + pc2 * c.normal.x,
+                               pc0 * a.normal.y + pc1 * b.normal.y + pc2 * c.normal.y,
+                               pc0 * a.normal.z + pc1 * b.normal.z + pc2 * c.normal.z);
+                n = Vec3F32_Normalize(n);
+                if(is_back_face)
+                {
+                    n = Vec3F32_Scale(n, -1.0f);
+                }
+                Vec3F32 vn = n;
+                if(state->has_view)
+                {
+                    Mat4F32 vm = state->view;
+                    vn = V3(vm.m[0] * n.x + vm.m[4] * n.y + vm.m[8] * n.z,
+                            vm.m[1] * n.x + vm.m[5] * n.y + vm.m[9] * n.z,
+                            vm.m[2] * n.x + vm.m[6] * n.y + vm.m[10] * n.z);
+                }
+                F32 dbg_r = Clamp(0.0f, vn.x * 0.5f + 0.5f, 1.0f);
+                F32 dbg_g = Clamp(0.0f, vn.y * 0.5f + 0.5f, 1.0f);
+                F32 dbg_b = Clamp(0.0f, vn.z * 0.5f + 0.5f, 1.0f);
+                src.r = Raster3D_SrgbToLinear(dbg_r);
+                src.g = Raster3D_SrgbToLinear(dbg_g);
+                src.b = Raster3D_SrgbToLinear(dbg_b);
+            }
+
+            Vec3F32 camera = state->has_camera_pos ? state->camera_pos : V3(0.0f, 0.0f, 0.0f);
+
+            if(!skip_material && state->lit)
             {
                 Vec3F32 n = V3(pc0 * a.normal.x + pc1 * b.normal.x + pc2 * c.normal.x,
                                pc0 * a.normal.y + pc1 * b.normal.y + pc2 * c.normal.y,
@@ -361,6 +417,54 @@ Raster3D_RasterTriangle(Raster3D_Target *target, Raster3D_ScreenVert a, Raster3D
                 src.r *= accum_r;
                 src.g *= accum_g;
                 src.b *= accum_b;
+
+                if(state->specular)
+                {
+                    Vec3F32 to_eye = Vec3F32_Sub(camera, world_pos);
+                    F32 eye_dist = Vec3F32_Length(to_eye);
+                    Vec3F32 view_dir = eye_dist > 0.000001f
+                                           ? Vec3F32_Scale(to_eye, 1.0f / eye_dist)
+                                           : V3(0.0f, 0.0f, 1.0f);
+                    Vec3F32 half_vec = Vec3F32_Add(light_dir, view_dir);
+                    F32 half_len = Vec3F32_Length(half_vec);
+                    half_vec = half_len > 0.000001f
+                                   ? Vec3F32_Scale(half_vec, 1.0f / half_len)
+                                   : light_dir;
+                    F32 shininess = state->shininess > 0.0f ? state->shininess : 32.0f;
+                    F32 ndh = Max(0.0f, Vec3F32_Dot(n, half_vec));
+                    F32 spec = powf(ndh, shininess);
+                    F32 spec_scale = spec * intensity * ndl;
+                    src.r += state->specular_color.x * state->light_color.r * spec_scale;
+                    src.g += state->specular_color.y * state->light_color.g * spec_scale;
+                    src.b += state->specular_color.z * state->light_color.b * spec_scale;
+                }
+
+                if(state->emissive)
+                {
+                    F32 emissive_intensity = state->emissive_intensity > 0.0f
+                                                 ? state->emissive_intensity
+                                                 : 1.0f;
+                    src.r += state->emissive_color.x * emissive_intensity;
+                    src.g += state->emissive_color.y * emissive_intensity;
+                    src.b += state->emissive_color.z * emissive_intensity;
+                }
+            }
+
+            if(!skip_material && state->has_fog)
+            {
+                F32 fog_dist = Vec3F32_Length(Vec3F32_Sub(camera, world_pos));
+                B8 linear_fog = state->fog_mode == 1;
+                B8 exp2_fog = state->fog_mode == 2;
+                if(linear_fog || exp2_fog)
+                {
+                    F32 fog_f = linear_fog
+                                    ? R3D_FogFactorLinear(fog_dist, state->fog_start, state->fog_end)
+                                    : R3D_FogFactorExp2(fog_dist, state->fog_density);
+                    F32 inv_f = 1.0f - fog_f;
+                    src.r = state->fog_color.r * inv_f + src.r * fog_f;
+                    src.g = state->fog_color.g * inv_f + src.g * fog_f;
+                    src.b = state->fog_color.b * inv_f + src.b * fog_f;
+                }
             }
 
             F32 sr = Clamp(0.0f, src.r, 1.0f);
@@ -420,9 +524,9 @@ Raster3D_DrawIndexed(Raster3D_Target *target, const R3D_Vertex *verts, U32 vert_
         Raster3D_ScreenVert a = {};
         Raster3D_ScreenVert b = {};
         Raster3D_ScreenVert c = {};
-        B8 ok_a = Raster3D_ProjectVertex(&verts[ia], mvp, normal_mat, target->width, target->height, &a);
-        B8 ok_b = Raster3D_ProjectVertex(&verts[ib], mvp, normal_mat, target->width, target->height, &b);
-        B8 ok_c = Raster3D_ProjectVertex(&verts[ic], mvp, normal_mat, target->width, target->height, &c);
+        B8 ok_a = Raster3D_ProjectVertex(&verts[ia], mvp, model, normal_mat, target->width, target->height, &a);
+        B8 ok_b = Raster3D_ProjectVertex(&verts[ib], mvp, model, normal_mat, target->width, target->height, &b);
+        B8 ok_c = Raster3D_ProjectVertex(&verts[ic], mvp, model, normal_mat, target->width, target->height, &c);
         B8 triangle_ok = ok_a && ok_b && ok_c;
         if(!triangle_ok)
         {
@@ -468,8 +572,8 @@ Raster3D_DrawLinesIndexed(Raster3D_Target *target, const R3D_Vertex *verts, U32 
 
         Raster3D_ScreenVert a = {};
         Raster3D_ScreenVert b = {};
-        B8 ok_a = Raster3D_ProjectVertex(&verts[ia], mvp, normal_mat, target->width, target->height, &a);
-        B8 ok_b = Raster3D_ProjectVertex(&verts[ib], mvp, normal_mat, target->width, target->height, &b);
+        B8 ok_a = Raster3D_ProjectVertex(&verts[ia], mvp, model, normal_mat, target->width, target->height, &a);
+        B8 ok_b = Raster3D_ProjectVertex(&verts[ib], mvp, model, normal_mat, target->width, target->height, &b);
         B8 segment_ok = ok_a && ok_b;
         if(!segment_ok)
         {
@@ -539,6 +643,29 @@ Raster3D_DrawLinesIndexed(Raster3D_Target *target, const R3D_Vertex *verts, U32 
                 F32 src_g = pc_a * a.g + pc_b * b.g;
                 F32 src_b = pc_a * a.b + pc_b * b.b;
                 F32 src_a = pc_a * a.a + pc_b * b.a;
+
+                if(state.has_fog)
+                {
+                    Vec3F32 world_pos = V3(pc_a * a.world_pos.x + pc_b * b.world_pos.x,
+                                           pc_a * a.world_pos.y + pc_b * b.world_pos.y,
+                                           pc_a * a.world_pos.z + pc_b * b.world_pos.z);
+                    Vec3F32 camera = state.has_camera_pos
+                                         ? state.camera_pos
+                                         : V3(0.0f, 0.0f, 0.0f);
+                    F32 fog_dist = Vec3F32_Length(Vec3F32_Sub(camera, world_pos));
+                    B8 linear_fog = state.fog_mode == 1;
+                    B8 exp2_fog = state.fog_mode == 2;
+                    if(linear_fog || exp2_fog)
+                    {
+                        F32 fog_f = linear_fog
+                                        ? R3D_FogFactorLinear(fog_dist, state.fog_start, state.fog_end)
+                                        : R3D_FogFactorExp2(fog_dist, state.fog_density);
+                        F32 inv_f = 1.0f - fog_f;
+                        src_r = state.fog_color.r * inv_f + src_r * fog_f;
+                        src_g = state.fog_color.g * inv_f + src_g * fog_f;
+                        src_b = state.fog_color.b * inv_f + src_b * fog_f;
+                    }
+                }
 
                 F32 sr = Clamp(0.0f, src_r, 1.0f);
                 F32 sg = Clamp(0.0f, src_g, 1.0f);

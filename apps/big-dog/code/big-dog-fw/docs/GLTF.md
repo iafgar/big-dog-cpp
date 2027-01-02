@@ -4,7 +4,8 @@ Carga mínima de mallas GLB/glTF 2.0 sobre `cgltf` v1.15
 (`deps/cgltf/cgltf.h`, MIT). Convierte primitivas de triángulos a `R3D_MeshData`
 (pos3 + normal3 + uv2 + color4, índices U16) y devuelve por primitiva la
 metadata de material: `baseColorFactor` lineal, `alphaMode`/`alphaCutoff`,
-`doubleSided`, `KHR_materials_unlit` y la textura `baseColorTexture` embebida
+`doubleSided`, `KHR_materials_unlit`, `emissiveFactor`/`KHR_materials_emissive_strength`
+(metadata lineal, sin `emissiveTexture`) y la textura `baseColorTexture` embebida
 (bytes codificados + sampler + texcoord). Además extrae tabla plana de nodos,
 skins (`JOINTS_0`/`WEIGHTS_0` + inverse bind matrices) y animaciones TRS
 `LINEAR`/`STEP`, y expone evaluación de pose + skinning CPU (`GLTF_*_Pose`,
@@ -60,6 +61,8 @@ typedef struct GLTF_Mesh {
     GLTF_SamplerInfo base_color_sampler;
     U32 skin_index;            // índice en model->skins cuando skinned
     GLTF_VertexSkin *skin_vertices; // uno por vértice cuando skinned
+    Vec3F32 emissive;          // RGB lineal: emissiveFactor * emissiveStrength
+    B8 has_emissive;           // true si algún componente de emissive es > 0
 } GLTF_Mesh;
 
 #define GLTF_SKIN_MAX_INFLUENCES 4u
@@ -181,6 +184,13 @@ function B8 GLTF_SkinMeshCPU(const GLTF_Mesh *mesh, const Mat4F32 *joint_matrice
   glTF es single-sided (`false`).
 - `unlit` viene de `extensions.KHR_materials_unlit` en el material; la app
   debería usar un material unlit/basic en vez de iluminarlo.
+- `emissive`/`has_emissive`: `emissiveFactor` lineal multiplicado por
+  `KHR_materials_emissive_strength.emissiveStrength` (o `1` si la extensión no
+  está); `has_emissive` es true si el resultado tiene algún componente `> 0`.
+  `emissiveTexture` no se extrae todavía. Zero-init/default = `(0,0,0)` y
+  `false` (los fixtures `tree.glb`/`elephant.glb` no tienen emisivo). La demo
+  3D mapea `has_emissive` al flag `Emissive` de `R3D_Material` con intensidad 1
+  y `LinearColor`.
 - `baseColorTexture`:
   - Se resuelve `pbrMetallicRoughness.baseColorTexture.texture` →
     `texture->image` (y `texture->sampler` opcional) más
@@ -313,8 +323,10 @@ fixtures; para el elefante verifica nodos/skin/IBM, pesos normalizados e
 lineales, 25 claves, componentes, primera/última clave iguales). Además
 construye en memoria GLBs sintéticos para `baseColorFactor` lineal,
 `alphaMode`/`alphaCutoff`, `doubleSided`, `KHR_materials_unlit`,
-`baseColorTexture` embebida (bytes, tamaño, mime, texcoord y sampler), una
-segunda primitiva `BLEND` sin textura, normalización de pesos
+`emissiveFactor` con y sin `KHR_materials_emissive_strength` (p.ej.
+`[0.25,0.5,0.75] * 2 -> [0.5,1.0,1.5]`), `baseColorTexture` embebida (bytes,
+tamaño, mime, texcoord y sampler), una segunda primitiva `BLEND` sin textura,
+normalización de pesos
 `[1,3,0,0] -> [.25,.75,0,0]`, y errores `InvalidData` por joint fuera de rango
 o `WEIGHTS_0` faltante. También cubre `GLTF_TextureOptions` para sampler
 nulo/undefined, wrap clamp/mirror, los seis filtros de minificación y
@@ -333,7 +345,8 @@ matrices de skin, blend ponderado y la integración con `elephant.glb`
 - Primitivas no-triángulo (strips/fans, líneas, puntos).
 - Decodificación de imágenes, creación de texturas GPU y carga de imágenes por
   URI externo/data URI (la app decodifica con `R_TextureFromImageMemoryEx`);
-  mapas PBR (metallic/roughness, normal, occlusion, emissive), emisivos,
+  mapas PBR (metallic/roughness, normal, occlusion, `emissiveTexture`),
+  `emissiveFactor` escalar/strength ya cubierto como metadata, y
   `KHR_texture_transform`.
 - Más de 65536 vértices por primitiva (límite del índice U16 del pipeline R3D).
 - Extensiones (Draco, meshopt, KTX2/Basis, etc.).

@@ -796,6 +796,183 @@ TestTransparentSort(Arena *arena)
 }
 
 function void
+TestMaterialExtensions(Arena *arena)
+{
+    Check(R3D_MaterialFlag_Specular == (1u << 6));
+    Check(R3D_MaterialFlag_Emissive == (1u << 7));
+    Check(R3D_MaterialFlag_NormalDebug == (1u << 8));
+
+    Vec4F32 base = V4(0.5f, 0.25f, 0.75f, 1.0f);
+    Vec3F32 spec = V3(1.0f, 0.5f, 0.25f);
+    R3D_Material phong = R3D_MaterialPhong(base, spec, 64.0f);
+    Check(phong.flags == R3D_MaterialFlag_Specular);
+    Check(NearV4(phong.color, base, 0.0001f));
+    Check(NearV3(phong.specular_color, spec, 0.0001f));
+    Check(Near(phong.shininess, 64.0f, 0.0001f));
+    Check(phong.texture == null);
+
+    R3D_Material normal_dbg = R3D_MaterialNormalDebug(base);
+    Check(normal_dbg.flags == R3D_MaterialFlag_NormalDebug);
+    Check(NearV4(normal_dbg.color, base, 0.0001f));
+    Check(normal_dbg.texture == null);
+
+    // Zero-init/default constructors keep the new extensions off.
+    R3D_Material lit = R3D_MaterialLit(base);
+    Check(NearV3(lit.specular_color, V3(0.0f, 0.0f, 0.0f), 0.0001f));
+    Check(Near(lit.shininess, 0.0f, 0.0001f));
+    Check(NearV3(lit.emissive, V3(0.0f, 0.0f, 0.0f), 0.0001f));
+    Check(Near(lit.emissive_intensity, 0.0f, 0.0001f));
+
+    R3D_MeshData box = R3D_MakeBox(arena, 1.0f, 1.0f, 1.0f);
+    R3D_GPUMesh mesh = {};
+    mesh.vb = (void *)0x1;
+    mesh.ib = (void *)0x2;
+    mesh.vertex_count = box.vertex_count;
+    mesh.index_count = box.index_count;
+
+    R3D_DrawList dl = {};
+    R3D_Begin(&dl, arena);
+    Check(Near(dl.view.m[0], 1.0f, 0.0001f));
+    Check(Near(dl.view.m[5], 1.0f, 0.0001f));
+    Check(Near(dl.view.m[10], 1.0f, 0.0001f));
+    Check(Near(dl.view.m[15], 1.0f, 0.0001f));
+    Check(Near(dl.view.m[12], 0.0f, 0.0001f));
+
+    Mat4F32 proj = Mat4F32_PerspectiveD3D(DegToRad(60.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+    Mat4F32 view = Mat4F32_LookAt(V3(1.0f, 2.0f, 5.0f), V3(0.0f, 0.0f, 0.0f), V3(0.0f, 1.0f, 0.0f));
+    R3D_SetCamera(&dl, proj, view, V3(1.0f, 2.0f, 5.0f));
+    for(U32 i = 0; i < 16; i += 1)
+    {
+        Check(Near(dl.view.m[i], view.m[i], 0.0001f));
+    }
+
+    Mat4F32 model = Mat4F32_Translate(V3(1.0f, 0.0f, 0.0f));
+
+    // Specular flag resolves color and shininess; shininess <= 0 defaults 32.
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, phong));
+    Check(dl.cmd_count == 1);
+    Check(dl.cmds[0].flags == R3D_MaterialFlag_Specular);
+    Check(NearV3(dl.cmds[0].specular_color, spec, 0.0001f));
+    Check(Near(dl.cmds[0].shininess, 64.0f, 0.0001f));
+
+    R3D_Material spec_default = R3D_MaterialPhong(base, spec, 0.0f);
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, spec_default));
+    Check(dl.cmd_count == 2);
+    Check(NearV3(dl.cmds[1].specular_color, spec, 0.0001f));
+    Check(Near(dl.cmds[1].shininess, 32.0f, 0.0001f));
+
+    // Specular fields without the flag are cleared.
+    R3D_Material spec_no_flag = R3D_MaterialLit(base);
+    spec_no_flag.specular_color = spec;
+    spec_no_flag.shininess = 99.0f;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, spec_no_flag));
+    Check(dl.cmd_count == 3);
+    Check(NearV3(dl.cmds[2].specular_color, V3(0.0f, 0.0f, 0.0f), 0.0001f));
+    Check(Near(dl.cmds[2].shininess, 0.0f, 0.0001f));
+
+    // Emissive flag resolves emissive/intensity; <= 0 intensity defaults 1.
+    R3D_Material emissive = R3D_MaterialLit(base);
+    emissive.flags |= R3D_MaterialFlag_Emissive;
+    emissive.emissive = V3(0.1f, 0.2f, 0.3f);
+    emissive.emissive_intensity = 2.5f;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, emissive));
+    Check(dl.cmd_count == 4);
+    Check(dl.cmds[3].flags == R3D_MaterialFlag_Emissive);
+    Check(NearV3(dl.cmds[3].emissive, V3(0.1f, 0.2f, 0.3f), 0.0001f));
+    Check(Near(dl.cmds[3].emissive_intensity, 2.5f, 0.0001f));
+
+    R3D_Material emissive_default = emissive;
+    emissive_default.emissive_intensity = 0.0f;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, emissive_default));
+    Check(dl.cmd_count == 5);
+    Check(Near(dl.cmds[4].emissive_intensity, 1.0f, 0.0001f));
+
+    // Emissive is suppressed when Unlit is also set.
+    R3D_Material emissive_unlit = emissive;
+    emissive_unlit.flags |= R3D_MaterialFlag_Unlit;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, emissive_unlit));
+    Check(dl.cmd_count == 6);
+    Check(dl.cmds[5].flags == (R3D_MaterialFlag_Emissive | R3D_MaterialFlag_Unlit));
+    Check(NearV3(dl.cmds[5].emissive, V3(0.0f, 0.0f, 0.0f), 0.0001f));
+    Check(Near(dl.cmds[5].emissive_intensity, 0.0f, 0.0001f));
+
+    // Emissive fields without the flag are cleared.
+    R3D_Material emissive_no_flag = R3D_MaterialLit(base);
+    emissive_no_flag.emissive = V3(0.5f, 0.5f, 0.5f);
+    emissive_no_flag.emissive_intensity = 3.0f;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, emissive_no_flag));
+    Check(dl.cmd_count == 7);
+    Check(NearV3(dl.cmds[6].emissive, V3(0.0f, 0.0f, 0.0f), 0.0001f));
+    Check(Near(dl.cmds[6].emissive_intensity, 0.0f, 0.0001f));
+
+    // NormalDebug flag is passed through in flags.
+    R3D_Material debug_mat = R3D_MaterialNormalDebug(base);
+    debug_mat.flags |= R3D_MaterialFlag_Specular;
+    debug_mat.specular_color = spec;
+    Check(R3D_PushGPUMesh(&dl, &mesh, model, debug_mat));
+    Check(dl.cmd_count == 8);
+    U32 expected_dbg_flags = R3D_MaterialFlag_NormalDebug | R3D_MaterialFlag_Specular;
+    Check(dl.cmds[7].flags == expected_dbg_flags);
+    Check(Near(dl.cmds[7].shininess, 32.0f, 0.0001f));
+}
+
+function void
+TestFog(Arena *arena)
+{
+    R3D_DrawList dl = {};
+    Check(!dl.has_fog);
+    R3D_Begin(&dl, arena);
+    Check(!dl.has_fog);
+    Check(dl.fog_mode == 0);
+
+    // Linear fog factor: 1 before/at start, 0.5 at midpoint, 0 at/past end.
+    Check(Near(R3D_FogFactorLinear(0.0f, 1.0f, 5.0f), 1.0f, 0.0001f));
+    Check(Near(R3D_FogFactorLinear(1.0f, 1.0f, 5.0f), 1.0f, 0.0001f));
+    Check(Near(R3D_FogFactorLinear(3.0f, 1.0f, 5.0f), 0.5f, 0.0001f));
+    Check(Near(R3D_FogFactorLinear(5.0f, 1.0f, 5.0f), 0.0f, 0.0001f));
+    Check(Near(R3D_FogFactorLinear(6.0f, 1.0f, 5.0f), 0.0f, 0.0001f));
+
+    // Exp2 fog factor: 1 at distance 0 and for density 0, matches exp(-(d*density)^2).
+    Check(Near(R3D_FogFactorExp2(0.0f, 1.0f), 1.0f, 0.0001f));
+    Check(Near(R3D_FogFactorExp2(5.0f, 0.0f), 1.0f, 0.0001f));
+    Check(Near(R3D_FogFactorExp2(2.0f, 0.5f), expf(-1.0f), 0.0001f));
+    Check(R3D_FogFactorExp2(1.0f, 1.0f) > R3D_FogFactorExp2(2.0f, 1.0f));
+    Check(R3D_FogFactorExp2(2.0f, 1.0f) > R3D_FogFactorExp2(3.0f, 1.0f));
+    Check(Near(R3D_FogFactorExp2(2.0f, 1.0f), expf(-4.0f), 0.0001f));
+
+    Vec4F32 fog_color = V4(0.1f, 0.2f, 0.3f, 1.0f);
+    R3D_SetFogLinear(&dl, fog_color, 2.0f, 8.0f);
+    Check(dl.has_fog);
+    Check(dl.fog_mode == 1);
+    Check(NearV4(dl.fog_color, fog_color, 0.0001f));
+    Check(Near(dl.fog_start, 2.0f, 0.0001f));
+    Check(Near(dl.fog_end, 8.0f, 0.0001f));
+    Check(Near(dl.fog_density, 0.0f, 0.0001f));
+
+    // end <= start clamps end to start + 1e-3.
+    R3D_SetFogLinear(&dl, fog_color, 3.0f, 1.0f);
+    Check(Near(dl.fog_start, 3.0f, 0.0001f));
+    Check(Near(dl.fog_end, 3.001f, 0.0001f));
+    R3D_SetFogLinear(&dl, fog_color, 3.0f, 3.0f);
+    Check(Near(dl.fog_end, 3.001f, 0.0001f));
+
+    R3D_SetFogExp2(&dl, fog_color, 0.25f);
+    Check(dl.has_fog);
+    Check(dl.fog_mode == 2);
+    Check(NearV4(dl.fog_color, fog_color, 0.0001f));
+    Check(Near(dl.fog_density, 0.25f, 0.0001f));
+    R3D_SetFogExp2(&dl, fog_color, -2.0f);
+    Check(Near(dl.fog_density, 0.0f, 0.0001f));
+
+    R3D_ClearFog(&dl);
+    Check(!dl.has_fog);
+    Check(dl.fog_mode == 0);
+    Check(Near(dl.fog_start, 0.0f, 0.0001f));
+    Check(Near(dl.fog_end, 0.0f, 0.0001f));
+    Check(Near(dl.fog_density, 0.0f, 0.0001f));
+}
+
+function void
 TestRaycastMesh(Arena *arena)
 {
     R3D_MeshData box = R3D_MakeBox(arena, 2.0f, 2.0f, 2.0f);
@@ -889,6 +1066,8 @@ int main(void)
     TestLineGenerators(&arena);
     TestLinesDrawList(&arena);
     TestRendererState(&arena);
+    TestMaterialExtensions(&arena);
+    TestFog(&arena);
     TestTransparentSort(&arena);
     TestRaycastMesh(&arena);
 

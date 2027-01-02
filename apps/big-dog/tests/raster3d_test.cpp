@@ -398,6 +398,306 @@ TestLighting(Arena *arena)
 }
 
 function void
+TestSpecular(Arena *arena)
+{
+    ArenaTemp temp = ArenaTemp_Begin(arena);
+    Raster3D_Target target = {};
+    Check(Raster3D_TargetInit(arena, &target, 64, 64));
+
+    U16 indices[6] = {};
+    R3D_Vertex verts[4] = {};
+    // Black albedo: the additive highlight must not be multiplied by albedo.
+    Vec4F32 black = V4(0.0f, 0.0f, 0.0f, 1.0f);
+    MakeFullscreenQuad(verts, indices, 0.5f, black);
+    for(U32 i = 0; i < 4; i += 1)
+    {
+        SetVertexNormal(&verts[i], V3(0.0f, 0.0f, 1.0f));
+    }
+
+    Raster3D_State state = {};
+    state.lit = true;
+    state.ambient_color = V4(0.0f, 0.0f, 0.0f, 1.0f);
+    state.light_dir = V3(0.0f, 0.0f, 1.0f);
+    state.light_color = V4(0.5f, 0.5f, 0.5f, 1.0f);
+    state.has_camera_pos = true;
+    state.camera_pos = V3(0.0f, 0.0f, 5.0f);
+    state.specular = true;
+    state.specular_color = V3(1.0f, 1.0f, 1.0f);
+    state.shininess = 8.0f;
+
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), state);
+    // Light and view are aligned with the normal: highlight ~ light_color * spec_color.
+    Vec4F32 highlight = TargetPixel(&target, 32, 32);
+    Check(Near(highlight.r, 0.5f, 0.002f));
+    Check(Near(highlight.g, 0.5f, 0.002f));
+    Check(Near(highlight.b, 0.5f, 0.002f));
+    Check(Near(highlight.a, 1.0f, 0.0001f));
+
+    // Without the specular flag the black albedo stays black.
+    Raster3D_State no_spec_state = state;
+    no_spec_state.specular = false;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), no_spec_state);
+    Check(NearColor(TargetPixel(&target, 32, 32), black, 0.0001f));
+
+    // Light perpendicular to the normal: ndl = 0, no highlight.
+    Raster3D_State side_light = state;
+    side_light.light_dir = V3(1.0f, 0.0f, 0.0f);
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), side_light);
+    Check(NearColor(TargetPixel(&target, 32, 32), black, 0.0001f));
+
+    // Highlight scales with light color and specular color.
+    Raster3D_State light_scale = state;
+    light_scale.light_color = V4(0.25f, 0.25f, 0.25f, 1.0f);
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), light_scale);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.25f, 0.25f, 0.25f, 1.0f), 0.002f));
+
+    Raster3D_State spec_color = state;
+    spec_color.specular_color = V3(1.0f, 0.0f, 0.0f);
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), spec_color);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.5f, 0.0f, 0.0f, 1.0f), 0.002f));
+
+    // Off-axis camera reduces the aligned highlight.
+    Raster3D_State off_axis = state;
+    off_axis.camera_pos = V3(4.0f, 0.0f, 5.0f);
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), off_axis);
+    Vec4F32 off_axis_pixel = TargetPixel(&target, 32, 32);
+    Check(off_axis_pixel.r > 0.0f && off_axis_pixel.r < highlight.r);
+
+    ArenaTemp_End(&temp);
+}
+
+function void
+TestEmissive(Arena *arena)
+{
+    ArenaTemp temp = ArenaTemp_Begin(arena);
+    Raster3D_Target target = {};
+    Check(Raster3D_TargetInit(arena, &target, 64, 64));
+
+    U16 indices[6] = {};
+    R3D_Vertex verts[4] = {};
+    MakeFullscreenQuad(verts, indices, 0.5f, V4(0.0f, 0.0f, 0.0f, 0.5f));
+
+    Raster3D_State state = {};
+    state.lit = true;
+    state.ambient_color = V4(0.0f, 0.0f, 0.0f, 1.0f);
+    state.light_dir = V3(0.0f, 1.0f, 0.0f);
+    state.light_color = V4(0.0f, 0.0f, 0.0f, 0.0f); // zero light
+    state.emissive = true;
+    state.emissive_color = V3(0.1f, 0.2f, 0.25f);
+    state.emissive_intensity = 2.0f;
+
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), state);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.2f, 0.4f, 0.5f, 0.5f), 0.0005f));
+
+    // Non-positive intensity defaults to 1.
+    Raster3D_State default_intensity = state;
+    default_intensity.emissive_color = V3(0.1f, 0.2f, 0.3f);
+    default_intensity.emissive_intensity = 0.0f;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), default_intensity);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.1f, 0.2f, 0.3f, 0.5f), 0.0005f));
+
+    // Unlit state skips emissive (matches R3D MaterialFlag_Unlit behavior).
+    Raster3D_State unlit_state = state;
+    unlit_state.lit = false;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), unlit_state);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.0f, 0.0f, 0.0f, 0.5f), 0.0005f));
+
+    ArenaTemp_End(&temp);
+}
+
+function void
+TestNormalDebug(Arena *arena)
+{
+    ArenaTemp temp = ArenaTemp_Begin(arena);
+    Raster3D_Target target = {};
+    Check(Raster3D_TargetInit(arena, &target, 64, 64));
+
+    U16 indices[6] = {};
+    R3D_Vertex verts[4] = {};
+    MakeFullscreenQuad(verts, indices, 0.5f, V4(0.0f, 0.0f, 0.0f, 0.5f));
+    for(U32 i = 0; i < 4; i += 1)
+    {
+        SetVertexNormal(&verts[i], V3(0.0f, 0.0f, 1.0f));
+    }
+
+    Raster3D_State state = {};
+    state.normal_debug = true;
+
+    // +Z normal -> encoded (0.5, 0.5, 1.0): PNG bytes (128, 128, 255).
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), state);
+    Vec4F32 pz = TargetPixel(&target, 32, 32);
+    Check(Near(pz.r, Raster3D_SrgbToLinear(0.5f), 0.0001f));
+    Check(Near(pz.g, Raster3D_SrgbToLinear(0.5f), 0.0001f));
+    Check(Near(pz.b, 1.0f, 0.0001f));
+    Check(Near(pz.a, 0.5f, 0.0001f));
+    Check(Raster3D_LinearToSrgb8(pz.r) == 128);
+    Check(Raster3D_LinearToSrgb8(pz.g) == 128);
+    Check(Raster3D_LinearToSrgb8(pz.b) == 255);
+
+    // +X normal -> encoded (1.0, 0.5, 0.5): PNG bytes (255, 128, 128).
+    R3D_Vertex x_verts[4] = {};
+    MakeFullscreenQuad(x_verts, indices, 0.5f, V4(0.0f, 0.0f, 0.0f, 1.0f));
+    for(U32 i = 0; i < 4; i += 1)
+    {
+        SetVertexNormal(&x_verts[i], V3(1.0f, 0.0f, 0.0f));
+    }
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, x_verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), state);
+    Vec4F32 px = TargetPixel(&target, 32, 32);
+    Check(Raster3D_LinearToSrgb8(px.r) == 255);
+    Check(Raster3D_LinearToSrgb8(px.g) == 128);
+    Check(Raster3D_LinearToSrgb8(px.b) == 128);
+
+    // View transform maps world +X to view +Z when looking from +X.
+    Raster3D_State view_state = state;
+    view_state.has_view = true;
+    view_state.view = Mat4F32_LookAt(V3(5.0f, 0.0f, 0.0f), V3(0.0f, 0.0f, 0.0f), V3(0.0f, 1.0f, 0.0f));
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, x_verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), view_state);
+    Vec4F32 pv = TargetPixel(&target, 32, 32);
+    Check(Raster3D_LinearToSrgb8(pv.r) == 128);
+    Check(Raster3D_LinearToSrgb8(pv.g) == 128);
+    Check(Raster3D_LinearToSrgb8(pv.b) == 255);
+
+    // Normal debug skips lighting/emissive/fog.
+    Raster3D_State noisy_state = state;
+    noisy_state.lit = true;
+    noisy_state.ambient_color = V4(0.3f, 0.3f, 0.3f, 1.0f);
+    noisy_state.light_color = V4(1.0f, 1.0f, 1.0f, 1.0f);
+    noisy_state.emissive = true;
+    noisy_state.emissive_color = V3(1.0f, 0.0f, 0.0f);
+    noisy_state.emissive_intensity = 1.0f;
+    noisy_state.has_fog = true;
+    noisy_state.fog_mode = 1;
+    noisy_state.fog_color = V4(0.0f, 1.0f, 0.0f, 1.0f);
+    noisy_state.fog_start = 0.0f;
+    noisy_state.fog_end = 0.1f;
+    noisy_state.has_camera_pos = true;
+    noisy_state.camera_pos = V3(0.0f, 0.0f, 0.0f);
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), noisy_state);
+    Check(NearColor(TargetPixel(&target, 32, 32), pz, 0.0001f));
+
+    ArenaTemp_End(&temp);
+}
+
+function void
+TestFog(Arena *arena)
+{
+    ArenaTemp temp = ArenaTemp_Begin(arena);
+    Raster3D_Target target = {};
+    Check(Raster3D_TargetInit(arena, &target, 64, 64));
+
+    U16 indices[6] = {};
+    R3D_Vertex verts[4] = {};
+    MakeFullscreenQuad(verts, indices, 0.5f, V4(1.0f, 1.0f, 1.0f, 0.4f));
+
+    Raster3D_State state = {};
+    state.has_camera_pos = true;
+    state.camera_pos = V3(0.0f, 0.0f, 0.0f);
+    state.has_fog = true;
+    state.fog_mode = 1;
+    state.fog_color = V4(0.0f, 0.0f, 1.0f, 1.0f);
+    state.fog_start = 0.25f;
+    state.fog_end = 0.75f;
+
+    // Pixel (32,32) center world pos under identity transforms.
+    F32 ndc_x = ((F32)32 + 0.5f) / 64.0f * 2.0f - 1.0f;
+    F32 ndc_y = 1.0f - ((F32)32 + 0.5f) / 64.0f * 2.0f;
+    F32 dist = sqrtf(ndc_x * ndc_x + ndc_y * ndc_y + 0.5f * 0.5f);
+    F32 expected_f = R3D_FogFactorLinear(dist, 0.25f, 0.75f);
+    Vec4F32 expected = V4(expected_f, expected_f, 1.0f, 0.4f);
+
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), state);
+    Vec4F32 linear_pixel = TargetPixel(&target, 32, 32);
+    Check(NearColor(linear_pixel, expected, 0.002f));
+    Check(Near(linear_pixel.a, 0.4f, 0.0001f));
+
+    // Before start -> factor 1 (no fog); after end -> factor 0 (full fog).
+    Raster3D_State before_state = state;
+    before_state.fog_start = 1.0f;
+    before_state.fog_end = 2.0f;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), before_state);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(1.0f, 1.0f, 1.0f, 0.4f), 0.0005f));
+
+    Raster3D_State after_state = state;
+    after_state.fog_start = 0.1f;
+    after_state.fog_end = 0.2f;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), after_state);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(0.0f, 0.0f, 1.0f, 0.4f), 0.0005f));
+
+    // Exp2: factor = exp(-(density * dist)^2), alpha unchanged.
+    Raster3D_State exp2_state = state;
+    exp2_state.fog_mode = 2;
+    exp2_state.fog_density = 1.0f;
+    F32 exp2_f = R3D_FogFactorExp2(dist, 1.0f);
+    Check(Near(exp2_f, expf(-(dist * dist)), 0.00001f));
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), exp2_state);
+    Check(NearColor(TargetPixel(&target, 32, 32),
+                    V4(exp2_f, exp2_f, 1.0f, 0.4f), 0.002f));
+
+    Raster3D_State exp2_zero = exp2_state;
+    exp2_zero.fog_density = 0.0f;
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawIndexed(&target, verts, 4, indices, 6,
+                         Mat4F32_Identity(), Mat4F32_Identity(), exp2_zero);
+    Check(NearColor(TargetPixel(&target, 32, 32), V4(1.0f, 1.0f, 1.0f, 0.4f), 0.0005f));
+
+    // Unlit vertex colors also receive fog (lines/triangles share the pass).
+    Raster3D_State fogged_white = state;
+    fogged_white.fog_start = 1.0f;
+    fogged_white.fog_end = 2.0f;
+    Raster3D_State fogged_far = state;
+    fogged_far.fog_start = 0.1f;
+    fogged_far.fog_end = 0.2f;
+    R3D_Vertex line_verts[2] = {};
+    U16 line_indices[2] = {0, 1};
+    line_verts[0] = MakeScreenVertex(&target, 10.5f, 20.5f, 0.5f, V4(1.0f, 1.0f, 1.0f, 1.0f));
+    line_verts[1] = MakeScreenVertex(&target, 50.5f, 20.5f, 0.5f, V4(1.0f, 1.0f, 1.0f, 1.0f));
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawLinesIndexed(&target, line_verts, 2, line_indices, 2,
+                              Mat4F32_Identity(), Mat4F32_Identity(), fogged_white);
+    Check(NearColor(TargetPixel(&target, 30, 20), V4(1.0f, 1.0f, 1.0f, 1.0f), 0.0005f));
+    Raster3D_Clear(&target, V4(0.0f, 0.0f, 0.0f, 1.0f), 1.0f);
+    Raster3D_DrawLinesIndexed(&target, line_verts, 2, line_indices, 2,
+                              Mat4F32_Identity(), Mat4F32_Identity(), fogged_far);
+    Check(NearColor(TargetPixel(&target, 30, 20), V4(0.0f, 0.0f, 1.0f, 1.0f), 0.0005f));
+
+    ArenaTemp_End(&temp);
+}
+
+function void
 TestLines(Arena *arena)
 {
     ArenaTemp temp = ArenaTemp_Begin(arena);
@@ -646,6 +946,10 @@ int main(void)
     TestPerspective(&arena);
     TestAlphaBlend(&arena);
     TestLighting(&arena);
+    TestSpecular(&arena);
+    TestEmissive(&arena);
+    TestNormalDebug(&arena);
+    TestFog(&arena);
     TestLines(&arena);
     RenderVisualArtifact(&arena);
 

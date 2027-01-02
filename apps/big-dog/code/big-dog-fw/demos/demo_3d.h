@@ -63,6 +63,9 @@ typedef struct Demo3DState
     B32 animating;
     B32 use_noise;
     B32 use_point_lights;
+    B32 use_specular;
+    B32 use_normal_debug;
+    B32 use_fog;
     B32 show_grid;
     B32 show_axes;
     B32 show_edges;
@@ -228,6 +231,12 @@ Demo3D_DrawModel(R3D_DrawList *scene, const GLTF_Model *model,
         {
             mat.flags |= R3D_MaterialFlag_Transparent;
         }
+        if(mesh->has_emissive)
+        {
+            mat.flags |= R3D_MaterialFlag_Emissive;
+            mat.emissive = mesh->emissive;
+            mat.emissive_intensity = 1.0f; // strength already folded into mesh->emissive
+        }
         R3D_PushGPUMesh(scene, &gpu_meshes[i], root, mat);
     }
 }
@@ -283,6 +292,9 @@ Demo3D_Init(Arena *arena)
     g_demo3d.animating = true;
     g_demo3d.use_noise = true;
     g_demo3d.use_point_lights = true;
+    g_demo3d.use_specular = true;
+    g_demo3d.use_normal_debug = false;
+    g_demo3d.use_fog = false;
     g_demo3d.show_grid = true;
     g_demo3d.show_axes = true;
     g_demo3d.show_edges = false;
@@ -829,6 +841,11 @@ Demo3D_BuildScene(R3D_DrawList *scene, Arena *arena, const HostFrame *frame)
 
     R3D_SetNoise(scene, &g_demo3d.noise, 0.38f, g_demo3d.use_noise ? 0.30f : 0.0f);
 
+    if(g_demo3d.use_fog)
+    {
+        R3D_SetFogLinear(scene, V4(0.34f, 0.38f, 0.48f, 1.0f), 7.0f, 24.0f);
+    }
+
     // Three colored point lights orbiting the scene, each on its own phase.
     F32 light_orbit_radius = 3.3f;
     Vec4F32 light_colors[3] = {
@@ -916,11 +933,28 @@ Demo3D_BuildScene(R3D_DrawList *scene, Arena *arena, const HostFrame *frame)
                          g_demo3d.elephant_textures, elephant_model);
     }
 
-    R3D_PushGPUMesh(scene, &g_demo3d.sphere, sphere_model,
-                    R3D_MaterialLit(V4(0.95f, 0.45f, 0.18f, 1.0f)));
+    Vec4F32 sphere_color = V4(0.95f, 0.45f, 0.18f, 1.0f);
+    R3D_Material sphere_mat = g_demo3d.use_specular
+                                  ? R3D_MaterialPhong(sphere_color, V3(0.9f, 0.85f, 0.75f), 48.0f)
+                                  : R3D_MaterialLit(sphere_color);
+    if(g_demo3d.use_normal_debug)
+    {
+        sphere_mat.flags |= R3D_MaterialFlag_NormalDebug;
+    }
+    R3D_PushGPUMesh(scene, &g_demo3d.sphere, sphere_model, sphere_mat);
 
     R3D_Material cube_mat = R3D_MaterialTexturedLit(V4(1.0f, 1.0f, 1.0f, 1.0f),
                                                     &g_demo3d.checker);
+    if(g_demo3d.use_specular)
+    {
+        cube_mat.flags |= R3D_MaterialFlag_Specular;
+        cube_mat.specular_color = V3(0.85f, 0.85f, 0.80f);
+        cube_mat.shininess = 32.0f;
+    }
+    if(g_demo3d.use_normal_debug)
+    {
+        cube_mat.flags |= R3D_MaterialFlag_NormalDebug;
+    }
     R3D_PushGPUMesh(scene, &g_demo3d.box, cube_model, cube_mat);
 
     B8 draw_box_edges = g_demo3d.show_edges != 0;

@@ -303,6 +303,15 @@ cbuffer Mesh3DConstants : register(b0) {
     float4 point_pos[R3D_MAX_POINT_LIGHTS];   // xyz, w = range
     float4 point_color[R3D_MAX_POINT_LIGHTS]; // rgb sRGB, a = intensity
     float4 extra_params; // x: noise scale, y: noise strength, z: alpha cutoff
+    float4 camera_pos;      // xyz world-space eye
+    float4 view_row0;       // view-space normal transform rows (world normal)
+    float4 view_row1;
+    float4 view_row2;
+    float4 specular_color;  // rgb material specular (sRGB unless LinearColor), a = shininess
+    float4 emissive_color;  // rgb material emissive (sRGB unless LinearColor), a = intensity
+    float4 params2;         // x: specular, y: emissive, z: normal debug, w: unused (tone_map 0)
+    float4 fog_color;       // rgb sRGB
+    float4 fog_params;      // x: mode (0 off, 1 linear, 2 exp2), y: start, z: end, w: density
 };
 Texture2D noise_texture : register(t1);
 SamplerState noise_sampler : register(s1);
@@ -352,6 +361,18 @@ float4 PSMain(VSOut input, bool is_front : SV_IsFrontFace) : SV_TARGET {
     if(extra_params.z > 0.0f && color.a < extra_params.z) {
         discard;
     }
+    if(params2.z > 0.5f) {
+        // View-space normal debug: encode 0.5 + 0.5*n and let the sRGB target
+        // store the encoded value (skip noise, lighting, emissive and fog).
+        float3 vn = float3(dot(view_row0.xyz, input.normal),
+                           dot(view_row1.xyz, input.normal),
+                           dot(view_row2.xyz, input.normal));
+        if(!is_front) {
+            vn = -vn;
+        }
+        float3 dbg = saturate(vn * 0.5f + 0.5f);
+        return float4(SrgbToLinear(dbg), color.a);
+    }
     if(extra_params.y > 0.0f) {
         float2 noise_uv = input.world_pos.xz * extra_params.x +
                           float2(input.world_pos.y * extra_params.x * 0.37f, 0.0f);
@@ -370,6 +391,21 @@ float4 PSMain(VSOut input, bool is_front : SV_IsFrontFace) : SV_TARGET {
         float3 light_rgb = SrgbToLinear(light_color.rgb) * light_color.a;
         float3 accum = ambient + light_rgb * ndl;
 
+        float3 spec_sum = float3(0.0f, 0.0f, 0.0f);
+        float3 v = float3(0.0f, 0.0f, 1.0f);
+        float3 to_eye = camera_pos.xyz - input.world_pos;
+        float eye_dist = length(to_eye);
+        if(eye_dist > 0.00001f) {
+            v = to_eye / eye_dist;
+        }
+        float3 spec_col = (params.w > 0.5f) ? specular_color.rgb : SrgbToLinear(specular_color.rgb);
+        float shininess = max(specular_color.a, 0.0001f);
+        if(params2.x > 0.5f) {
+            float3 h = normalize(l + v);
+            float spec = pow(saturate(dot(n, h)), shininess);
+            spec_sum += spec_col * light_rgb * (spec * ndl);
+        }
+
         int light_count = (int)(params.z + 0.5f);
         for(int i = 0; i < R3D_MAX_POINT_LIGHTS; i += 1) {
             if(i >= light_count) {
@@ -385,9 +421,35 @@ float4 PSMain(VSOut input, bool is_front : SV_IsFrontFace) : SV_TARGET {
                 float pndl = saturate(dot(n, lp));
                 float3 plc = SrgbToLinear(point_color[i].rgb) * point_color[i].a;
                 accum += plc * (pndl * att);
+                if(params2.x > 0.5f) {
+                    float3 ph = normalize(lp + v);
+                    float pspec = pow(saturate(dot(n, ph)), shininess);
+                    spec_sum += spec_col * plc * (pspec * pndl * att);
+                }
             }
         }
-        lit_color = color.rgb * accum;
+        lit_color = color.rgb * accum + spec_sum;
+    }
+    if(params.x < 0.5f && params2.y > 0.5f) {
+        float3 em_col = (params.w > 0.5f) ? emissive_color.rgb : SrgbToLinear(emissive_color.rgb);
+        lit_color += em_col * emissive_color.a;
+    }
+    if(fog_params.x > 0.5f) {
+        float fog_dist = length(camera_pos.xyz - input.world_pos);
+        float fog_f = 1.0f;
+        if(fog_params.x < 1.5f) {
+            float span = fog_params.z - fog_params.y;
+            if(span > 0.0f) {
+                fog_f = saturate((fog_params.z - fog_dist) / span);
+            } else {
+                fog_f = fog_dist < fog_params.y ? 1.0f : 0.0f;
+            }
+        } else {
+            float fd = fog_params.w * fog_dist;
+            fog_f = saturate(exp(-(fd * fd)));
+        }
+        float3 fog_rgb = SrgbToLinear(fog_color.rgb);
+        lit_color = lerp(fog_rgb, lit_color, fog_f);
     }
     return float4(lit_color, color.a);
 }
@@ -432,9 +494,18 @@ typedef struct D3D11_Mesh3DConstants
     F32 point_pos[R3D_MAX_POINT_LIGHTS][4];
     F32 point_color[R3D_MAX_POINT_LIGHTS][4];
     F32 extra_params[4]; // x: noise scale, y: noise strength, z: alpha cutoff
+    F32 camera_pos[4];
+    F32 view_row0[4];
+    F32 view_row1[4];
+    F32 view_row2[4];
+    F32 specular_color[4]; // rgb color, a shininess
+    F32 emissive_color[4]; // rgb color, a intensity
+    F32 params2[4];        // x: specular, y: emissive, z: normal debug, w: unused
+    F32 fog_color[4];      // rgb sRGB
+    F32 fog_params[4];     // x: mode, y: start, z: end, w: density
 } D3D11_Mesh3DConstants;
 
-static_assert(sizeof(D3D11_Mesh3DConstants) == 400, "Mesh 3D cbuffer packing changed");
+static_assert(sizeof(D3D11_Mesh3DConstants) == 544, "Mesh 3D cbuffer packing changed");
 
 function B8
 D3D11_CompileShader(const char *source, const char *debug_name, const char *entry, const char *target,
@@ -2726,12 +2797,43 @@ D3D11_Draw3DDrawList(R3D_DrawList *dl)
         constants.extra_params[1] = has_noise_texture ? dl->noise_strength : 0.0f;
         constants.extra_params[2] = cmd->alpha_cutoff;
 
+        constants.camera_pos[0] = dl->camera_pos.x;
+        constants.camera_pos[1] = dl->camera_pos.y;
+        constants.camera_pos[2] = dl->camera_pos.z;
+        constants.camera_pos[3] = 1.0f;
+        // Mat4F32 is column-major (element(row, col) = m[col*4 + row]); the
+        // shader dots each view row against the world-space normal.
+        constants.view_row0[0] = dl->view.m[0];
+        constants.view_row0[1] = dl->view.m[4];
+        constants.view_row0[2] = dl->view.m[8];
+        constants.view_row0[3] = 0.0f;
+        constants.view_row1[0] = dl->view.m[1];
+        constants.view_row1[1] = dl->view.m[5];
+        constants.view_row1[2] = dl->view.m[9];
+        constants.view_row1[3] = 0.0f;
+        constants.view_row2[0] = dl->view.m[2];
+        constants.view_row2[1] = dl->view.m[6];
+        constants.view_row2[2] = dl->view.m[10];
+        constants.view_row2[3] = 0.0f;
+
+        constants.specular_color[0] = cmd->specular_color.x;
+        constants.specular_color[1] = cmd->specular_color.y;
+        constants.specular_color[2] = cmd->specular_color.z;
+        constants.specular_color[3] = cmd->shininess;
+        constants.emissive_color[0] = cmd->emissive.x;
+        constants.emissive_color[1] = cmd->emissive.y;
+        constants.emissive_color[2] = cmd->emissive.z;
+        constants.emissive_color[3] = cmd->emissive_intensity;
+
         B8 is_unlit = (cmd->flags & R3D_MaterialFlag_Unlit) != 0;
         B8 wants_texture = (cmd->flags & R3D_MaterialFlag_Textured) != 0;
         B8 has_texture = wants_texture && cmd->texture && cmd->texture->srv;
         B8 is_linear_color = (cmd->flags & R3D_MaterialFlag_LinearColor) != 0;
         B8 is_double_sided = (cmd->flags & R3D_MaterialFlag_DoubleSided) != 0;
         B8 is_transparent = (cmd->flags & R3D_MaterialFlag_Transparent) != 0;
+        B8 is_specular = (cmd->flags & R3D_MaterialFlag_Specular) != 0;
+        B8 is_emissive = (cmd->flags & R3D_MaterialFlag_Emissive) != 0;
+        B8 is_normal_debug = (cmd->flags & R3D_MaterialFlag_NormalDebug) != 0;
         B8 is_lines = cmd->mesh->topology == R3D_Topology_Lines;
         // Line fragments are always unlit so lighting/normal never affects them.
         B8 force_unlit = is_unlit || is_lines;
@@ -2739,6 +2841,21 @@ D3D11_Draw3DDrawList(R3D_DrawList *dl)
         constants.params[1] = has_texture ? 1.0f : 0.0f;
         constants.params[2] = (F32)point_light_count;
         constants.params[3] = is_linear_color ? 1.0f : 0.0f;
+
+        constants.params2[0] = is_specular ? 1.0f : 0.0f;
+        constants.params2[1] = is_emissive ? 1.0f : 0.0f;
+        constants.params2[2] = is_normal_debug ? 1.0f : 0.0f;
+        constants.params2[3] = 0.0f;
+
+        B8 has_fog = dl->has_fog != 0;
+        constants.fog_color[0] = dl->fog_color.r;
+        constants.fog_color[1] = dl->fog_color.g;
+        constants.fog_color[2] = dl->fog_color.b;
+        constants.fog_color[3] = dl->fog_color.a;
+        constants.fog_params[0] = has_fog ? (F32)dl->fog_mode : 0.0f;
+        constants.fog_params[1] = dl->fog_start;
+        constants.fog_params[2] = dl->fog_end;
+        constants.fog_params[3] = dl->fog_density;
 
         if(!D3D11_DynamicBufferUpload(g_render.mesh3d_cb, &constants, sizeof(constants),
                                       "mesh3d CB", &draw_err))

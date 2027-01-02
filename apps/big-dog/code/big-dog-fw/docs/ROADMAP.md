@@ -13,7 +13,9 @@ costo/riesgo de testearlas con nuestra infraestructura actual.
   skinning/animación mínima CPU (`Walk` del elefante) y VB dinámico, índice U16.
 - Pipeline 3D: depth test/write, cull back, Lambert con ambiente + 1
   directional + hasta 4 point lights, unlit, textura base, vertex color, flag
-  de color lineal para glTF, sampler Perlin con wrap.
+  de color lineal para glTF, sampler Perlin con wrap; extensiones Phong
+  specular, emissive, normal debug, fog linear/exp2 y metadata emissive de GLB.
+  Tone mapping sigue diferido.
 - Renderer 2D/UI batched: primitivas, SDF, texto FreeType, scissor, alpha blend,
   texturas con `R_TextureOptions` (filtros min/mag/mip, wrap clamp/repeat/mirror,
   anisotropía, SRV sRGB/UNORM y mipmaps CPU).
@@ -69,6 +71,20 @@ costo/riesgo de testearlas con nuestra infraestructura actual.
   configurables, color mask, polygon offset, stencil, alpha-to-coverage),
   two-pass de double-sided transparente y wireframe de mallas triangle en el
   pipeline base (hoy vía `R3D_MakeWireframe`/líneas).
+- [x] **Materiales Phong/emissive/normal debug + fog simple** (parcial):
+  flags `Specular`/`Emissive`/`NormalDebug` y campos en `R3D_Material`,
+  resolución en `R3D_PushGPUMesh`, CB de 544 bytes, shader Blinn-Phong aditivo
+  (directional + point lights), emissive aditivo, normal debug en view space
+  (`0.5+0.5*n`) y fog linear/exp2 por escena con `R3D_SetFogLinear/Exp2/
+  ClearFog` y factores CPU (`R3D_FogFactorLinear/Exp2`) en `render3d.h` +
+  `render_d3d11.h` + `tests/raster3d.h`/tests. Toggles en la demo 3D
+  ("Specular", "Normal debug", "Niebla"), sin tocar cámara/picking/skinning.
+  `RENDER3D.md` documenta fórmulas y CB. Faltan tone mapping y mapas
+  (normal/emissive texture); PBR sigue fuera de objetivo.
+- [x] **GLB emissive metadata**: `GLTF_Mesh.emissive`/`has_emissive` combinan
+  `emissiveFactor` lineal con `KHR_materials_emissive_strength` (default 1) y
+  la demo lo mapea al flag `Emissive` (`gltf.h`, `tests/gltf_test.cpp`,
+  `docs/GLTF.md`). `emissiveTexture` no soportada.
 - [x] **Sorting transparente**: `R3D_SortCommands` estable in-place al inicio
   del pase 3D; opacos primero en orden original y transparentes back-to-front
   por profundidad NDC aproximada del origen del modelo (`sort_depth`) con

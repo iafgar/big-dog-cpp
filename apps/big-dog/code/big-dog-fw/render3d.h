@@ -55,6 +55,12 @@ typedef enum R3D_MaterialFlag
     R3D_MaterialFlag_AlphaTest = 1u << 3,
     R3D_MaterialFlag_DoubleSided = 1u << 4,
     R3D_MaterialFlag_Transparent = 1u << 5,
+    // Blinn-Phong specular highlight (additive, not multiplied by albedo).
+    R3D_MaterialFlag_Specular = 1u << 6,
+    // Additive emissive term (ignored when Unlit).
+    R3D_MaterialFlag_Emissive = 1u << 7,
+    // Output view-space normal encoded as 0.5 + 0.5*n (skips lighting/fog).
+    R3D_MaterialFlag_NormalDebug = 1u << 8,
 } R3D_MaterialFlag;
 
 typedef struct R3D_Material
@@ -63,7 +69,31 @@ typedef struct R3D_Material
     R_Texture *texture;
     U32 flags;
     F32 alpha_cutoff;   // used with AlphaTest; <= 0 means default 0.5
+    Vec3F32 specular_color; // used with Specular (same color space as color)
+    F32 shininess;          // used with Specular; <= 0 means default 32
+    Vec3F32 emissive;       // used with Emissive (same color space as color)
+    F32 emissive_intensity; // used with Emissive; <= 0 means default 1
 } R3D_Material;
+
+function R3D_Material
+R3D_MaterialPhong(Vec4F32 color, Vec3F32 specular, F32 shininess)
+{
+    R3D_Material m = {};
+    m.color = color;
+    m.flags = R3D_MaterialFlag_Specular;
+    m.specular_color = specular;
+    m.shininess = shininess;
+    return m;
+}
+
+function R3D_Material
+R3D_MaterialNormalDebug(Vec4F32 color)
+{
+    R3D_Material m = {};
+    m.color = color;
+    m.flags = R3D_MaterialFlag_NormalDebug;
+    return m;
+}
 
 typedef enum R3D_MeshUsage
 {
@@ -103,6 +133,11 @@ typedef struct R3D_Cmd
     // view_proj) used to sort transparent commands back-to-front.
     F32 sort_depth;
     U32 sort_index; // push order, tie-break for a deterministic stable sort
+    // Resolved material extensions (zero-init off; see R3D_PushGPUMesh).
+    Vec3F32 specular_color;
+    F32 shininess;          // 0 when Specular is off
+    Vec3F32 emissive;
+    F32 emissive_intensity; // 0 when Emissive is off or Unlit
 } R3D_Cmd;
 
 #define R3D_MAX_POINT_LIGHTS 4
@@ -123,6 +158,7 @@ typedef struct R3D_DrawList
     U32 cmd_cap;
 
     Mat4F32 view_proj;
+    Mat4F32 view;       // world -> view (used by NormalDebug); identity default
     Vec3F32 camera_pos;
     Vec4F32 ambient_color;
     Vec3F32 light_dir; // world-space direction from surface toward light
@@ -143,6 +179,14 @@ typedef struct R3D_DrawList
     Rng2F32 viewport;   // render-target pixels, top-left origin, physical pixels
     B8 has_scissor;
     Rng2F32 scissor;    // render-target pixels, top-left origin, physical pixels
+
+    // Optional scene-wide fog. Zero-init (has_fog = false) disables fog.
+    B8 has_fog;
+    U8 fog_mode;        // 1 = linear (R3D_SetFogLinear), 2 = exp2 (R3D_SetFogExp2)
+    Vec4F32 fog_color;  // rgb sRGB like material/lights; alpha unused
+    F32 fog_start;
+    F32 fog_end;
+    F32 fog_density;
 } R3D_DrawList;
 
 function R3D_Material
@@ -188,6 +232,7 @@ R3D_Begin(R3D_DrawList *dl, Arena *arena)
     Platform_MemZero(dl, sizeof(*dl));
     dl->arena = arena;
     dl->view_proj = Mat4F32_Identity();
+    dl->view = Mat4F32_Identity();
     dl->ambient_color = V4(1.0f, 1.0f, 1.0f, 1.0f);
     dl->light_dir = V3(0.0f, 1.0f, 0.0f);
     dl->light_color = V4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -199,6 +244,7 @@ function void
 R3D_SetCamera(R3D_DrawList *dl, Mat4F32 projection, Mat4F32 view, Vec3F32 eye)
 {
     dl->view_proj = Mat4F32_Multiply(projection, view);
+    dl->view = view;
     dl->camera_pos = eye;
 }
 
@@ -271,6 +317,73 @@ R3D_SetScissor(R3D_DrawList *dl, Rng2F32 rect)
     dl->scissor = rect;
 }
 
+// CPU copies of the fog falloff formulas used by the shader, matching
+// three.js conventions. Linear: saturate((end - dist) / (end - start)).
+// Exp2: saturate(exp(-(density * dist)^2)). Negative density acts as 0.
+function F32
+R3D_FogFactorLinear(F32 dist, F32 start, F32 end)
+{
+    F32 range = end - start;
+    B8 valid_range = range > 0.0f;
+    if(!valid_range)
+    {
+        return dist < start ? 1.0f : 0.0f;
+    }
+    F32 factor = (end - dist) / range;
+    return Clamp(0.0f, factor, 1.0f);
+}
+
+function F32
+R3D_FogFactorExp2(F32 dist, F32 density)
+{
+    F32 d = density > 0.0f ? density : 0.0f;
+    F32 x = d * dist;
+    return Clamp(0.0f, expf(-(x * x)), 1.0f);
+}
+
+// Linear fog from fog_start (factor 1) to fog_end (factor 0). If end <= start
+// it is clamped to start + 1e-3 so the falloff range is always valid.
+function void
+R3D_SetFogLinear(R3D_DrawList *dl, Vec4F32 color, F32 start, F32 end)
+{
+    F32 clamped_end = end;
+    B8 end_valid = clamped_end > start;
+    if(!end_valid)
+    {
+        clamped_end = start + 0.001f;
+    }
+    dl->has_fog = true;
+    dl->fog_mode = 1;
+    dl->fog_color = color;
+    dl->fog_start = start;
+    dl->fog_end = clamped_end;
+    dl->fog_density = 0.0f;
+}
+
+// Exponential-squared fog: factor = exp(-(density * dist)^2). Negative
+// density is clamped to 0 (no falloff / factor 1).
+function void
+R3D_SetFogExp2(R3D_DrawList *dl, Vec4F32 color, F32 density)
+{
+    dl->has_fog = true;
+    dl->fog_mode = 2;
+    dl->fog_color = color;
+    dl->fog_start = 0.0f;
+    dl->fog_end = 0.0f;
+    dl->fog_density = density > 0.0f ? density : 0.0f;
+}
+
+function void
+R3D_ClearFog(R3D_DrawList *dl)
+{
+    dl->has_fog = false;
+    dl->fog_mode = 0;
+    dl->fog_color = V4(0.0f, 0.0f, 0.0f, 0.0f);
+    dl->fog_start = 0.0f;
+    dl->fog_end = 0.0f;
+    dl->fog_density = 0.0f;
+}
+
 function void
 R3D_EnsureCmds(R3D_DrawList *dl)
 {
@@ -315,6 +428,20 @@ R3D_PushGPUMesh(R3D_DrawList *dl, const R3D_GPUMesh *mesh, Mat4F32 model, R3D_Ma
     cmd->flags = material.flags;
     B8 alpha_test = (material.flags & R3D_MaterialFlag_AlphaTest) != 0;
     cmd->alpha_cutoff = alpha_test ? (material.alpha_cutoff > 0.0f ? material.alpha_cutoff : 0.5f) : 0.0f;
+
+    B8 has_specular = (material.flags & R3D_MaterialFlag_Specular) != 0;
+    cmd->specular_color = has_specular ? material.specular_color : V3(0.0f, 0.0f, 0.0f);
+    cmd->shininess = has_specular ? (material.shininess > 0.0f ? material.shininess : 32.0f) : 0.0f;
+
+    B8 has_emissive_flag = (material.flags & R3D_MaterialFlag_Emissive) != 0;
+    B8 is_unlit = (material.flags & R3D_MaterialFlag_Unlit) != 0;
+    B8 has_emissive = has_emissive_flag && !is_unlit;
+    cmd->emissive = has_emissive ? material.emissive : V3(0.0f, 0.0f, 0.0f);
+    cmd->emissive_intensity = has_emissive
+                                  ? (material.emissive_intensity > 0.0f
+                                         ? material.emissive_intensity
+                                         : 1.0f)
+                                  : 0.0f;
 
     // Approximate per-object depth from the model origin in NDC. Objects
     // behind the camera (w <= 0) or otherwise non-finite fall back to 0.
