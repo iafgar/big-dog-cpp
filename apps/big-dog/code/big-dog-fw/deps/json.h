@@ -20,10 +20,12 @@
 // exact (user, ptr, size) used for allocation (free may be NULL for arena-like
 // allocators).
 //
-// The parser is strict RFC 8259: no comments, no trailing commas, no NaN or
-// Infinity, no duplicate object keys, no trailing data, valid UTF-8, and an
-// optional UTF-8 BOM at the start of the input. Strings are decoded to UTF-8
-// (including \uXXXX surrogate pairs) and may contain NUL bytes.
+// By default the parser is strict RFC 8259 (ISO/IEC 21778:2017): no comments,
+// no trailing commas, no NaN or Infinity, no duplicate object keys, no trailing
+// data, valid UTF-8, and an optional UTF-8 BOM at the start of the input.
+// Lax extensions are opt-in flags passed to json_document_init(); strict mode
+// is flags == 0. Strings are decoded to UTF-8 (including \uXXXX surrogate
+// pairs) and may contain NUL bytes.
 //
 // Numbers keep the original literal text (so unknown values can be written
 // back verbatim) and expose exact integer getters failing on range overflow.
@@ -69,7 +71,26 @@ typedef enum json_error_code
     JSON_ERROR_STRING_UTF8,
     JSON_ERROR_NUMBER,
     JSON_ERROR_DUPLICATE_KEY,
+    JSON_ERROR_COMMENT,
 } json_error_code;
+
+// Opt-in parser extensions. Strict ISO/IEC 21778:2017 is JSON_FLAG_ISO_STRICT (0).
+typedef enum json_flags
+{
+    JSON_FLAG_ISO_STRICT = 0,
+    JSON_FLAG_ALLOW_COMMENTS = 1u << 0,            // // line and /* block */ comments
+    JSON_FLAG_ALLOW_TRAILING_COMMAS = 1u << 1,     // [1,] and {"a":1,}
+    JSON_FLAG_ALLOW_NAN_INFINITY = 1u << 2,        // [+-]?NaN/Infinity literals (case-insensitive) and overflow
+    JSON_FLAG_DUPLICATE_KEYS_FIRST = 1u << 3,      // keep first value on duplicate key
+    JSON_FLAG_DUPLICATE_KEYS_LAST = 1u << 4,       // keep last value on duplicate key
+    JSON_FLAG_IGNORE_TRAILING_DATA = 1u << 5,      // ignore anything after the root value
+} json_flags;
+
+typedef enum json_write_flags
+{
+    JSON_WRITE_FLAG_NONE = 0,
+    JSON_WRITE_FLAG_ISO_STRICT = 1u << 0,          // reject non-finite NaN/Infinity literals
+} json_write_flags;
 
 typedef struct json_error
 {
@@ -97,11 +118,12 @@ typedef struct json_document json_document;
 
 typedef int (*json_write_fn)(void *user, const char *data, size_t len);
 
-// Lifetime
-JSON_API int json_document_init(json_document *doc, const json_allocator *allocator);
+// Lifetime. flags is a bitwise OR of json_flags; 0 selects strict parsing.
+JSON_API int json_document_init(json_document *doc, const json_allocator *allocator,
+                                unsigned flags);
 JSON_API void json_document_destroy(json_document *doc);
 JSON_API int json_parse(json_document *doc, const void *data, size_t len,
-                        const json_allocator *allocator, json_error *error);
+                        json_error *error);
 JSON_API const json_value *json_document_root(const json_document *doc);
 JSON_API json_value *json_document_root_mut(json_document *doc);
 JSON_API int json_document_set_root(json_document *doc, json_value *root);
@@ -135,8 +157,11 @@ JSON_API int json_object_set(json_document *doc, json_value *object,
                              const char *key, size_t key_len, json_value *value);
 
 // Writer. indent <= 0 writes compact JSON; indent > 0 pretty-prints with that
-// many spaces per level. Returns 1 on success, 0 if the callback returns 0.
-JSON_API int json_write(const json_value *value, json_write_fn write_fn, void *user, int indent);
+// many spaces per level. flags is a bitwise OR of json_write_flags; with
+// JSON_WRITE_FLAG_ISO_STRICT, NaN/Infinity literals make the write fail.
+// Returns 1 on success, 0 if the callback returns 0 or a value is rejected.
+JSON_API int json_write(const json_value *value, json_write_fn write_fn, void *user,
+                        int indent, unsigned flags);
 
 JSON_API const char *json_error_string(int code);
 
@@ -202,6 +227,7 @@ typedef struct json_member
 struct json_document
 {
     json_allocator alloc;
+    unsigned flags;
     json_chunk *chunks;
     unsigned char *cur;
     size_t cur_cap;
@@ -280,6 +306,44 @@ json_doc_alloc(json_document *doc, size_t size, size_t alignment)
     return result;
 }
 
+typedef struct json_doc_mark
+{
+    json_chunk *chunks;
+    unsigned char *cur;
+    size_t cur_cap;
+    size_t cur_used;
+} json_doc_mark;
+
+static json_doc_mark
+json_doc_mark_save(json_document *doc)
+{
+    json_doc_mark mark;
+    mark.chunks = doc->chunks;
+    mark.cur = doc->cur;
+    mark.cur_cap = doc->cur_cap;
+    mark.cur_used = doc->cur_used;
+    return mark;
+}
+
+static void
+json_doc_rollback(json_document *doc, json_doc_mark mark)
+{
+    if(doc->chunks != mark.chunks)
+    {
+        json_chunk *chunk = doc->chunks;
+        while(chunk && chunk != mark.chunks)
+        {
+            json_chunk *prev = chunk->prev;
+            if(doc->alloc.free) doc->alloc.free(doc->alloc.user, chunk, chunk->size);
+            chunk = prev;
+        }
+        doc->chunks = mark.chunks;
+    }
+    doc->cur = mark.cur;
+    doc->cur_cap = mark.cur_cap;
+    doc->cur_used = mark.cur_used;
+}
+
 static char *
 json_doc_strdup(json_document *doc, const char *data, size_t len)
 {
@@ -295,9 +359,26 @@ json_doc_strdup(json_document *doc, const char *data, size_t len)
 //
 
 JSON_API int
-json_document_init(json_document *doc, const json_allocator *allocator)
+json_document_init(json_document *doc, const json_allocator *allocator, unsigned flags)
 {
     if(!doc) return 0;
+
+    unsigned known_flags = (unsigned)(JSON_FLAG_ALLOW_COMMENTS |
+                                      JSON_FLAG_ALLOW_TRAILING_COMMAS |
+                                      JSON_FLAG_ALLOW_NAN_INFINITY |
+                                      JSON_FLAG_DUPLICATE_KEYS_FIRST |
+                                      JSON_FLAG_DUPLICATE_KEYS_LAST |
+                                      JSON_FLAG_IGNORE_TRAILING_DATA);
+    unsigned unknown_flags = flags & ~known_flags;
+    if(unknown_flags != 0) return 0;
+
+    unsigned duplicate_modes = flags & (unsigned)(JSON_FLAG_DUPLICATE_KEYS_FIRST |
+                                                  JSON_FLAG_DUPLICATE_KEYS_LAST);
+    int conflicting_duplicate_modes =
+        duplicate_modes == (unsigned)(JSON_FLAG_DUPLICATE_KEYS_FIRST |
+                                      JSON_FLAG_DUPLICATE_KEYS_LAST);
+    if(conflicting_duplicate_modes) return 0;
+
     memset(doc, 0, sizeof(*doc));
 
     if(allocator)
@@ -320,6 +401,7 @@ json_document_init(json_document *doc, const json_allocator *allocator)
 #endif
     }
 
+    doc->flags = flags;
     return 1;
 }
 
@@ -623,11 +705,61 @@ json_parser_fail(json_parser *p, int code, size_t offset)
 static void
 json_skip_ws(json_parser *p)
 {
+    unsigned flags = p->doc->flags;
+    int allow_comments = (flags & JSON_FLAG_ALLOW_COMMENTS) != 0;
+
     while(p->pos < p->len)
     {
         unsigned char c = p->data[p->pos];
-        if(c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos += 1;
-        else break;
+        if(c == ' ' || c == '\t' || c == '\n' || c == '\r')
+        {
+            p->pos += 1;
+            continue;
+        }
+        if(!allow_comments || c != '/') break;
+
+        if(p->pos + 1 >= p->len)
+        {
+            json_parser_fail(p, JSON_ERROR_COMMENT, p->pos);
+            p->pos = p->len;
+            return;
+        }
+
+        unsigned char next = p->data[p->pos + 1];
+        if(next == '/')
+        {
+            p->pos += 2;
+            while(p->pos < p->len &&
+                  p->data[p->pos] != '\n' && p->data[p->pos] != '\r')
+            {
+                p->pos += 1;
+            }
+            continue;
+        }
+        if(next == '*')
+        {
+            size_t comment_start = p->pos;
+            p->pos += 2;
+            int closed = 0;
+            while(p->pos + 1 < p->len)
+            {
+                if(p->data[p->pos] == '*' && p->data[p->pos + 1] == '/')
+                {
+                    p->pos += 2;
+                    closed = 1;
+                    break;
+                }
+                p->pos += 1;
+            }
+            if(!closed)
+            {
+                json_parser_fail(p, JSON_ERROR_COMMENT, comment_start);
+                p->pos = p->len;
+                return;
+            }
+            continue;
+        }
+        break;
     }
 }
 
@@ -913,6 +1045,69 @@ json_parse_string_raw(json_parser *p, json_string *out)
 static json_value *
 json_parse_value(json_parser *p);
 
+static int
+json_is_value_terminator(json_parser *p, unsigned char c)
+{
+    if(c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+       c == ',' || c == ']' || c == '}')
+    {
+        return 1;
+    }
+    unsigned flags = p->doc->flags;
+    int comments_end_token = (flags & JSON_FLAG_ALLOW_COMMENTS) && c == '/';
+    int trailing_data_ignored = (flags & JSON_FLAG_IGNORE_TRAILING_DATA) != 0;
+    return comments_end_token || trailing_data_ignored;
+}
+
+static int
+json_match_word_ci(const unsigned char *data, size_t len, size_t pos, const char *word)
+{
+    size_t word_len = strlen(word);
+    if(pos + word_len > len) return 0;
+    for(size_t i = 0; i < word_len; i += 1)
+    {
+        unsigned char c = data[pos + i];
+        if(c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if(c != (unsigned char)word[i]) return 0;
+    }
+    return 1;
+}
+
+static json_value *
+json_parse_special_number(json_parser *p, size_t end, double d, int negative)
+{
+    size_t start = p->pos;
+    if(end < p->len && !json_is_value_terminator(p, p->data[end]))
+    {
+        json_parser_fail(p, JSON_ERROR_NUMBER, start);
+        return NULL;
+    }
+
+    size_t literal_len = end - start;
+    char *raw = (char *)json_doc_alloc(p->doc, literal_len + 1, 1);
+    if(!raw)
+    {
+        json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, start);
+        return NULL;
+    }
+    memcpy(raw, p->data + start, literal_len);
+    raw[literal_len] = '\0';
+
+    json_value *value = json_alloc_value(p->doc, JSON_TYPE_NUMBER);
+    if(!value)
+    {
+        json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, start);
+        return NULL;
+    }
+    value->as.number.d = d;
+    value->as.number.raw = raw;
+    value->as.number.raw_len = literal_len;
+    value->as.number.is_integer = 0;
+    value->as.number.is_negative = negative;
+    p->pos = end;
+    return value;
+}
+
 static json_value *
 json_parse_number(json_parser *p)
 {
@@ -981,9 +1176,7 @@ json_parse_number(json_parser *p)
 
     if(at < p->len)
     {
-        unsigned char c = p->data[at];
-        int terminator = (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
-                          c == ',' || c == ']' || c == '}');
+        int terminator = json_is_value_terminator(p, p->data[at]);
         if(!terminator)
         {
             json_parser_fail(p, JSON_ERROR_NUMBER, start);
@@ -1003,7 +1196,10 @@ json_parse_number(json_parser *p)
 
     char *end = NULL;
     double d = strtod(raw, &end);
-    if(!end || (size_t)(end - raw) != token_len || !isfinite(d))
+    int allow_non_finite = (p->doc->flags & JSON_FLAG_ALLOW_NAN_INFINITY) != 0;
+    int invalid_number = !end || (size_t)(end - raw) != token_len;
+    int rejected_overflow = !allow_non_finite && !isfinite(d);
+    if(invalid_number || rejected_overflow)
     {
         json_parser_fail(p, JSON_ERROR_NUMBER, start);
         return NULL;
@@ -1098,6 +1294,14 @@ json_parse_array(json_parser *p)
     while(1)
     {
         json_skip_ws(p);
+        int trailing_comma = (p->doc->flags & JSON_FLAG_ALLOW_TRAILING_COMMAS) != 0;
+        int at_closing = p->pos < p->len && p->data[p->pos] == ']';
+        if(trailing_comma && at_closing)
+        {
+            p->pos += 1;
+            p->depth -= 1;
+            return array;
+        }
         json_value *item = json_parse_value(p);
         if(!item) return NULL;
         if(!json_array_push(p->doc, array, item))
@@ -1159,10 +1363,22 @@ json_parse_object(json_parser *p)
     while(1)
     {
         json_skip_ws(p);
+        unsigned flags = p->doc->flags;
+        int trailing_comma = (flags & JSON_FLAG_ALLOW_TRAILING_COMMAS) != 0;
+        int at_closing = p->pos < p->len && p->data[p->pos] == '}';
+        if(trailing_comma && at_closing)
+        {
+            p->pos += 1;
+            p->depth -= 1;
+            return object;
+        }
+
+        json_doc_mark value_mark = json_doc_mark_save(p->doc);
         size_t key_offset = p->pos;
         json_string key = {0};
         if(!json_parse_string_raw(p, &key)) return NULL;
 
+        size_t existing_index = (size_t)-1;
         for(size_t i = 0; i < object->as.object.count; i += 1)
         {
             json_member *existing = &object->as.object.items[i];
@@ -1170,9 +1386,19 @@ json_parse_object(json_parser *p)
                        (key.len == 0 || memcmp(existing->key.data, key.data, key.len) == 0);
             if(same)
             {
-                json_parser_fail(p, JSON_ERROR_DUPLICATE_KEY, key_offset);
-                return NULL;
+                existing_index = i;
+                break;
             }
+        }
+
+        int keep_first_duplicate = (flags & JSON_FLAG_DUPLICATE_KEYS_FIRST) != 0;
+        int keep_last_duplicate = (flags & JSON_FLAG_DUPLICATE_KEYS_LAST) != 0;
+        int duplicate_allowed = keep_first_duplicate || keep_last_duplicate;
+        int duplicate_found = existing_index != (size_t)-1;
+        if(duplicate_found && !duplicate_allowed)
+        {
+            json_parser_fail(p, JSON_ERROR_DUPLICATE_KEY, key_offset);
+            return NULL;
         }
 
         json_skip_ws(p);
@@ -1187,33 +1413,49 @@ json_parse_object(json_parser *p)
         json_value *value = json_parse_value(p);
         if(!value) return NULL;
 
-        if(object->as.object.count == object->as.object.cap)
+        if(duplicate_found)
         {
-            size_t new_cap = object->as.object.cap ? object->as.object.cap * 2 : 4;
-            if(new_cap < object->as.object.cap || new_cap > ((size_t)-1) / sizeof(json_member))
+            if(keep_first_duplicate)
             {
-                json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, p->pos);
-                return NULL;
+                // Key and value were fully parsed/validated; drop their
+                // allocations instead of keeping unreachable nodes.
+                json_doc_rollback(p->doc, value_mark);
             }
-            json_member *new_items = (json_member *)json_doc_alloc(
-                p->doc, new_cap * sizeof(json_member), 8);
-            if(!new_items)
+            else if(keep_last_duplicate)
             {
-                json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, p->pos);
-                return NULL;
+                object->as.object.items[existing_index].value = value;
             }
-            if(object->as.object.count)
-            {
-                memcpy(new_items, object->as.object.items,
-                       object->as.object.count * sizeof(json_member));
-            }
-            object->as.object.items = new_items;
-            object->as.object.cap = new_cap;
         }
+        else
+        {
+            if(object->as.object.count == object->as.object.cap)
+            {
+                size_t new_cap = object->as.object.cap ? object->as.object.cap * 2 : 4;
+                if(new_cap < object->as.object.cap || new_cap > ((size_t)-1) / sizeof(json_member))
+                {
+                    json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, p->pos);
+                    return NULL;
+                }
+                json_member *new_items = (json_member *)json_doc_alloc(
+                    p->doc, new_cap * sizeof(json_member), 8);
+                if(!new_items)
+                {
+                    json_parser_fail(p, JSON_ERROR_OUT_OF_MEMORY, p->pos);
+                    return NULL;
+                }
+                if(object->as.object.count)
+                {
+                    memcpy(new_items, object->as.object.items,
+                           object->as.object.count * sizeof(json_member));
+                }
+                object->as.object.items = new_items;
+                object->as.object.cap = new_cap;
+            }
 
-        json_member *member = &object->as.object.items[object->as.object.count++];
-        member->key = key;
-        member->value = value;
+            json_member *member = &object->as.object.items[object->as.object.count++];
+            member->key = key;
+            member->value = value;
+        }
 
         json_skip_ws(p);
         if(p->pos >= p->len)
@@ -1264,6 +1506,28 @@ json_parse_value(json_parser *p)
         v->as.string = str;
         return v;
     }
+    int allow_special_numbers = (p->doc->flags & JSON_FLAG_ALLOW_NAN_INFINITY) != 0;
+    if(allow_special_numbers)
+    {
+        size_t word_pos = p->pos;
+        int negative = 0;
+        if(word_pos < p->len && (p->data[word_pos] == '+' || p->data[word_pos] == '-'))
+        {
+            negative = p->data[word_pos] == '-';
+            word_pos += 1;
+        }
+        if(json_match_word_ci(p->data, p->len, word_pos, "nan"))
+        {
+            double d = negative ? -(double)NAN : (double)NAN;
+            return json_parse_special_number(p, word_pos + 3, d, negative);
+        }
+        if(json_match_word_ci(p->data, p->len, word_pos, "infinity"))
+        {
+            double d = negative ? -(double)INFINITY : (double)INFINITY;
+            return json_parse_special_number(p, word_pos + 8, d, negative);
+        }
+    }
+
     if(c == '-' || (c >= '0' && c <= '9')) return json_parse_number(p);
 
     if(p->pos + 4 <= p->len && memcmp(p->data + p->pos, "true", 4) == 0)
@@ -1330,16 +1594,10 @@ json_error_locate(const unsigned char *data, size_t len, size_t offset,
 }
 
 JSON_API int
-json_parse(json_document *doc, const void *data, size_t len,
-           const json_allocator *allocator, json_error *error)
+json_parse(json_document *doc, const void *data, size_t len, json_error *error)
 {
     if(error) memset(error, 0, sizeof(*error));
-    if(!doc || (!data && len > 0))
-    {
-        if(error) error->code = JSON_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-    if(!json_document_init(doc, allocator))
+    if(!doc || !doc->alloc.alloc || (!data && len > 0))
     {
         if(error) error->code = JSON_ERROR_INVALID_ARGUMENT;
         return 0;
@@ -1359,11 +1617,19 @@ json_parse(json_document *doc, const void *data, size_t len,
     json_value *root = json_parse_value(&p);
     if(root)
     {
-        json_skip_ws(&p);
-        if(p.pos != p.len)
+        int ignore_trailing = (doc->flags & JSON_FLAG_IGNORE_TRAILING_DATA) != 0;
+        if(!ignore_trailing)
         {
-            json_parser_fail(&p, JSON_ERROR_TRAILING_DATA, p.pos);
-            root = NULL;
+            json_skip_ws(&p);
+            if(p.error != JSON_OK)
+            {
+                root = NULL;
+            }
+            else if(p.pos != p.len)
+            {
+                json_parser_fail(&p, JSON_ERROR_TRAILING_DATA, p.pos);
+                root = NULL;
+            }
         }
     }
 
@@ -1414,6 +1680,7 @@ typedef struct json_writer
     int indent;
     int depth;
     int failed;
+    unsigned flags;
 } json_writer;
 
 static void
@@ -1513,6 +1780,19 @@ json_writer_i64(json_writer *w, int64_t value)
     }
 }
 
+static int
+json_raw_looks_like_json_number(const char *raw, size_t len)
+{
+    if(!raw || len == 0) return 0;
+    size_t at = 0;
+    if(raw[at] == '-')
+    {
+        at += 1;
+        if(at >= len) return 0;
+    }
+    return raw[at] >= '0' && raw[at] <= '9';
+}
+
 static void
 json_writer_value(json_writer *w, const json_value *value)
 {
@@ -1535,9 +1815,15 @@ json_writer_value(json_writer *w, const json_value *value)
         } break;
         case JSON_TYPE_NUMBER:
         {
+            int strict = (w->flags & JSON_WRITE_FLAG_ISO_STRICT) != 0;
             if(value->as.number.raw)
             {
-                json_writer_emit(w, value->as.number.raw, value->as.number.raw_len);
+                int raw_is_json_number =
+                    json_raw_looks_like_json_number(value->as.number.raw,
+                                                    value->as.number.raw_len);
+                int reject_raw = strict && !raw_is_json_number;
+                if(reject_raw) w->failed = 1;
+                else json_writer_emit(w, value->as.number.raw, value->as.number.raw_len);
             }
             else if(value->as.number.is_integer)
             {
@@ -1546,10 +1832,15 @@ json_writer_value(json_writer *w, const json_value *value)
             }
             else
             {
-                char buf[64];
-                int n = snprintf(buf, sizeof(buf), "%.17g", value->as.number.d);
-                if(n <= 0 || (size_t)n >= sizeof(buf)) w->failed = 1;
-                else json_writer_emit(w, buf, (size_t)n);
+                int reject_non_finite = strict && !isfinite(value->as.number.d);
+                if(reject_non_finite) w->failed = 1;
+                else
+                {
+                    char buf[64];
+                    int n = snprintf(buf, sizeof(buf), "%.17g", value->as.number.d);
+                    if(n <= 0 || (size_t)n >= sizeof(buf)) w->failed = 1;
+                    else json_writer_emit(w, buf, (size_t)n);
+                }
             }
         } break;
         case JSON_TYPE_STRING:
@@ -1608,14 +1899,17 @@ json_writer_value(json_writer *w, const json_value *value)
 }
 
 JSON_API int
-json_write(const json_value *value, json_write_fn write_fn, void *user, int indent)
+json_write(const json_value *value, json_write_fn write_fn, void *user,
+           int indent, unsigned flags)
 {
-    if(!value || !write_fn || indent < 0) return 0;
+    unsigned unknown_flags = flags & ~(unsigned)JSON_WRITE_FLAG_ISO_STRICT;
+    if(!value || !write_fn || indent < 0 || unknown_flags != 0) return 0;
     json_writer w = {0};
     w.write_fn = write_fn;
     w.user = user;
     w.indent = indent;
     w.depth = 0;
+    w.flags = flags;
     json_writer_value(&w, value);
     return w.failed ? 0 : 1;
 }
@@ -1637,6 +1931,7 @@ json_error_string(int code)
         case JSON_ERROR_STRING_UTF8: return "invalid UTF-8 in string";
         case JSON_ERROR_NUMBER: return "invalid number";
         case JSON_ERROR_DUPLICATE_KEY: return "duplicate object key";
+        case JSON_ERROR_COMMENT: return "invalid comment";
         default: return "unknown error";
     }
 }
