@@ -26,6 +26,14 @@ costo/riesgo de testearlas con nuestra infraestructura actual.
 
 - [x] **Math/cámara/frustum/picking**: `QuatF32`, `Box3F32`, `SphereF32`,
   `FrustumF32`, `Camera3DF32`, `Ray3F32` (`math3d.h`, `tests/math3d_test.cpp`).
+- [x] **Cámara orbital + ray picking (demo 3D)**: estado orbital en
+  `Demo3DState` (target/yaw/pitch/distancia/auto-orbit, defaults equivalentes a
+  la vista original), drag derecho = orbitar, drag medio = pan, rueda = zoom,
+  botones "Auto-orbit"/"Reset cámara" y gating contra el rect del contenido UI;
+  `R3D_RaycastMesh` CPU en `render3d.h` con selección por click de piso, cubo,
+  esfera, árbol y elefante skinned, info en sidebar y marcador de impacto
+  (`tests/render3d_test.cpp`, `docs/RENDER3D.md`). Faltan controles genéricos
+  (`OrbitControls`/`TransformControls`), raycast por bounds/BVH y gizmos.
 - [x] **Infra de tests 3D**: rasterizador CPU determinístico con depth, culling,
   UV, alpha blend y Lambert (`tests/raster3d.h`, `tests/raster3d_test.cpp` +
   PNG en `BUILD.out/Raster3D_test.png`).

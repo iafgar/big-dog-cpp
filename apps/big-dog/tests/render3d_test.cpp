@@ -795,6 +795,90 @@ TestTransparentSort(Arena *arena)
     Check(dl.cmd_count == 0);
 }
 
+function void
+TestRaycastMesh(Arena *arena)
+{
+    R3D_MeshData box = R3D_MakeBox(arena, 2.0f, 2.0f, 2.0f);
+    R3D_MeshData plane = R3D_MakePlane(arena, 1.0f, 1.0f);
+    R3D_MeshData sphere = R3D_MakeSphere(arena, 1.0f, 32, 16);
+
+    // Unit-scale box from +Z: nearest face is z = +1 at distance 4.
+    Ray3F32 box_ray = { V3(0.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, -1.0f) };
+    F32 t = -1.0f;
+    Check(R3D_RaycastMesh(&box, Mat4F32_Identity(), box_ray, &t));
+    Check(Near(t, 4.0f, 0.0001f));
+    Check(t < 6.0f); // front face, not the far face at t = 6
+
+    // out_t is optional and misses return false without requiring it.
+    Check(R3D_RaycastMesh(&box, Mat4F32_Identity(), box_ray, null));
+    Ray3F32 box_miss = { V3(2.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, -1.0f) };
+    Check(!R3D_RaycastMesh(&box, Mat4F32_Identity(), box_miss, &t));
+
+    // Ray behind the box points away: no hit.
+    Ray3F32 box_back = { V3(0.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, 1.0f) };
+    Check(!R3D_RaycastMesh(&box, Mat4F32_Identity(), box_back, &t));
+
+    // Transformed model: T(3,1,0) * RotY(90) * Scale(2,4,6) turns the local
+    // 2x2x2 box into world half extents (6, 4, 2) centered at (3,1,0).
+    Mat4F32 model = Mat4F32_Multiply(
+        Mat4F32_Translate(V3(3.0f, 1.0f, 0.0f)),
+        Mat4F32_Multiply(Mat4F32_RotateY(1.57079633f),
+                         Mat4F32_Scale(V3(2.0f, 4.0f, 6.0f))));
+    Ray3F32 z_ray = { V3(3.0f, 1.0f, 10.0f), V3(0.0f, 0.0f, -1.0f) };
+    Check(R3D_RaycastMesh(&box, model, z_ray, &t));
+    Check(Near(t, 8.0f, 0.0001f)); // world front face z = +2
+    Ray3F32 x_ray = { V3(10.0f, 1.0f, 0.0f), V3(-1.0f, 0.0f, 0.0f) };
+    Check(R3D_RaycastMesh(&box, model, x_ray, &t));
+    Check(Near(t, 1.0f, 0.0001f)); // longest axis comes from local Z * 6
+    Ray3F32 y_miss = { V3(3.0f, 6.0f, 10.0f), V3(0.0f, 0.0f, -1.0f) };
+    Check(!R3D_RaycastMesh(&box, model, y_miss, &t));
+
+    // Ground plane: scaled 24x24 at y=-1.5, double-sided.
+    Mat4F32 ground = Mat4F32_Multiply(Mat4F32_Translate(V3(0.0f, -1.5f, 0.0f)),
+                                      Mat4F32_Scale(V3(24.0f, 1.0f, 24.0f)));
+    Ray3F32 down_ray = { V3(0.0f, 5.0f, 0.0f), V3(0.0f, -1.0f, 0.0f) };
+    Check(R3D_RaycastMesh(&plane, ground, down_ray, &t));
+    Check(Near(t, 6.5f, 0.0001f));
+    Ray3F32 up_ray = { V3(0.0f, -5.0f, 0.0f), V3(0.0f, 1.0f, 0.0f) };
+    Check(R3D_RaycastMesh(&plane, ground, up_ray, &t));
+    Check(Near(t, 3.5f, 0.0001f));
+    Ray3F32 far_ray = { V3(20.0f, 5.0f, 20.0f), V3(0.0f, -1.0f, 0.0f) };
+    Check(!R3D_RaycastMesh(&plane, ground, far_ray, &t));
+
+    // Sphere at origin radius 1: faceted mesh hit near distance 4.
+    Ray3F32 sphere_ray = { V3(0.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, -1.0f) };
+    Check(R3D_RaycastMesh(&sphere, Mat4F32_Identity(), sphere_ray, &t));
+    Check(t > 3.9f && t < 4.2f);
+    Ray3F32 sphere_miss = { V3(0.0f, 2.0f, 5.0f), V3(0.0f, 0.0f, -1.0f) };
+    Check(!R3D_RaycastMesh(&sphere, Mat4F32_Identity(), sphere_miss, &t));
+
+    // Nearest among multiple candidates: nearer translated box wins.
+    Mat4F32 near_model = Mat4F32_Translate(V3(0.0f, 0.0f, 1.0f));
+    F32 t_near = -1.0f;
+    Check(R3D_RaycastMesh(&box, near_model, box_ray, &t_near));
+    Check(Near(t_near, 3.0f, 0.0001f));
+    Check(t_near < t);
+
+    // Camera unprojection + mesh raycast integration.
+    Camera3DF32 cam = Camera3DF32_MakePerspective(
+        V3(0.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, 0.0f), V3(0.0f, 1.0f, 0.0f),
+        DegToRad(50.0f), 1.0f, 0.1f, 100.0f);
+    Mat4F32 inv_view_proj = {};
+    Check(Mat4F32_Inverse(cam.view_proj, &inv_view_proj));
+    Ray3F32 pick_ray = Ray3F32_FromNdc(inv_view_proj, cam.position, 0.0f, 0.0f);
+    Check(R3D_RaycastMesh(&box, Mat4F32_Identity(), pick_ray, &t));
+    Check(Near(t, 4.0f, 0.0001f));
+
+    // Invalid inputs are rejected.
+    Check(!R3D_RaycastMesh(null, Mat4F32_Identity(), box_ray, &t));
+    Ray3F32 zero_ray = { V3(0.0f, 0.0f, 5.0f), V3(0.0f, 0.0f, 0.0f) };
+    Check(!R3D_RaycastMesh(&box, Mat4F32_Identity(), zero_ray, &t));
+    Mat4F32 singular = Mat4F32_Scale(V3(0.0f, 1.0f, 1.0f));
+    Check(!R3D_RaycastMesh(&box, singular, box_ray, &t));
+    R3D_MeshData lines = R3D_MakeAxes(arena, 1.0f);
+    Check(!R3D_RaycastMesh(&lines, Mat4F32_Identity(), box_ray, &t));
+}
+
 int main(void)
 {
     Arena arena = Arena_Alloc(Mebibyte(16), 8);
@@ -806,6 +890,7 @@ int main(void)
     TestLinesDrawList(&arena);
     TestRendererState(&arena);
     TestTransparentSort(&arena);
+    TestRaycastMesh(&arena);
 
     Arena_Release(&arena);
 

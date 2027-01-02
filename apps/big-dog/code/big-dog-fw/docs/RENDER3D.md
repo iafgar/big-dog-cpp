@@ -29,7 +29,8 @@ D3D11 / target sRGB         se dibuja antes del pase 2D/UI
   `R3D_Material`, `R3D_Cmd`, `R3D_DrawList`,
   `R3D_TopologyIsValid`, `R3D_Begin/SetCamera/SetLighting/AddPointLight/SetNoise/SetClearColor/SetViewport/SetScissor/PushGPUMesh/PushLines/SortCommands`,
   `R3D_SrgbToLinear`, `R3D_GPUMeshCreate/R3D_GPUMeshCreateEx/R3D_GPUMeshUpdateVertices/R3D_GPUMeshRelease`, generadores `R3D_MakeBox`,
-  `R3D_MakePlane`, `R3D_MakeSphere` y generadores de líneas
+  `R3D_MakePlane`, `R3D_MakeSphere`, `R3D_RaycastMesh` (raycast CPU contra
+  triángulos) y generadores de líneas
   `R3D_MakeBoxEdges`, `R3D_MakeEdges`, `R3D_MakeWireframe`, `R3D_MakeGrid`,
   `R3D_MakeAxes`.
 - `noise.h`: Perlin 2D tileable determinístico (`Perlin_Noise2D`) y generador de
@@ -195,6 +196,15 @@ R3D_GPUMeshRelease(&mesh);
   `R3D_MaterialLine` (unlit sRGB); ver arriba para el contrato de retorno. Ya no
   se copian vértices/índices al arena de frame; el límite U16 es por malla
   (hasta 65536 vértices).
+- `R3D_RaycastMesh(mesh, model, ray, out_t)` hacer picking CPU contra una
+  `R3D_MeshData` triangular (sin allocar): valida que la malla sea de triángulos
+  con índices/paridad válidos, invierte `model` (modelo singular o rayo nulo
+  devuelven `false`) y transforma el rayo al espacio local sin renormalizar la
+  dirección, de modo que `t` queda en las mismas unidades que el rayo mundial.
+  Recorre todos los triángulos con `Ray3F32_IntersectTriangle` (doble cara),
+  ignora índices fuera de rango y devuelve el `t >= 0` más cercano; `out_t`
+  puede ser null. No usa bounds/aceleración: pensado para clicks puntuales en
+  escenas de demo.
 - El backend hace un solo upload dinámico del constant buffer por draw y bindea
   VB/IB y primitive topology sólo cuando cambia la malla. Estados:
   `mesh3d_rs_state` (back cull) / `mesh3d_rs_state_double` (cull none, usado por
@@ -211,7 +221,8 @@ R3D_GPUMeshRelease(&mesh);
 ## 4. Demo y tests
 
 - `demos/demo_3d.h`: crea mallas GPU persistentes de box/plane/sphere en
-  `Demo3D_Init` y las libera en `Demo3D_Shutdown`. Árbol y elefante GLB
+  `Demo3D_Init` (guardando también sus `R3D_MeshData` CPU en `Demo3DState` para
+  picking) y las libera en `Demo3D_Shutdown`. Árbol y elefante GLB
   (transforms hardcodeados) se cargan con `GLTF_LoadFile`; la demo sube
   una `R3D_GPUMesh` por primitiva (el elefante skinned usa
   `R3D_MeshUsage_DynamicVertex` + `R3D_GPUMeshCreateEx`; el árbol queda
@@ -239,13 +250,56 @@ R3D_GPUMeshRelease(&mesh);
   `y=-1.5`, ejes en `y=-1.49`, overlays de caja con escala 1.002) y se liberan
   en `Demo3D_Shutdown`. Los checkboxes "Grilla" y "Ejes" arrancan activos;
   "Aristas" y "Wireframe" apagados.
+- Cámara orbital de la demo (`Demo3DState`): `cam_target` (default
+  `(0, -0.35, 0)`), `cam_yaw` (0.55), `cam_pitch` (~0.447, `atan2(3.55, 7.4)`),
+  `cam_distance` (~8.21) y `cam_auto_orbit` (default `true`). Con auto-orbit el
+  yaw efectivo es `cam_yaw + sim_time * 0.16`, por lo que sin input la vista
+  coincide con la órbita original y el loop headless sigue siendo determinista.
+  `Demo3D_MakeCamera` arma el ojo esférico alrededor de `cam_target` y llama
+  `Camera3DF32_MakePerspective` con FOV 50°, near 0.1, far 100 y aspect de
+  `Render_TargetAspect()`. `Demo3D_ClampCamera` limita pitch a `[-1.4, 1.4]` y
+  distancia a `[1.5, 30]`. Controles en la vista 3D: botón derecho arrastra
+  para orbitar (desactiva auto-orbit), botón medio arrastra para pan del target
+  en el plano de cámara, rueda hace zoom sobre el contenido 3D, y click izquierdo
+  (sin arrastre mayor a 5 px lógicos) hace picking. El sidebar 3D suma los
+  controles "Auto-orbit" y "Reset cámara" (`Demo3D_ResetCamera`), muestra
+  `Selección: <nombre>`, punto y distancia del impacto, y ayuda de controles.
+  `Demo3D_SyncAutoOrbitAngle` compensa `cam_yaw` al activar/desactivar
+  auto-orbit para que la vista no salte (el checkbox del sidebar y el inicio del
+  drag derecho lo usan).
+- Gating de input vs UI: `DemoUI_Build` guarda la key del box
+  `###demo_3d_content` (`g_demo3d_view_key`, `g_demo3d_view_active`).
+  `App_ProcessInput` obtiene con `UI_BoxFromKey` el rect del layout anterior (en
+  unidades lógicas de UI), convierte el mouse con `Render_DisplayToRender` y
+  solo marca `g_demo3d_view_hovered` dentro de ese rect; los clicks/drags/rueda
+  sobre sidebar, tabs o widgets no tocan la cámara ni seleccionan, y la rueda
+  sobre el contenido no scrollea el sidebar. El input crudo llega por
+  `HostInput` (`App_ProcessInput`); drifts, releases fuera de vista y
+  `focus_lost` cancelan drags/click pendientes. Para el rayo, el mouse lógico se
+  pasa a píxeles físicos del render target con `Render_UiScale` (el viewport 3D
+  cubre todo el target detrás de la UI), se calcula NDC con `y` invertida
+  (`ndc_y = 1 - 2*py/h`) y se usa
+  `Ray3F32_FromNdc(Mat4F32_Inverse(view_proj), eye, ndc_x, ndc_y)`.
+- Picking de la demo: `Demo3D_PickAt` lanza el rayo contra el piso
+  (`cpu_plane` con su modelo 24×24 en `y=-1.5`), cubo (`cpu_box`), esfera
+  (`cpu_sphere`), todas las mallas del árbol (`tree_model.meshes[i].data`) y
+  del elefante (usa `elephant_skinned_vertices` para la malla skinneada actual
+  cuando `elephant_skin_ready`, si no los vértices bind), quedándose con el `t`
+  positivo más chico. Nombres: "Piso", "Cubo", "Esfera", "Árbol", "Elefante" o
+  "Nada" si no hay impacto; guarda `selection_point`/`selection_distance` y
+  dibuja un marcador esfera unlit amarillo en el punto de impacto (depth
+  tested) sin mutar materiales. Solo se actualiza con click; sin input no hay
+  selección.
 - `tests/render3d_test.cpp` (en `test.bat`): matrices (perspectiva `0..1`,
   lookAt, inversa, normal matrix), winding/normales de box/plane/sphere,
   validez de topología, `R3D_MaterialLine`, caja de aristas/`MakeEdges` con
   umbral monótono en box/plane/sphere/`MakeWireframe`/grid/axes, y emisión de
   `R3D_DrawList` con `R3D_PushGPUMesh`/`R3D_PushLines` (handles fake, puntero de
   malla, modelo/normal matrix, flags/colores, cutoff default/explicito, mesh
-  vacía/nula como no-op y rechazo de topología/paridad inválidas).
+  vacía/nula como no-op y rechazo de topología/paridad inválidas), y
+  `R3D_RaycastMesh` (hit/miss/nearest en caja, piso, esfera y modelo
+  trasladado/rotado/escalado, doble cara, rayo desde `Ray3F32_FromNdc` con
+  `Camera3DF32`, y rechazo de malla nula/rayo degenerado/modelo singular/líneas).
 - `tests/skin_test.cpp` (en `test.bat`): pose/animación de prueba
   (jerarquía, T/R/S, STEP, loop/clamp, slerp), `world * IBM`, blend ponderado
   0.25/0.75 y normales, e integración con `elephant.glb` (rest = identidad,
@@ -263,6 +317,10 @@ R3D_GPUMeshRelease(&mesh);
 
 ## 5. Límites actuales
 
+- Picking limitado a `R3D_RaycastMesh` lineal sobre triángulos (sin BVH,
+  bounds ni filtrado por layers) y a la lista hardcodeada de objetos de la demo;
+  no hay `OrbitControls`/gizmos genéricos. La cámara orbital y el arrastre viven
+  en `Demo3DState`/`App_ProcessInput`, no en un módulo reutilizable.
 - Sin frustum culling, sorting front-to-back de opacos (conservan orden de
   emisión) ni sorting transparente por triángulo/bounds (se ordena por origen
   aproximado del objeto), LOD bias/UV transform, sampler cacheado/compartido,

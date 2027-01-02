@@ -143,6 +143,13 @@ global_var Vec2F32 g_demo_mouse_world;
 global_var B8 g_demo_mouse_over;
 global_var B8 g_demo_close_hint;
 
+// 3D tab content rect (UI logical coordinates) cached across frames so
+// App_ProcessInput can gate camera drag/wheel/pick against UI widgets.
+global_var Rng2F32 g_demo3d_view_rect = {};
+global_var UI_Key g_demo3d_view_key;
+global_var B32 g_demo3d_view_active;
+global_var B8 g_demo3d_view_hovered;
+
 global_var AudioClip g_demo_audio_tone;
 global_var AudioHandle g_demo_audio_loop = AUDIO_HANDLE_INVALID;
 global_var U32 g_demo_main_tab = 0; // 0 = polígonos, 1 = audio, 2 = escena 3D
@@ -616,6 +623,8 @@ DemoUI_BuildTypePanel(void)
 function void
 DemoUI_Build(void)
 {
+    g_demo3d_view_active = false;
+
     UI_SetNextPrefSize(Axis2_X, UI_Pct(1.0f, 1.0f));
     UI_SetNextPrefSize(Axis2_Y, UI_Pct(1.0f, 1.0f));
     UI_SetNextPad(0.0f);
@@ -758,8 +767,32 @@ DemoUI_Build(void)
                 UI_Checkbox(&g_demo3d.show_axes, S("Ejes"));
                 UI_Checkbox(&g_demo3d.show_edges, S("Aristas"));
                 UI_Checkbox(&g_demo3d.show_wireframe, S("Wireframe"));
+                B8 was_auto_orbit = g_demo3d.cam_auto_orbit != 0;
+                UI_Checkbox(&g_demo3d.cam_auto_orbit, S("Auto-orbit"));
+                Demo3D_SyncAutoOrbitAngle(was_auto_orbit);
+                if(UI_SigClicked(UI_Button(S("Reset cámara"))))
+                {
+                    Demo3D_ResetCamera();
+                }
+
                 UI_TextSize(14.0f)
                 {
+                    const char *selected = g_demo3d.selected_name;
+                    B8 has_selected_name = selected != null;
+                    if(!has_selected_name)
+                    {
+                        selected = "Nada";
+                    }
+                    UI_Text(String8_Format(g_ui.frame_arena, "Selección: %s", selected));
+                    if(g_demo3d.has_selection)
+                    {
+                        UI_Text(String8_Format(g_ui.frame_arena, "Punto: %.2f, %.2f, %.2f",
+                                               (double)g_demo3d.selection_point.x,
+                                               (double)g_demo3d.selection_point.y,
+                                               (double)g_demo3d.selection_point.z));
+                        UI_Text(String8_Format(g_ui.frame_arena, "Distancia: %.2f",
+                                               (double)g_demo3d.selection_distance));
+                    }
                     UI_Text(S("GLB: árbol y elefante."));
                     UI_Text(S("3 point lights orbitando."));
                     UI_Text(S("Texturas moduladas por Perlin."));
@@ -768,6 +801,9 @@ DemoUI_Build(void)
                 {
                     UI_TextColor(Theme_Muted)
                     {
+                        UI_Text(S("Click izq.: seleccionar"));
+                        UI_Text(S("Botón der.: orbitar · medio: pan"));
+                        UI_Text(S("Rueda: zoom"));
                         UI_Text(S("Cámara orbital, paso fijo."));
                         UI_Text(S("El 3D se dibuja antes de la UI."));
                     }
@@ -856,7 +892,9 @@ DemoUI_Build(void)
                 UI_SetNextPrefSize(Axis2_X, UI_Fill(1.0f, 1.0f));
                 UI_SetNextPrefSize(Axis2_Y, UI_Fill(1.0f, 1.0f));
                 UI_SetNextPad(0.0f);
-                UI_BoxMake(0, S("###demo_3d_content"));
+                UI_Box *view_box = UI_BoxMake(0, S("###demo_3d_content"));
+                g_demo3d_view_key = view_box->key;
+                g_demo3d_view_active = true;
             }
             else
             {

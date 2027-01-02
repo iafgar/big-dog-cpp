@@ -117,8 +117,34 @@ App_Init(ErrorStatus *err)
 function void
 App_ProcessInput(const HostInput *input)
 {
-    (void)input;
-    // No-op until the platform-independent input refactor.
+    g_demo3d_view_hovered = false;
+    B8 has_mouse = input->mouse_x >= 0 && input->mouse_y >= 0;
+    Vec2F32 mouse = V2(0.0f, 0.0f);
+    if(has_mouse)
+    {
+        mouse = Render_DisplayToRender(V2((F32)input->mouse_x, (F32)input->mouse_y));
+    }
+
+    B8 view_ready = g_demo_main_tab == 2 && g_demo3d_view_active != 0;
+    if(view_ready)
+    {
+        UI_Box *view_box = UI_BoxFromKey(g_demo3d_view_key);
+        if(view_box != null)
+        {
+            g_demo3d_view_rect = view_box->rect;
+        }
+        B8 rect_valid = !Rng2F32_IsEmpty(g_demo3d_view_rect);
+        if(rect_valid && has_mouse)
+        {
+            g_demo3d_view_hovered = Rng2F32_Contains(g_demo3d_view_rect, mouse);
+        }
+    }
+
+    B8 handle_demo3d_input = g_demo_main_tab == 2;
+    if(handle_demo3d_input)
+    {
+        Demo3D_ProcessInput(input, mouse, g_demo3d_view_hovered);
+    }
 }
 
 function void

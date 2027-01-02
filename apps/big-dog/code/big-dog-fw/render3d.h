@@ -1032,3 +1032,84 @@ R3D_MakeAxes(Arena *arena, F32 length)
     }
     return mesh;
 }
+
+// CPU ray/triangle pick against a mesh's triangles (double-sided, nearest
+// positive t). The ray is transformed into the mesh's local space by the
+// inverse model matrix without renormalizing its direction, so the returned t
+// stays in world-ray parameter units. Invalid meshes, line topologies,
+// singular models and degenerate rays return false. out_t may be null.
+function B8
+R3D_RaycastMesh(const R3D_MeshData *mesh, Mat4F32 model, Ray3F32 ray, F32 *out_t)
+{
+    B8 has_mesh = mesh != null;
+    if(!has_mesh)
+    {
+        return false;
+    }
+    B8 is_triangles = mesh->topology == R3D_Topology_Triangles;
+    B8 has_vertices = mesh->vertices != null && mesh->vertex_count > 0;
+    B8 has_valid_indices = mesh->indices != null &&
+                           R3D_TopologyIsValid(mesh->topology, mesh->index_count);
+    B8 mesh_valid = is_triangles && has_vertices && has_valid_indices;
+    if(!mesh_valid)
+    {
+        return false;
+    }
+
+    F32 dir_len_sq = Vec3F32_Dot(ray.direction, ray.direction);
+    B8 ray_valid = dir_len_sq > 0.0000000001f;
+    if(!ray_valid)
+    {
+        return false;
+    }
+
+    Mat4F32 inv_model = {};
+    B8 invertible = Mat4F32_Inverse(model, &inv_model);
+    if(!invertible)
+    {
+        return false;
+    }
+
+    Ray3F32 local_ray;
+    local_ray.origin = Mat4F32_TransformPoint(inv_model, ray.origin);
+    local_ray.direction = Mat4F32_TransformDirection(inv_model, ray.direction);
+
+    F32 best_t = 1.0e30f;
+    B8 hit = false;
+    U32 tri_count = mesh->index_count / 3u;
+    for(U32 tri = 0; tri < tri_count; tri += 1)
+    {
+        U16 ia = mesh->indices[tri * 3u + 0u];
+        U16 ib = mesh->indices[tri * 3u + 1u];
+        U16 ic = mesh->indices[tri * 3u + 2u];
+        B8 indices_in_range = (U32)ia < mesh->vertex_count &&
+                              (U32)ib < mesh->vertex_count &&
+                              (U32)ic < mesh->vertex_count;
+        if(!indices_in_range)
+        {
+            continue;
+        }
+
+        R3D_Vertex va = mesh->vertices[ia];
+        R3D_Vertex vb = mesh->vertices[ib];
+        R3D_Vertex vc = mesh->vertices[ic];
+        Vec3F32 a = V3(va.x, va.y, va.z);
+        Vec3F32 b = V3(vb.x, vb.y, vb.z);
+        Vec3F32 c = V3(vc.x, vc.y, vc.z);
+
+        F32 triangle_t = 0.0f;
+        B8 triangle_hit = Ray3F32_IntersectTriangle(local_ray, a, b, c, &triangle_t);
+        B8 closer = triangle_hit && triangle_t < best_t;
+        if(closer)
+        {
+            best_t = triangle_t;
+            hit = true;
+        }
+    }
+
+    if(hit && out_t)
+    {
+        *out_t = best_t;
+    }
+    return hit;
+}
