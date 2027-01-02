@@ -259,6 +259,8 @@ Documentación detallada de los módulos del framework (en `apps/big-dog/code/bi
   math/cámara, geometría procedural, pipeline depth/cull y demo 3D.
 - [`apps/big-dog/code/big-dog-fw/docs/GLTF.md`](apps/big-dog/code/big-dog-fw/docs/GLTF.md) — loader GLB/glTF
   estático (`cgltf`): mallas CPU, colores lineales y límites.
+- [`apps/big-dog/code/big-dog-fw/docs/SCENE3D.md`](apps/big-dog/code/big-dog-fw/docs/SCENE3D.md) — scene graph mínimo:
+  nodos con jerarquía/TRS, visibilidad, draw list y raycast CPU.
 - [`apps/big-dog/code/big-dog-fw/docs/ROADMAP.md`](apps/big-dog/code/big-dog-fw/docs/ROADMAP.md) — roadmap de paridad
   funcional con three.js: faltantes, evaluación, prioridades y features a evitar.
 - [`apps/big-dog/code/big-dog-fw/docs/HOST.md`](apps/big-dog/code/big-dog-fw/docs/HOST.md) — host del framework,

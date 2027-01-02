@@ -93,6 +93,17 @@ typedef struct Demo3DState
     B32 has_selection;
     Vec3F32 selection_point;
     F32 selection_distance;
+
+    // Scene graph nodes for the demo objects (indices stay valid on growth).
+    Scene3D_Scene scene;
+    S32 grid_node;
+    S32 axes_node;
+    S32 sphere_node;
+    S32 cube_node;
+    S32 box_edges_node;
+    S32 box_wireframe_node;
+    S32 light_nodes[3];
+    S32 selection_node;
 } Demo3DState;
 
 global_var Demo3DState g_demo3d;
@@ -191,54 +202,56 @@ Demo3D_LoadModel(Arena *arena, const char *relative_path, GLTF_Model *model,
     *loaded = true;
 }
 
-function void
-Demo3D_DrawModel(R3D_DrawList *scene, const GLTF_Model *model,
-                 const R3D_GPUMesh *gpu_meshes, R_Texture *textures, Mat4F32 root)
+function R3D_Material
+Demo3D_MakeGLTFMaterial(const GLTF_Mesh *mesh, R_Texture *textures, U32 texture_index)
 {
-    B8 has_gpu_meshes = gpu_meshes != null;
-    if(!has_gpu_meshes)
-    {
-        return;
-    }
+    B8 has_texture = textures != null && textures[texture_index].srv != null;
 
-    for(U32 i = 0; i < model->mesh_count; i += 1)
+    R3D_Material mat = {};
+    mat.color = mesh->base_color;
+    mat.flags = R3D_MaterialFlag_LinearColor;
+    if(mesh->unlit)
     {
-        const GLTF_Mesh *mesh = &model->meshes[i];
-        B8 has_texture = textures != null && textures[i].srv != null;
-
-        R3D_Material mat = {};
-        mat.color = mesh->base_color;
-        mat.flags = R3D_MaterialFlag_LinearColor;
-        if(mesh->unlit)
-        {
-            mat.flags |= R3D_MaterialFlag_Unlit;
-        }
-        if(mesh->double_sided)
-        {
-            mat.flags |= R3D_MaterialFlag_DoubleSided;
-        }
-        if(has_texture)
-        {
-            mat.flags |= R3D_MaterialFlag_Textured;
-            mat.texture = &textures[i];
-        }
-        if(mesh->alpha_mode == GLTF_AlphaMode_Mask)
-        {
-            mat.flags |= R3D_MaterialFlag_AlphaTest;
-            mat.alpha_cutoff = mesh->alpha_cutoff;
-        }
-        else if(mesh->alpha_mode == GLTF_AlphaMode_Blend)
-        {
-            mat.flags |= R3D_MaterialFlag_Transparent;
-        }
-        if(mesh->has_emissive)
-        {
-            mat.flags |= R3D_MaterialFlag_Emissive;
-            mat.emissive = mesh->emissive;
-            mat.emissive_intensity = 1.0f; // strength already folded into mesh->emissive
-        }
-        R3D_PushGPUMesh(scene, &gpu_meshes[i], root, mat);
+        mat.flags |= R3D_MaterialFlag_Unlit;
     }
+    if(mesh->double_sided)
+    {
+        mat.flags |= R3D_MaterialFlag_DoubleSided;
+    }
+    if(has_texture)
+    {
+        mat.flags |= R3D_MaterialFlag_Textured;
+        mat.texture = &textures[texture_index];
+    }
+    if(mesh->alpha_mode == GLTF_AlphaMode_Mask)
+    {
+        mat.flags |= R3D_MaterialFlag_AlphaTest;
+        mat.alpha_cutoff = mesh->alpha_cutoff;
+    }
+    else if(mesh->alpha_mode == GLTF_AlphaMode_Blend)
+    {
+        mat.flags |= R3D_MaterialFlag_Transparent;
+    }
+    if(mesh->has_emissive)
+    {
+        mat.flags |= R3D_MaterialFlag_Emissive;
+        mat.emissive = mesh->emissive;
+        mat.emissive_intensity = 1.0f; // strength already folded into mesh->emissive
+    }
+    return mat;
+}
+
+function S32
+Demo3D_AddSceneNode(S32 parent, Vec3F32 translation, QuatF32 rotation,
+                    Vec3F32 scale, String8 name)
+{
+    S32 index = Scene3D_AddNode(&g_demo3d.scene, parent, translation, rotation,
+                                scale, name);
+    if(index < 0)
+    {
+        Log_WriteF(LogLevel_Warn, "[demo3d] no se pudo agregar nodo de escena");
+    }
+    return index;
 }
 
 function void
@@ -442,6 +455,119 @@ Demo3D_Init(Arena *arena)
             Log_WriteF(LogLevel_Warn, "[demo3d] elephant skinning setup failed; bind pose only");
         }
     }
+
+    Scene3D_Begin(&g_demo3d.scene, arena);
+    QuatF32 identity_rot = QuatF32_Identity();
+
+    // Ground plane.
+    S32 ground_node = Demo3D_AddSceneNode(-1, V3(0.0f, -1.5f, 0.0f), identity_rot,
+                                          V3(24.0f, 1.0f, 24.0f), S("Piso"));
+    Scene3D_SetMesh(&g_demo3d.scene, ground_node, &g_demo3d.plane,
+                    R3D_MaterialLit(V4(0.22f, 0.28f, 0.36f, 1.0f)),
+                    &g_demo3d.cpu_plane);
+
+    // Line helpers: grid and axes.
+    Vec4F32 line_white = V4(1.0f, 1.0f, 1.0f, 1.0f);
+    g_demo3d.grid_node = Demo3D_AddSceneNode(-1, V3(0.0f, -1.5f, 0.0f), identity_rot,
+                                             V3(1.0f, 1.0f, 1.0f), S("Grilla"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.grid_node, &g_demo3d.grid,
+                    R3D_MaterialLine(line_white), null);
+    g_demo3d.axes_node = Demo3D_AddSceneNode(-1, V3(0.0f, -1.49f, 0.0f), identity_rot,
+                                             V3(1.0f, 1.0f, 1.0f), S("Ejes"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.axes_node, &g_demo3d.axes,
+                    R3D_MaterialLine(line_white), null);
+
+    // Imported GLB props, placed by hand for now.
+    if(g_demo3d.tree_loaded)
+    {
+        for(U32 i = 0; i < g_demo3d.tree_model.mesh_count; i += 1)
+        {
+            const GLTF_Mesh *mesh = &g_demo3d.tree_model.meshes[i];
+            R3D_Material mat = Demo3D_MakeGLTFMaterial(mesh, g_demo3d.tree_textures, i);
+            S32 node = Demo3D_AddSceneNode(-1, V3(-2.4f, -1.5f, -0.8f), identity_rot,
+                                           V3(0.42f, 0.42f, 0.42f), S("Árbol"));
+            Scene3D_SetMesh(&g_demo3d.scene, node, &g_demo3d.tree_meshes[i],
+                            mat, &mesh->data);
+        }
+    }
+    if(g_demo3d.elephant_loaded)
+    {
+        U32 mesh_count = g_demo3d.elephant_model.mesh_count;
+        R3D_MeshData *elephant_pick_meshes = PushArray(arena, R3D_MeshData, mesh_count);
+        QuatF32 elephant_rot = QuatF32_FromAxisAngle(V3(0.0f, 1.0f, 0.0f), 0.45f);
+        for(U32 i = 0; i < mesh_count; i += 1)
+        {
+            const GLTF_Mesh *mesh = &g_demo3d.elephant_model.meshes[i];
+            R3D_MeshData pick_mesh = mesh->data;
+            B8 use_skinned = g_demo3d.elephant_skin_ready &&
+                             i == g_demo3d.elephant_skinned_mesh_index &&
+                             g_demo3d.elephant_skinned_vertices != null;
+            if(use_skinned)
+            {
+                pick_mesh.vertices = g_demo3d.elephant_skinned_vertices;
+            }
+            elephant_pick_meshes[i] = pick_mesh;
+            R3D_Material mat = Demo3D_MakeGLTFMaterial(mesh, g_demo3d.elephant_textures, i);
+            S32 node = Demo3D_AddSceneNode(-1, V3(1.8f, -1.5f, 0.2f), elephant_rot,
+                                           V3(0.85f, 0.85f, 0.85f), S("Elefante"));
+            Scene3D_SetMesh(&g_demo3d.scene, node, &g_demo3d.elephant_meshes[i],
+                            mat, &elephant_pick_meshes[i]);
+        }
+    }
+
+    // Small procedural props to keep the textured/noise path visible.
+    Vec4F32 sphere_color = V4(0.95f, 0.45f, 0.18f, 1.0f);
+    g_demo3d.sphere_node = Demo3D_AddSceneNode(-1, V3(0.55f, -1.05f, 1.0f),
+                                               identity_rot, V3(0.45f, 0.45f, 0.45f),
+                                               S("Esfera"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.sphere_node, &g_demo3d.sphere,
+                    R3D_MaterialLit(sphere_color), &g_demo3d.cpu_sphere);
+
+    g_demo3d.cube_node = Demo3D_AddSceneNode(-1, V3(-0.45f, -1.2f, 1.0f),
+                                             identity_rot, V3(0.55f, 0.55f, 0.55f),
+                                             S("Cubo"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.cube_node, &g_demo3d.box,
+                    R3D_MaterialTexturedLit(V4(1.0f, 1.0f, 1.0f, 1.0f), &g_demo3d.checker),
+                    &g_demo3d.cpu_box);
+
+    // Box overlays are children of the cube with local scale 1.002, yielding
+    // cube_world * Scale(1.002) via the hierarchy.
+    Vec3F32 overlay_scale = V3(1.002f, 1.002f, 1.002f);
+    g_demo3d.box_edges_node = Demo3D_AddSceneNode(g_demo3d.cube_node, V3(0.0f, 0.0f, 0.0f),
+                                                  identity_rot, overlay_scale,
+                                                  S("Aristas"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.box_edges_node, &g_demo3d.box_edges,
+                    R3D_MaterialLine(V4(1.0f, 0.92f, 0.55f, 1.0f)), null);
+    g_demo3d.box_wireframe_node = Demo3D_AddSceneNode(g_demo3d.cube_node, V3(0.0f, 0.0f, 0.0f),
+                                                      identity_rot, overlay_scale,
+                                                      S("Wireframe"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.box_wireframe_node, &g_demo3d.box_wireframe,
+                    R3D_MaterialLine(V4(0.45f, 0.85f, 1.0f, 1.0f)), null);
+
+    // Small unlit markers at the point light positions.
+    Vec4F32 light_marker_colors[3] = {
+        V4(1.00f, 0.22f, 0.16f, 1.0f),
+        V4(0.20f, 1.00f, 0.30f, 1.0f),
+        V4(0.25f, 0.50f, 1.00f, 1.0f),
+    };
+    for(U32 i = 0; i < 3; i += 1)
+    {
+        g_demo3d.light_nodes[i] = Demo3D_AddSceneNode(-1, V3(0.0f, 0.0f, 0.0f),
+                                                      identity_rot,
+                                                      V3(0.09f, 0.09f, 0.09f),
+                                                      S("Luz"));
+        Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.light_nodes[i], &g_demo3d.sphere,
+                        R3D_MaterialUnlit(light_marker_colors[i]), null);
+    }
+
+    // Small unlit hit marker at the last clicked point (depth tested).
+    g_demo3d.selection_node = Demo3D_AddSceneNode(-1, V3(0.0f, 0.0f, 0.0f),
+                                                  identity_rot,
+                                                  V3(0.07f, 0.07f, 0.07f),
+                                                  S("Selección"));
+    Scene3D_SetMesh(&g_demo3d.scene, g_demo3d.selection_node, &g_demo3d.sphere,
+                    R3D_MaterialUnlit(V4(1.0f, 0.92f, 0.25f, 1.0f)), null);
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.selection_node, false);
 }
 
 function void
@@ -671,10 +797,21 @@ Demo3D_ProcessInput(const HostInput *input, Vec2F32 mouse, B8 view_hovered)
 }
 
 function void
-Demo3D_PickAt(F32 ndc_x, F32 ndc_y, Camera3DF32 cam,
-              Mat4F32 ground_model, Mat4F32 tree_model,
-              Mat4F32 elephant_model, Mat4F32 sphere_model,
-              Mat4F32 cube_model)
+Demo3D_SyncSelectionNode(void)
+{
+    Vec3F32 marker_pos = V3(0.0f, 0.0f, 0.0f);
+    B8 has_selection = g_demo3d.has_selection != 0;
+    if(has_selection)
+    {
+        marker_pos = g_demo3d.selection_point;
+    }
+    Scene3D_SetNodeTRS(&g_demo3d.scene, g_demo3d.selection_node, marker_pos,
+                       QuatF32_Identity(), V3(0.07f, 0.07f, 0.07f));
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.selection_node, has_selection);
+}
+
+function void
+Demo3D_PickAt(F32 ndc_x, F32 ndc_y, Camera3DF32 cam)
 {
     Mat4F32 inv_view_proj = {};
     B8 invertible = Mat4F32_Inverse(cam.view_proj, &inv_view_proj);
@@ -684,77 +821,15 @@ Demo3D_PickAt(F32 ndc_x, F32 ndc_y, Camera3DF32 cam,
     }
 
     Ray3F32 ray = Ray3F32_FromNdc(inv_view_proj, cam.position, ndc_x, ndc_y);
-    const char *best_name = "Nada";
-    F32 best_t = 1.0e30f;
-    B8 any_hit = false;
-    F32 t = 0.0f;
-
-    B8 plane_hit = R3D_RaycastMesh(&g_demo3d.cpu_plane, ground_model, ray, &t);
-    if(plane_hit && t < best_t)
-    {
-        best_t = t;
-        best_name = "Piso";
-        any_hit = true;
-    }
-
-    B8 box_hit = R3D_RaycastMesh(&g_demo3d.cpu_box, cube_model, ray, &t);
-    if(box_hit && t < best_t)
-    {
-        best_t = t;
-        best_name = "Cubo";
-        any_hit = true;
-    }
-
-    B8 sphere_hit = R3D_RaycastMesh(&g_demo3d.cpu_sphere, sphere_model, ray, &t);
-    if(sphere_hit && t < best_t)
-    {
-        best_t = t;
-        best_name = "Esfera";
-        any_hit = true;
-    }
-
-    if(g_demo3d.tree_loaded)
-    {
-        for(U32 i = 0; i < g_demo3d.tree_model.mesh_count; i += 1)
-        {
-            const GLTF_Mesh *mesh = &g_demo3d.tree_model.meshes[i];
-            B8 mesh_hit = R3D_RaycastMesh(&mesh->data, tree_model, ray, &t);
-            if(mesh_hit && t < best_t)
-            {
-                best_t = t;
-                best_name = "Árbol";
-                any_hit = true;
-            }
-        }
-    }
-
-    if(g_demo3d.elephant_loaded)
-    {
-        for(U32 i = 0; i < g_demo3d.elephant_model.mesh_count; i += 1)
-        {
-            const GLTF_Mesh *mesh = &g_demo3d.elephant_model.meshes[i];
-            R3D_MeshData pick_mesh = mesh->data;
-            B8 use_skinned = g_demo3d.elephant_skin_ready &&
-                             i == g_demo3d.elephant_skinned_mesh_index &&
-                             g_demo3d.elephant_skinned_vertices != null;
-            if(use_skinned)
-            {
-                pick_mesh.vertices = g_demo3d.elephant_skinned_vertices;
-            }
-            B8 mesh_hit = R3D_RaycastMesh(&pick_mesh, elephant_model, ray, &t);
-            if(mesh_hit && t < best_t)
-            {
-                best_t = t;
-                best_name = "Elefante";
-                any_hit = true;
-            }
-        }
-    }
+    F32 best_t = 0.0f;
+    S32 best_node = -1;
+    B8 any_hit = Scene3D_Raycast(&g_demo3d.scene, ray, &best_t, &best_node);
 
     if(any_hit)
     {
+        const Scene3D_Node *node = &g_demo3d.scene.nodes[best_node];
         g_demo3d.has_selection = true;
-        g_demo3d.selected_name = best_name;
+        g_demo3d.selected_name = node->name.data ? (const char *)node->name.data : "Nada";
         g_demo3d.selection_distance = best_t;
         g_demo3d.selection_point = Ray3F32_At(ray, best_t);
     }
@@ -868,70 +943,19 @@ Demo3D_BuildScene(R3D_DrawList *scene, Arena *arena, const HostFrame *frame)
         }
     }
 
-    // Ground plane.
-    Mat4F32 ground_model = Mat4F32_Multiply(Mat4F32_Translate(V3(0.0f, -1.5f, 0.0f)),
-                                            Mat4F32_Scale(V3(24.0f, 1.0f, 24.0f)));
-    R3D_PushGPUMesh(scene, &g_demo3d.plane, ground_model,
-                    R3D_MaterialLit(V4(0.22f, 0.28f, 0.36f, 1.0f)));
+    QuatF32 identity_rot = QuatF32_Identity();
 
-    // Unlit line helpers: grid on the ground and RGB axes slightly above it.
-    Vec4F32 line_white = V4(1.0f, 1.0f, 1.0f, 1.0f);
-    B8 draw_grid = g_demo3d.show_grid != 0;
-    if(draw_grid)
-    {
-        Mat4F32 grid_model = Mat4F32_Translate(V3(0.0f, -1.5f, 0.0f));
-        R3D_PushLines(scene, &g_demo3d.grid, grid_model, line_white);
-    }
-    B8 draw_axes = g_demo3d.show_axes != 0;
-    if(draw_axes)
-    {
-        Mat4F32 axes_model = Mat4F32_Translate(V3(0.0f, -1.49f, 0.0f));
-        R3D_PushLines(scene, &g_demo3d.axes, axes_model, line_white);
-    }
-
-    // Imported GLB props, placed by hand for now.
-    Mat4F32 tree_model = Mat4F32_Multiply(Mat4F32_Translate(V3(-2.4f, -1.5f, -0.8f)),
-                                          Mat4F32_Scale(V3(0.42f, 0.42f, 0.42f)));
-    Mat4F32 elephant_model = Mat4F32_Multiply(
-        Mat4F32_Translate(V3(1.8f, -1.5f, 0.2f)),
-        Mat4F32_Multiply(Mat4F32_RotateY(0.45f),
-                         Mat4F32_Scale(V3(0.85f, 0.85f, 0.85f))));
-    if(g_demo3d.elephant_loaded)
-    {
-        Demo3D_UpdateElephant(t);
-    }
-
-    // Small procedural props to keep the textured/noise path visible.
+    // Dynamic procedural props.
     F32 sphere_y = -1.05f + sinf(t * 1.3f) * 0.10f;
-    Mat4F32 sphere_model = Mat4F32_Multiply(Mat4F32_Translate(V3(0.55f, sphere_y, 1.0f)),
-                                            Mat4F32_Scale(V3(0.45f, 0.45f, 0.45f)));
+    Scene3D_SetNodeTRS(&g_demo3d.scene, g_demo3d.sphere_node,
+                       V3(0.55f, sphere_y, 1.0f), identity_rot,
+                       V3(0.45f, 0.45f, 0.45f));
 
-    Mat4F32 cube_model = Mat4F32_Identity();
-    cube_model = Mat4F32_Multiply(cube_model,
-                                  Mat4F32_Translate(V3(-0.45f, -1.2f + sinf(t * 0.9f) * 0.06f, 1.0f)));
-    cube_model = Mat4F32_Multiply(cube_model, Mat4F32_RotateY(t * 0.8f));
-    cube_model = Mat4F32_Multiply(cube_model, Mat4F32_RotateX(t * 0.37f));
-    cube_model = Mat4F32_Multiply(cube_model, Mat4F32_Scale(V3(0.55f, 0.55f, 0.55f)));
-
-    B8 pick_requested = g_demo3d.pick_pending != 0;
-    if(pick_requested)
-    {
-        g_demo3d.pick_pending = false;
-        Demo3D_PickAt(g_demo3d.pick_ndc_x, g_demo3d.pick_ndc_y, cam,
-                      ground_model, tree_model, elephant_model,
-                      sphere_model, cube_model);
-    }
-
-    if(g_demo3d.tree_loaded)
-    {
-        Demo3D_DrawModel(scene, &g_demo3d.tree_model, g_demo3d.tree_meshes,
-                         g_demo3d.tree_textures, tree_model);
-    }
-    if(g_demo3d.elephant_loaded)
-    {
-        Demo3D_DrawModel(scene, &g_demo3d.elephant_model, g_demo3d.elephant_meshes,
-                         g_demo3d.elephant_textures, elephant_model);
-    }
+    QuatF32 cube_rot = QuatF32_Multiply(QuatF32_FromAxisAngle(V3(0.0f, 1.0f, 0.0f), t * 0.8f),
+                                        QuatF32_FromAxisAngle(V3(1.0f, 0.0f, 0.0f), t * 0.37f));
+    Scene3D_SetNodeTRS(&g_demo3d.scene, g_demo3d.cube_node,
+                       V3(-0.45f, -1.2f + sinf(t * 0.9f) * 0.06f, 1.0f), cube_rot,
+                       V3(0.55f, 0.55f, 0.55f));
 
     Vec4F32 sphere_color = V4(0.95f, 0.45f, 0.18f, 1.0f);
     R3D_Material sphere_mat = g_demo3d.use_specular
@@ -941,7 +965,7 @@ Demo3D_BuildScene(R3D_DrawList *scene, Arena *arena, const HostFrame *frame)
     {
         sphere_mat.flags |= R3D_MaterialFlag_NormalDebug;
     }
-    R3D_PushGPUMesh(scene, &g_demo3d.sphere, sphere_model, sphere_mat);
+    Scene3D_SetMaterial(&g_demo3d.scene, g_demo3d.sphere_node, sphere_mat);
 
     R3D_Material cube_mat = R3D_MaterialTexturedLit(V4(1.0f, 1.0f, 1.0f, 1.0f),
                                                     &g_demo3d.checker);
@@ -955,47 +979,44 @@ Demo3D_BuildScene(R3D_DrawList *scene, Arena *arena, const HostFrame *frame)
     {
         cube_mat.flags |= R3D_MaterialFlag_NormalDebug;
     }
-    R3D_PushGPUMesh(scene, &g_demo3d.box, cube_model, cube_mat);
+    Scene3D_SetMaterial(&g_demo3d.scene, g_demo3d.cube_node, cube_mat);
 
+    // Visibility toggles.
+    B8 draw_grid = g_demo3d.show_grid != 0;
+    B8 draw_axes = g_demo3d.show_axes != 0;
     B8 draw_box_edges = g_demo3d.show_edges != 0;
     B8 draw_box_wireframe = g_demo3d.show_wireframe != 0;
-    if(draw_box_edges || draw_box_wireframe)
+    B8 draw_light_markers = g_demo3d.use_point_lights != 0;
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.grid_node, draw_grid);
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.axes_node, draw_axes);
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.box_edges_node, draw_box_edges);
+    Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.box_wireframe_node, draw_box_wireframe);
+    for(U32 i = 0; i < 3; i += 1)
     {
-        Mat4F32 overlay_model = Mat4F32_Multiply(cube_model,
-                                                 Mat4F32_Scale(V3(1.002f, 1.002f, 1.002f)));
-        if(draw_box_edges)
+        Scene3D_SetVisible(&g_demo3d.scene, g_demo3d.light_nodes[i], draw_light_markers);
+        if(draw_light_markers)
         {
-            R3D_PushLines(scene, &g_demo3d.box_edges, overlay_model,
-                          V4(1.0f, 0.92f, 0.55f, 1.0f));
-        }
-        if(draw_box_wireframe)
-        {
-            R3D_PushLines(scene, &g_demo3d.box_wireframe, overlay_model,
-                          V4(0.45f, 0.85f, 1.0f, 1.0f));
-        }
-    }
-
-    // Small unlit markers at the point light positions.
-    if(g_demo3d.use_point_lights)
-    {
-        for(U32 i = 0; i < 3; i += 1)
-        {
-            Mat4F32 marker_model = Mat4F32_Multiply(Mat4F32_Translate(light_positions[i]),
-                                                    Mat4F32_Scale(V3(0.09f, 0.09f, 0.09f)));
-            Vec4F32 marker_color = light_colors[i];
-            marker_color.a = 1.0f;
-            R3D_PushGPUMesh(scene, &g_demo3d.sphere, marker_model,
-                            R3D_MaterialUnlit(marker_color));
+            Scene3D_SetNodeTRS(&g_demo3d.scene, g_demo3d.light_nodes[i],
+                               light_positions[i], identity_rot, V3(0.09f, 0.09f, 0.09f));
         }
     }
 
-    // Small unlit hit marker at the last clicked point (depth tested).
-    if(g_demo3d.has_selection)
+    if(g_demo3d.elephant_loaded)
     {
-        Mat4F32 selection_model = Mat4F32_Multiply(
-            Mat4F32_Translate(g_demo3d.selection_point),
-            Mat4F32_Scale(V3(0.07f, 0.07f, 0.07f)));
-        R3D_PushGPUMesh(scene, &g_demo3d.sphere, selection_model,
-                        R3D_MaterialUnlit(V4(1.0f, 0.92f, 0.25f, 1.0f)));
+        Demo3D_UpdateElephant(t);
     }
+
+    Demo3D_SyncSelectionNode();
+    Scene3D_UpdateWorld(&g_demo3d.scene);
+
+    B8 pick_requested = g_demo3d.pick_pending != 0;
+    if(pick_requested)
+    {
+        g_demo3d.pick_pending = false;
+        Demo3D_PickAt(g_demo3d.pick_ndc_x, g_demo3d.pick_ndc_y, cam);
+        Demo3D_SyncSelectionNode();
+        Scene3D_UpdateWorld(&g_demo3d.scene);
+    }
+
+    Scene3D_BuildDrawList(&g_demo3d.scene, scene);
 }

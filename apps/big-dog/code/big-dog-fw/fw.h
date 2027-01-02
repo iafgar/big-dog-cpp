@@ -41,6 +41,7 @@
 #include "render2d.h"
 #include "render3d.h"
 #include "gltf.h"
+#include "scene3d.h"
 #include "ui.h"
 #include "ui_legacy.h"
 #include "icons.h"

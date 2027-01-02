@@ -3,9 +3,11 @@
 Capa mínima para una demo 3D: matemática de cámara, geometría procedural CPU,
 mallas GPU persistentes (VB estático o dinámico para skinning CPU), un
 pipeline D3D11 con depth buffer real y una lista de draws por frame. No es un
-motor de escena: no hay scene graph, PBR, sombras ni animación en GPU; el
-loader glTF y el sampler mínimo de keyframes viven en `gltf.h` y la demo anima
-el `Walk` del elefante con skinning CPU + VB dinámico.
+motor de escena completo: no hay PBR, sombras ni animación en GPU; el
+scene graph mínimo opcional (nodos/jerarquía/visibilidad/draw list/raycast)
+vive en `scene3d.h` (ver [`SCENE3D.md`](SCENE3D.md)), el loader glTF y el
+sampler mínimo de keyframes viven en `gltf.h`, y la demo anima el `Walk` del
+elefante con skinning CPU + VB dinámico.
 
 ## 1. Capas
 
@@ -39,6 +41,9 @@ D3D11 / target sRGB         se dibuja antes del pase 2D/UI
 - `gltf.h` + `deps/cgltf/` (`cgltf` v1.15): carga GLB/glTF a `GLTF_Mesh` planos
   (`R3D_MeshData` + metadata de material y bytes de `baseColorTexture`), ver
   [`GLTF.md`](GLTF.md).
+- `scene3d.h`: scene graph mínimo opcional (`Scene3D_Node`/`Scene3D_Scene`,
+  `Scene3D_Begin/AddNode/SetNodeTRS/SetMesh/SetMaterial/SetVisible/UpdateWorld/BuildDrawList/Raycast`);
+  la demo lo usa para dibujar y pickear, ver [`SCENE3D.md`](SCENE3D.md).
 - Backend: `D3D11_Draw3DDrawList` ordena los comandos y consume el
   `R3D_DrawList` en `D3D11_DrawAndPresent`, después del clear y antes de
   `D3D11_DrawDrawList` (UI/2D); luego restaura viewport/scissor completos del
@@ -297,10 +302,12 @@ R3D_GPUMeshRelease(&mesh);
   pushear el elefante. También sube mallas Lines para
   la grilla XZ (`R3D_MakeGrid`, 8 de extensión, 16 divisiones), los ejes RGB
   (`R3D_MakeAxes`, 1.2), las aristas de la caja (`R3D_MakeBoxEdges`) y su
-  wireframe (`R3D_MakeWireframe`); se dibujan con `R3D_PushLines` (grilla en
-  `y=-1.5`, ejes en `y=-1.49`, overlays de caja con escala 1.002) y se liberan
-  en `Demo3D_Shutdown`. Los checkboxes "Grilla" y "Ejes" arrancan activos;
-  "Aristas" y "Wireframe" apagados.
+  wireframe (`R3D_MakeWireframe`); se dibujan como nodos de escena con
+  `R3D_MaterialLine` vía `Scene3D_BuildDrawList` (grilla en `y=-1.5`, ejes en
+  `y=-1.49`, overlays hijos del cubo con escala local 1.002) y se liberan en
+  `Demo3D_Shutdown`. Los checkboxes "Grilla" y "Ejes" arrancan activos;
+  "Aristas" y "Wireframe" apagados. Ver [`SCENE3D.md`](SCENE3D.md) para el
+  detalle de nodos, jerarquía y picking.
 - Cámara orbital de la demo (`Demo3DState`): `cam_target` (default
   `(0, -0.35, 0)`), `cam_yaw` (0.55), `cam_pitch` (~0.447, `atan2(3.55, 7.4)`),
   `cam_distance` (~8.21) y `cam_auto_orbit` (default `true`). Con auto-orbit el
@@ -331,16 +338,18 @@ R3D_GPUMeshRelease(&mesh);
   cubre todo el target detrás de la UI), se calcula NDC con `y` invertida
   (`ndc_y = 1 - 2*py/h`) y se usa
   `Ray3F32_FromNdc(Mat4F32_Inverse(view_proj), eye, ndc_x, ndc_y)`.
-- Picking de la demo: `Demo3D_PickAt` lanza el rayo contra el piso
-  (`cpu_plane` con su modelo 24×24 en `y=-1.5`), cubo (`cpu_box`), esfera
-  (`cpu_sphere`), todas las mallas del árbol (`tree_model.meshes[i].data`) y
-  del elefante (usa `elephant_skinned_vertices` para la malla skinneada actual
-  cuando `elephant_skin_ready`, si no los vértices bind), quedándose con el `t`
-  positivo más chico. Nombres: "Piso", "Cubo", "Esfera", "Árbol", "Elefante" o
-  "Nada" si no hay impacto; guarda `selection_point`/`selection_distance` y
-  dibuja un marcador esfera unlit amarillo en el punto de impacto (depth
-  tested) sin mutar materiales. Solo se actualiza con click; sin input no hay
-  selección.
+- Picking de la demo: los objetos viven como nodos de `Scene3D_Scene`
+  (`scene3d.h`) con `mesh`, `material`, `pick_mesh` y nombre; `Demo3D_PickAt`
+  llama a `Scene3D_Raycast` con el rayo de cámara y usa el nombre del nodo
+  impactado ("Piso", "Cubo", "Esfera", "Árbol", "Elefante" o "Nada"). Cada
+  nodo pickable guarda su malla CPU: `cpu_plane` (24×24 en `y=-1.5`), `cpu_box`,
+  `cpu_sphere`, las mallas del árbol y del elefante (para la malla skinneada el
+  `pick_mesh` apunta a `elephant_skinned_vertices` cuando
+  `elephant_skin_ready`, si no a los vértices bind). Líneas, luces y el
+  marcador de selección tienen `pick_mesh = null`. Guarda
+  `selection_point`/`selection_distance` y el nodo `"Selección"` dibuja el
+  marcador esfera unlit amarillo (depth tested) sin mutar materiales. Solo se
+  actualiza con click; sin input no hay selección.
 - `tests/render3d_test.cpp` (en `test.bat`): matrices (perspectiva `0..1`,
   lookAt, inversa, normal matrix), winding/normales de box/plane/sphere,
   validez de topología, `R3D_MaterialLine`, caja de aristas/`MakeEdges` con
@@ -351,6 +360,9 @@ R3D_GPUMeshRelease(&mesh);
   `R3D_RaycastMesh` (hit/miss/nearest en caja, piso, esfera y modelo
   trasladado/rotado/escalado, doble cara, rayo desde `Ray3F32_FromNdc` con
   `Camera3DF32`, y rechazo de malla nula/rayo degenerado/modelo singular/líneas).
+- `tests/scene3d_test.cpp` (en `test.bat`): zero-init, `AddNode`/jerarquía y
+  crecimiento del array, `local`/`world`, visibilidad/draw list y raycast por
+  nodo; ver [`SCENE3D.md`](SCENE3D.md).
 - `tests/skin_test.cpp` (en `test.bat`): pose/animación de prueba
   (jerarquía, T/R/S, STEP, loop/clamp, slerp), `world * IBM`, blend ponderado
   0.25/0.75 y normales, e integración con `elephant.glb` (rest = identidad,
@@ -369,9 +381,11 @@ R3D_GPUMeshRelease(&mesh);
 ## 5. Límites actuales
 
 - Picking limitado a `R3D_RaycastMesh` lineal sobre triángulos (sin BVH,
-  bounds ni filtrado por layers) y a la lista hardcodeada de objetos de la demo;
-  no hay `OrbitControls`/gizmos genéricos. La cámara orbital y el arrastre viven
-  en `Demo3DState`/`App_ProcessInput`, no en un módulo reutilizable.
+  bounds ni filtrado por layers); la demo consulta los nodos visibles con
+  `pick_mesh` vía `Scene3D_Raycast` (scene graph mínimo en `scene3d.h`, sin
+  eventos/layers/serialización ni dirty caches). No hay `OrbitControls`/gizmos
+  genéricos. La cámara orbital y el arrastre viven en
+  `Demo3DState`/`App_ProcessInput`, no en un módulo reutilizable.
 - Sin frustum culling, sorting front-to-back de opacos (conservan orden de
   emisión) ni sorting transparente por triángulo/bounds (se ordena por origen
   aproximado del objeto), LOD bias/UV transform, sampler cacheado/compartido,

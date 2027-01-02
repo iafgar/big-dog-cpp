@@ -95,6 +95,16 @@ costo/riesgo de testearlas con nuestra infraestructura actual.
   `R3D_MakeBoxEdges`/`R3D_MakeEdges`/`R3D_MakeWireframe`/`R3D_MakeGrid`/
   `R3D_MakeAxes`, rasterizador CPU de líneas y toggles en la demo. D3D11 dibuja
   líneas de 1 píxel: faltan grosor configurable, `LineLoop`/strips y `Points`.
+- [x] **Scene graph mínimo** (parcial): `scene3d.h` con `Scene3D_Node` (parent,
+  TRS, `local`/`world`, `mesh`, `material`, `pick_mesh`, `name`, `visible`) y
+  `Scene3D_Scene` en array contiguo con `Scene3D_Begin/AddNode/SetNodeTRS/
+  SetMesh/SetMaterial/SetVisible/UpdateWorld/BuildDrawList/Raycast`; update
+  lineal parent-before-child con múltiples raíces, draw vía `R3D_PushGPUMesh`
+  (triángulos y líneas) y raycast CPU sobre `pick_mesh`. La demo 3D usa nodos
+  para todos sus objetos (con `Aristas`/`Wireframe` hijos del cubo) y picking
+  por `Scene3D_Raycast` (`tests/scene3d_test.cpp`, `docs/SCENE3D.md`). Faltan
+  eventos, layers, `userData`, clone/serialización, tipos de objeto avanzados,
+  multi-material/groups, dirty caches, reparenting/borrado y frustum culling.
 - [x] **Captura/verificación headless/CLI + readback** (parcial): flags CLI
   (`--headless`, `--tab`, `--frames`, `--fixed-dt`, `--exit-after-ms`,
   `--screenshot`, `--probe`, `--d3d-driver`, `--size`, `--msaa`, `--log-file`),

@@ -23,6 +23,11 @@ set "APP_OUTPUT=render3d_test.exe"
 call "code\big-dog-fw\build.bat" /silent /no-cls
 if errorlevel 1 exit /b %ERRORLEVEL%
 
+set "APP_SOURCE=tests\scene3d_test.cpp"
+set "APP_OUTPUT=scene3d_test.exe"
+call "code\big-dog-fw\build.bat" /silent /no-cls
+if errorlevel 1 exit /b %ERRORLEVEL%
+
 set "APP_SOURCE=tests\noise_test.cpp"
 set "APP_OUTPUT=noise_test.exe"
 call "code\big-dog-fw\build.bat" /silent /no-cls
@@ -63,6 +68,9 @@ if errorlevel 1 exit /b %ERRORLEVEL%
 if errorlevel 1 exit /b %ERRORLEVEL%
 
 %APP_BUILD_DIR%\render3d_test.exe
+if errorlevel 1 exit /b %ERRORLEVEL%
+
+%APP_BUILD_DIR%\scene3d_test.exe
 if errorlevel 1 exit /b %ERRORLEVEL%
 
 %APP_BUILD_DIR%\noise_test.exe
